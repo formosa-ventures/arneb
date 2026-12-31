@@ -128,8 +128,10 @@ impl ReadQuery {
             None => None,
         };
 
+        let mut plan = self.plan;
+
         let ctx = pipeline::execution_context(
-            &self.plan,
+            &mut plan,
             &self.analyzer,
             &self.catalogs,
             &self.connectors,
@@ -146,7 +148,7 @@ impl ReadQuery {
             scalar
                 .as_ref()
                 .map(|e: &SingleAttemptExecutor<'_>| e as &dyn DistributedExecutor),
-            self.plan,
+            plan,
         )
         .await?;
 

@@ -327,11 +327,18 @@ subscripts, field access, untyped literals) and
     `pg_catalog`, `pg_index`, `pg_inherits`, `pg_sequence`, `pg_collation`
     and `pg_opclass` are empty, and `current_setting()` answers a fixed set
     of settings.
-  - When the engine cannot run a catalog query, pgwire can return a whole
-    table only if the query names it with its schema. For example,
-    `pg_catalog.pg_class` can trigger this fallback, while `pg_class` alone
-    preserves the error. A reference to a visible CTE named `pg_class`
-    resolves to the CTE.
+  - The catalog snapshot and `system.runtime.queries` are read-only.
+    Writes such as `INSERT ... SELECT` and `CREATE TABLE AS` that read
+    these tables fail. Arneb reports `42501` when the snapshot rejects
+    a write. Missing columns (`42703`), missing tables (`42P01`) and
+    execution errors keep their original SQLSTATE.
+  - If the engine reports a parse error or an invalid or unsupported
+    expression, pgwire can return a whole table. The first token after
+    comments must be `SELECT`, and the router must have identified a
+    schema-qualified reference to a supported table.
+    For example, `pg_catalog.pg_class` can trigger this fallback, while
+    `pg_class` alone preserves the error. A reference to a visible CTE
+    named `pg_class` resolves to the CTE.
   - Fallback priority is independent of the order tables appear in SQL.
     Within `pg_catalog`, the order is `pg_type`, `pg_class`, `pg_attribute`,
     `pg_namespace`, then `pg_database`. For example, psql's `\dp` lists
@@ -342,15 +349,16 @@ subscripts, field access, untyped literals) and
     visible catalog, while the same query run in the engine lists only
     the session's catalog.
   - Each fallback is logged at `warn` on `arneb::protocol` with its SQL
-    and counted in `arneb_pg_catalog_fallbacks_total`.
+    or prepared statement template and counted in
+    `arneb_pg_catalog_fallbacks_total`.
   - Array and correlated-subquery limits (see the expression and function
     pages for the full rules):
     - `array_agg` over `smallint`, `tinyint`, `bytea` and `decimal64`
       values fails at run time.
     - Aggregate `ORDER BY` works in `array_agg` only, and `WITHIN GROUP`
       in `percentile_cont`/`percentile_disc` only. `FILTER` is refused.
-    - `unnest` and `generate_subscripts` work only as whole `SELECT`
-      items. `generate_subscripts` takes dimension 1 only.
+    - In a `SELECT` list, `unnest` and `generate_subscripts` work only as
+      whole items; `unnest` also works in `FROM`. `generate_subscripts` takes dimension 1 only.
     - A correlated subquery in the `SELECT` list needs at least one
       equality correlation. A correlated subquery over a CTE, a derived
       table or `LATERAL`, or correlated through two levels, is refused.
@@ -419,9 +427,10 @@ subscripts, field access, untyped literals) and
   5th execution on, and tokio-postgres asks for binary always. Binary
   encodings cover `bool`, `int2`/`int4`/`int8`, `float4`/`float8`,
   `numeric`, `text`/`varchar`/`bpchar`, `bytea`, `date`, `timestamp` and
-  one-dimensional arrays of these. A result column of another type
-  requested in binary is refused with SQLSTATE `0A000` naming the type
-  (multi-dimensional arrays, for example); a binary `timestamp` keeps
+  arrays of these. Structs, maps and arrays of nested values are `json`
+  (see [Nested values in results](/sql/expressions#nested-values-in-results)),
+  whose binary form is its text. A result column of another type
+  requested in binary is refused with SQLSTATE `0A000` naming the type; a binary `timestamp` keeps
   microseconds, as PostgreSQL does. The simple query protocol is always
   text.
 

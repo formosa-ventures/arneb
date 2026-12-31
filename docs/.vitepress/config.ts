@@ -17,7 +17,7 @@ export default defineConfig({
       { text: 'Architecture', link: '/architecture/overview' },
       { text: 'Performance', link: '/guide/performance' },
       {
-        text: 'v0.3.8', // x-release-please-version
+        text: 'v0.3.9', // x-release-please-version
         items: [
           { text: 'Release notes', link: 'https://github.com/formosa-ventures/arneb/releases' },
           { text: 'Changelog', link: 'https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md' },
@@ -108,7 +108,9 @@ export default defineConfig({
             { text: 'Delta Lake', link: '/connectors/delta' },
             { text: 'PostgreSQL', link: '/connectors/postgresql' },
             { text: 'MySQL', link: '/connectors/mysql' },
-            { text: 'ClickHouse', link: '/connectors/clickhouse' }
+            { text: 'ClickHouse', link: '/connectors/clickhouse' },
+            { text: 'SQL Server', link: '/connectors/sqlserver' },
+            { text: 'Kafka', link: '/connectors/kafka' }
           ]
         }
       ],

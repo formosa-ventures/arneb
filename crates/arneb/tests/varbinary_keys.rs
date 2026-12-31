@@ -1,0 +1,158 @@
+//! `VARBINARY` columns as keys and operands (#708): comparisons, `IN`, joins,
+//! `MIN` / `MAX`, and `X'...'` literals.
+
+use std::sync::Arc;
+
+use arneb::Connection;
+use arrow::array::{Array, ArrayRef, BinaryArray, Int32Array, RecordBatch};
+
+/// `t(id, k, g)`, `g` being `id % 2`. The bytes are not all UTF-8, one value is a prefix of another,
+/// and `ff` sorts last only when bytes compare as unsigned.
+async fn connection() -> Connection {
+    let k: Vec<Option<&[u8]>> = vec![
+        Some(b"ab"),
+        Some(b"aa"),
+        None,
+        Some(b"\x00\xff"),
+        Some(b"ab"),
+        Some(b""),
+        Some(b"\xff"),
+        Some(b"a"),
+    ];
+    let ids: ArrayRef = Arc::new(Int32Array::from_iter_values(0..8));
+    let k: ArrayRef = Arc::new(BinaryArray::from(k));
+    let g: ArrayRef = Arc::new(Int32Array::from_iter_values((0..8).map(|id| id % 2)));
+    let batch = RecordBatch::try_from_iter_with_nullable([
+        ("id", ids, true),
+        ("k", k, true),
+        ("g", g, true),
+    ]);
+    let conn = Connection::open_in_memory().unwrap();
+    conn.register_batches("t", vec![batch.unwrap()])
+        .await
+        .unwrap();
+    conn
+}
+
+/// The rows of `sql`, their columns joined with `|` and the rows with a space.
+async fn rows(conn: &Connection, sql: &str) -> Result<String, String> {
+    let result = conn.sql(sql).await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    for batch in result.batches() {
+        for i in 0..batch.num_rows() {
+            let cells: Vec<String> = batch
+                .columns()
+                .iter()
+                .map(|c| match c.is_null(i) {
+                    true => "NULL".to_string(),
+                    false => arrow::util::display::array_value_to_string(c, i).unwrap(),
+                })
+                .collect();
+            out.push(cells.join("|"));
+        }
+    }
+    Ok(out.join(" "))
+}
+
+#[tokio::test]
+async fn varbinary_compares_joins_and_aggregates_by_its_bytes() {
+    let conn = connection().await;
+    let mut wrong = Vec::new();
+    for (sql, expected) in [
+        // Comparisons and IN lists.
+        ("SELECT id FROM t WHERE k = X'6162' ORDER BY id", "0 4"),
+        (
+            "SELECT id FROM t WHERE k <> X'6162' ORDER BY id",
+            "1 3 5 6 7",
+        ),
+        ("SELECT id FROM t WHERE k < X'6162' ORDER BY id", "1 3 5 7"),
+        ("SELECT id FROM t WHERE k >= X'6162' ORDER BY id", "0 4 6"),
+        (
+            "SELECT id FROM t WHERE k BETWEEN X'61' AND X'6162' ORDER BY id",
+            "0 1 4 7",
+        ),
+        (
+            "SELECT id FROM t WHERE k IN (X'6162', X'FF') ORDER BY id",
+            "0 4 6",
+        ),
+        (
+            "SELECT id FROM t WHERE k NOT IN (X'6162', X'ff') ORDER BY id",
+            "1 3 5 7",
+        ),
+        ("SELECT id FROM t WHERE k NOT IN (X'6162', NULL)", ""),
+        (
+            "SELECT id FROM t WHERE k = CAST('ab' AS VARBINARY) ORDER BY id",
+            "0 4",
+        ),
+        (
+            "SELECT id FROM t WHERE coalesce(k, X'61') = X'61' ORDER BY id",
+            "2 7",
+        ),
+        // Hash joins: inner, outer with a residual, and on two keys.
+        (
+            "SELECT a.id, b.id FROM t a JOIN t b ON a.k = b.k ORDER BY 1, 2",
+            "0|0 0|4 1|1 3|3 4|0 4|4 5|5 6|6 7|7",
+        ),
+        (
+            "SELECT a.id, b.id FROM t a LEFT JOIN t b ON a.k = b.k AND b.id > 3 ORDER BY 1, 2",
+            "0|4 1|NULL 2|NULL 3|NULL 4|4 5|5 6|6 7|7",
+        ),
+        (
+            "SELECT count(*) FROM t a JOIN t b ON a.k = b.k AND a.id = b.id",
+            "7",
+        ),
+        // Semi and anti joins; a NULL in the subquery leaves NOT IN no rows.
+        (
+            "SELECT id FROM t WHERE k IN (SELECT k FROM t WHERE id IN (0, 3)) ORDER BY id",
+            "0 3 4",
+        ),
+        (
+            "SELECT id FROM t WHERE k NOT IN (SELECT k FROM t WHERE id IN (0, 3)) ORDER BY id",
+            "1 5 6 7",
+        ),
+        (
+            "SELECT id FROM t WHERE k NOT IN (SELECT k FROM t WHERE id < 3)",
+            "",
+        ),
+        // `<>` between the sides, on VARBINARY and on another column.
+        (
+            "SELECT id FROM t a WHERE EXISTS \
+             (SELECT 1 FROM t b WHERE a.k = b.k AND a.id <> b.id) ORDER BY id",
+            "0 4",
+        ),
+        (
+            "SELECT id FROM t a WHERE EXISTS \
+             (SELECT 1 FROM t b WHERE a.g = b.g AND a.k <> b.k) ORDER BY id",
+            "0 1 3 4 5 6 7",
+        ),
+        // Aggregates.
+        ("SELECT min(k), max(k), count(DISTINCT k) FROM t", "|ff|6"),
+        (
+            "SELECT id % 2, max(k) FROM t GROUP BY 1 ORDER BY 1",
+            "0|ff 1|6161",
+        ),
+        ("SELECT id FROM t WHERE k = (SELECT max(k) FROM t)", "6"),
+        ("SELECT max_by(id, k), min_by(k, id) FROM t", "6|6162"),
+        // Literals.
+        ("SELECT X'65 68', x''", "6568|"),
+    ] {
+        let got = rows(&conn, sql).await;
+        if got.as_deref() != Ok(expected) {
+            wrong.push(format!("{sql}\n   {got:?}, expected {expected:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A malformed literal is refused as in Trino, and one shows its bytes where a
+/// plan names it.
+#[tokio::test]
+async fn varbinary_literals_are_checked_and_shown() {
+    let conn = connection().await;
+    let error = rows(&conn, "SELECT X'616'").await.unwrap_err();
+    assert!(error.contains("even number of digits"), "{error}");
+    let error = rows(&conn, "SELECT X'6g'").await.unwrap_err();
+    assert!(error.contains("hexadecimal"), "{error}");
+    let plan = rows(&conn, "EXPLAIN SELECT id FROM t WHERE k = X'00FF'").await;
+    assert!(plan.as_ref().unwrap().contains("k = X'00ff'"), "{plan:?}");
+}

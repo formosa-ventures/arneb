@@ -198,7 +198,7 @@ impl StorageUri {
     /// - `gs://bucket/path/to/file` → GCS
     /// - `abfss://container@account.dfs.core.windows.net/path` → Azure
     /// - `az://container/path` → Azure
-    /// - `file:///path/to/file` → Local
+    /// - `file:///path/to/file`, `file:/path/to/file` → Local
     /// - `/path/to/file` or `relative/path` → Local
     /// - on Windows, `C:\dir\file`, `C:/dir/file`, `\\?\C:\dir\file` and
     ///   `file:///C:/dir/file` → Local
@@ -304,8 +304,12 @@ pub(crate) fn split_uri(uri: &str) -> (StorageScheme, &str, &str) {
         let (container, path) = split_bucket_path(rest);
         (StorageScheme::Azure, container, path)
     } else {
-        // A local path, with or without `file://`.
-        let path = uri.strip_prefix("file://").unwrap_or(uri);
+        // A local path, with or without `file://`. Hadoop and Spark write
+        // `file:/path`.
+        let path = uri
+            .strip_prefix("file://")
+            .or_else(|| uri.strip_prefix("file:").filter(|p| p.starts_with('/')))
+            .unwrap_or(uri);
         (StorageScheme::Local, "", from_drive(path))
     }
 }
@@ -765,6 +769,10 @@ mod tests {
         assert_eq!(uri.scheme, StorageScheme::Local);
         assert_eq!(uri.bucket, "");
         assert_eq!(uri.path, "/data/local.parquet");
+        assert_eq!(
+            StorageUri::parse("file:/data/local.parquet").unwrap().path,
+            uri.path
+        );
     }
 
     #[test]

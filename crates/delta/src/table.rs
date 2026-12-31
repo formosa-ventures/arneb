@@ -24,6 +24,75 @@ const VERSION_PROP: &str = "delta.version";
 /// Table property carrying the ID of the table that was planned.
 const TABLE_ID_PROP: &str = "delta.table_id";
 
+/// Table property carrying the directory of a table that a metastore names.
+const LOCATION_PROP: &str = "delta.location";
+/// Tables whose last version [`DeltaTables`] keeps.
+const KEPT_TABLES: usize = 16;
+
+/// The Delta tables of a metastore, which names their directories.
+pub struct DeltaTables {
+    storage: Arc<StorageRegistry>,
+    /// Those used last, the latest at the end.
+    recent: std::sync::Mutex<Vec<Arc<DeltaTable>>>,
+}
+
+impl std::fmt::Debug for DeltaTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeltaTables").finish_non_exhaustive()
+    }
+}
+
+impl DeltaTables {
+    /// Tables whose directories are in `storage`.
+    pub fn new(storage: Arc<StorageRegistry>) -> Self {
+        Self {
+            storage,
+            recent: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn table(&self, location: &str) -> Result<Arc<DeltaTable>, ConnectorError> {
+        let mut recent = self.recent.lock().unwrap();
+        let table = match recent.iter().position(|t| t.name == location) {
+            Some(at) => recent.remove(at),
+            None => Arc::new(DeltaTable::new(self.storage.clone(), location)?),
+        };
+        if recent.len() >= KEPT_TABLES {
+            recent.remove(0);
+        }
+        recent.push(table.clone());
+        Ok(table)
+    }
+
+    /// The latest version of the table at `location`, for planning a query.
+    /// `canonical_name` is its schema and name in the metastore.
+    pub async fn provider(
+        &self,
+        location: &str,
+        canonical_name: (String, String),
+    ) -> Result<Arc<dyn TableProvider>, ConnectorError> {
+        let mut provider = self.table(location)?.latest_provider().await?;
+        provider
+            .properties
+            .insert(LOCATION_PROP.to_string(), location.to_string());
+        provider.canonical_name = Some(canonical_name);
+        Ok(Arc::new(provider))
+    }
+
+    /// The data source of a scan planned with [`Self::provider`], `None` if
+    /// `properties` are of another kind of table.
+    pub async fn data_source(
+        &self,
+        properties: &HashMap<String, String>,
+    ) -> Option<Result<Arc<dyn DataSource>, ConnectorError>> {
+        let location = properties.get(LOCATION_PROP)?;
+        Some(match self.table(location) {
+            Ok(table) => table.data_source(properties).await,
+            Err(e) => Err(e),
+        })
+    }
+}
+
 /// The Delta table in one directory (local or in an object store).
 pub struct DeltaTable {
     storage: Arc<StorageRegistry>,
@@ -113,12 +182,12 @@ impl DeltaTable {
     }
 }
 
-#[async_trait]
-impl FormatTable for DeltaTable {
-    async fn provider(&self) -> Result<Arc<dyn TableProvider>, ConnectorError> {
+impl DeltaTable {
+    async fn latest_provider(&self) -> Result<DeltaTableProvider, ConnectorError> {
         let Version { snapshot, files } = self.latest().await?;
         let (row_count, size_bytes) = totals(&files);
-        Ok(Arc::new(DeltaTableProvider {
+        Ok(DeltaTableProvider {
+            canonical_name: None,
             columns: snapshot.columns.iter().map(|c| c.info.clone()).collect(),
             properties: HashMap::from([
                 (VERSION_PROP.to_string(), snapshot.version().to_string()),
@@ -134,7 +203,14 @@ impl FormatTable for DeltaTable {
                 size_bytes: Some(size_bytes),
                 columns: HashMap::new(),
             },
-        }))
+        })
+    }
+}
+
+#[async_trait]
+impl FormatTable for DeltaTable {
+    async fn provider(&self) -> Result<Arc<dyn TableProvider>, ConnectorError> {
+        Ok(Arc::new(self.latest_provider().await?))
     }
 
     async fn data_source(
@@ -167,6 +243,7 @@ pub struct DeltaTableProvider {
     columns: Vec<ColumnInfo>,
     properties: HashMap<String, String>,
     statistics: TableStatistics,
+    canonical_name: Option<(String, String)>,
 }
 
 impl TableProvider for DeltaTableProvider {
@@ -182,8 +259,9 @@ impl TableProvider for DeltaTableProvider {
         Some(self.statistics.clone())
     }
 
-    /// Found by its exact configured name only.
+    /// `None` for one in a configuration file, which is found by its exact
+    /// name only.
     fn canonical_name(&self) -> Option<(String, String)> {
-        None
+        self.canonical_name.clone()
     }
 }

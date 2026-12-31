@@ -43,6 +43,21 @@ pub struct HiveTableMeta {
     /// Raw metastore parameters (e.g. `table_type=ICEBERG`,
     /// `metadata_location=...` for Iceberg tables).
     pub parameters: HashMap<String, String>,
+    /// Directory of the Delta transaction log and data, when applicable.
+    pub delta_location: Option<String>,
+}
+
+/// Spark may store a placeholder in the storage descriptor. Prefer the
+/// SerDe path when the provider marks the table as Delta.
+pub(crate) fn delta_location(
+    parameters: &HashMap<String, String>,
+    path: Option<&str>,
+    location: &str,
+) -> Option<String> {
+    let provider = parameters.get("spark.sql.sources.provider")?;
+    provider
+        .eq_ignore_ascii_case("delta")
+        .then(|| path.unwrap_or(location).to_owned())
 }
 
 /// Metadata operations shared by HMS and Glue. Hidden objects read as missing,

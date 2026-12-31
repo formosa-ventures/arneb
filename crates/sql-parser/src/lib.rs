@@ -21,6 +21,7 @@ pub mod ast;
 mod clauses;
 mod convert;
 mod nesting;
+mod table_version;
 
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -76,6 +77,7 @@ fn syntax_error(e: ParserError) -> ParseError {
 }
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement, ParseError> {
+    let (tokens, versions) = table_version::take(tokens).map_err(syntax_error)?;
     let statements = Parser::new(&GenericDialect {})
         .with_recursion_limit(nesting::PARSER_RECURSION)
         .with_tokens_with_locations(tokens)
@@ -92,7 +94,9 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
         ));
     }
 
-    Ok(statements.into_iter().next().unwrap())
+    let mut statement = statements.into_iter().next().unwrap();
+    table_version::attach(&mut statement, versions)?;
+    Ok(statement)
 }
 
 /// Collect table references in traversal order, excluding visible CTE names.
@@ -102,7 +106,26 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
 ///
 /// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
 pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
+    Ok(statement_references(sql)?.tables)
+}
+
+/// Routing information collected before conversion to Arneb's SQL subset.
+#[derive(Debug)]
+pub struct StatementReferences {
+    /// Table references in traversal order, excluding visible CTE names.
+    pub tables: Vec<TableReference>,
+    /// Whether the first token after whitespace and comments is SELECT.
+    pub starts_with_select: bool,
+}
+
+/// Collect table references and identify leading SELECTs in the same pass.
+///
+/// # Errors
+///
+/// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
+pub fn statement_references(sql: &str) -> Result<StatementReferences, ParseError> {
     use sqlparser::ast::{ObjectName, Query, VisitMut, VisitorMut};
+    use sqlparser::keywords::Keyword;
     use sqlparser::tokenizer::Token;
     use std::ops::ControlFlow;
 
@@ -158,6 +181,11 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
     }
 
     with_tokens(sql, |mut tokens: Vec<TokenWithSpan>| {
+        let starts_with_select = matches!(
+            tokens.iter().find(|t: &&TokenWithSpan| !matches!(t.token, Token::Whitespace(_))),
+            Some(TokenWithSpan { token: Token::Word(word), .. }) if word.keyword == Keyword::SELECT
+        );
+
         // PostgreSQL drivers use ~~ with ESCAPE. The generic dialect only
         // accepts ESCAPE after LIKE. Normalize the operator for routing only.
         for token in &mut tokens {
@@ -171,7 +199,10 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
 
         let _ = statement.visit(&mut collector);
 
-        Ok(collector.tables)
+        Ok(StatementReferences {
+            tables: collector.tables,
+            starts_with_select,
+        })
     })
 }
 
@@ -2022,7 +2053,19 @@ mod tests {
             // The span covers the whole reference, from the first part on.
             assert_eq!(col_ref.span.start.column, 8, "{sql}");
         }
-        assert!(parse("SELECT a.b.c.d.e FROM t").is_err());
+        // The parts past a full name are fields of a struct column.
+        let Statement::Query { query, .. } = parse("SELECT a.b.c.d.e FROM t").unwrap() else {
+            panic!("expected Query");
+        };
+        let SelectItem::UnnamedExpr(Expr::FieldAccess { expr, field, .. }) =
+            &select_body(&query).projection[0]
+        else {
+            panic!("expected field access");
+        };
+        assert_eq!(
+            (expr.to_string().as_str(), field.as_str()),
+            ("a.b.c.d", "e")
+        );
     }
 
     #[test]
@@ -2591,6 +2634,15 @@ mod tests {
     }
 
     #[test]
+    fn statement_references_skip_comments_before_select() {
+        let sql = "-- ignore\n/* nested /* SELECT */ */sElEcT* FROM pg_catalog.pg_class";
+        let references = statement_references(sql).unwrap();
+
+        assert!(references.starts_with_select);
+        assert_eq!(references.tables[0].table, "pg_class");
+    }
+
+    #[test]
     fn referenced_tables_ignore_literals_and_include_subqueries() {
         let tables = referenced_tables(
             "SELECT 'pg_class' FROM example \
@@ -2652,6 +2704,10 @@ mod tests {
     fn referenced_tables_reject_invalid_or_multiple_statements() {
         for sql in [
             "",
+            "/* SELECT */",
+            "/* unclosed SELECT",
+            "\"SELECT\" * FROM pg_catalog.pg_class",
+            "'SELECT' FROM pg_catalog.pg_class",
             "SELECT 'broken",
             "SELECT * FROM",
             "SELECT 1; SELECT version()",

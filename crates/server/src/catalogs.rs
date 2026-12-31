@@ -592,7 +592,7 @@ impl LiveCatalogs {
     }
 
     async fn build_inner(&self, spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
-        spec.check_writes_enabled()
+        spec.check_type_settings()
             .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
         match spec.catalog_type.as_str() {
             "hive" => self.build_hive(spec).await,
@@ -600,14 +600,16 @@ impl LiveCatalogs {
             "postgresql" => build_postgresql(spec).await,
             "mysql" => build_mysql(spec).await,
             "clickhouse" => build_clickhouse(spec).await,
+            "sqlserver" => build_sqlserver(spec).await,
+            "kafka" => build_kafka(spec).await,
             other => Err(CatalogBuildError::Invalid(format!(
                 "unsupported catalog type '{other}'"
             ))),
         }
     }
 
-    /// Hive (Iceberg tables in the same metastore are redirected to the
-    /// Iceberg reader by the Hive catalog).
+    /// Hive (Iceberg and Delta tables in the same metastore are redirected to
+    /// their readers by the Hive catalog).
     async fn build_hive(&self, spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
         let config = self.storage_for(spec).to_cloud_config();
 
@@ -624,8 +626,8 @@ impl LiveCatalogs {
             };
 
         let storage = Arc::new(StorageRegistry::with_config(config));
-        let provider = Arc::new(HiveCatalogProvider::new(client, storage.clone()));
-        let connector = Arc::new(arneb_hive::datasource::HiveConnectorFactory::new(storage));
+        let provider = Arc::new(HiveCatalogProvider::new(client, storage));
+        let connector = Arc::new(provider.connector_factory());
 
         tracing::info!(
             catalog = %spec.name,
@@ -1313,6 +1315,69 @@ async fn build_clickhouse(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogB
     })
 }
 
+/// Kafka. A bad config is `Invalid`; a failed connection `Unreachable`
+/// (the connector's errors never carry the password).
+async fn build_kafka(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
+    let config = spec
+        .kafka_config()
+        .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
+    let target = config.display_target();
+    let catalog = arneb_kafka::KafkaCatalog::connect(&spec.name, config)
+        .await
+        .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+    let c = catalog.config();
+    tracing::info!(
+        catalog = %spec.name,
+        target = %target,
+        max_connections = c.max_connections,
+        split_min_rows = c.split_min_rows,
+        max_splits = c.max_splits,
+        connect_timeout_secs = c.connect_timeout_secs,
+        pool_wait_timeout_secs = c.pool_wait_timeout_secs,
+        ssl_mode = %c.ssl_mode,
+        sasl_mechanism = c.sasl_mechanism.map_or("none", |m| m.as_str()),
+        "connected to kafka"
+    );
+    let connector = Arc::new(catalog.connector_factory());
+    Ok(BuiltCatalog {
+        provider: Arc::new(catalog),
+        connector,
+    })
+}
+
+/// SQL Server. A bad config is `Invalid`; a failed connection `Unreachable`
+/// (the connector's errors never carry the password).
+async fn build_sqlserver(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
+    let config = spec
+        .sqlserver_config()
+        .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
+    let target = config.display_target();
+    let catalog = arneb_sqlserver::SqlServerCatalog::connect(&spec.name, config)
+        .await
+        .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+    let c = catalog.config();
+    tracing::info!(
+        catalog = %spec.name,
+        target = %target,
+        server_version = catalog.server_version(),
+        max_connections = c.max_connections,
+        split_min_rows = c.split_min_rows,
+        max_splits = c.max_splits,
+        connect_timeout_secs = c.connect_timeout_secs,
+        pool_wait_timeout_secs = c.pool_wait_timeout_secs,
+        domain_compaction_threshold = c.domain_compaction_threshold,
+        snapshot_isolation = catalog.snapshot_isolation(),
+        ssl_mode = %c.ssl_mode,
+        encrypted = catalog.encrypted(),
+        "connected to sqlserver"
+    );
+    let connector = Arc::new(catalog.connector_factory());
+    Ok(BuiltCatalog {
+        provider: Arc::new(catalog),
+        connector,
+    })
+}
+
 /// Whether `a` and `b` serialize the same (raw secrets included).
 pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
     match (serde_json::to_value(a), serde_json::to_value(b)) {
@@ -1323,8 +1388,8 @@ pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 
 /// Checks a runtime catalog spec (D6): the name is 1–63 characters of
 /// `[a-z0-9_]` starting with a letter and not reserved; the type is `hive`
-/// (HMS or Glue), `iceberg` (with a valid `uri`), `postgresql`, `mysql` or
-/// `clickhouse` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
+/// (HMS or Glue), `iceberg` (with a valid `uri`), `postgresql`, `mysql`,
+/// `clickhouse`, `sqlserver` or `kafka` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
 /// the name: an update or drop of an existing catalog uses
 /// [`validate_spec_fields`], since config-seeded catalogs (such as
 /// `pg-prod`) were never held to the name rule.
@@ -1390,7 +1455,7 @@ fn hive_metastore(spec: &CatalogConfig) -> Result<HiveMetastore<'_>, String> {
 /// an update of a catalog that already exists under its name.
 pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
     let name = spec.name.as_str();
-    spec.check_writes_enabled().map_err(|e| e.to_string())?;
+    spec.check_type_settings().map_err(|e| e.to_string())?;
     match spec.catalog_type.as_str() {
         "hive" => {
             hive_metastore(spec)?;
@@ -1416,10 +1481,21 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
             ch.validate_url()
                 .map_err(|e| format!("catalog '{name}': {e}"))?;
         }
+        "kafka" => {
+            let kafka = spec.kafka_config().map_err(|e| e.to_string())?;
+            kafka
+                .validate_url()
+                .map_err(|e| format!("catalog '{name}': {e}"))?;
+        }
+        "sqlserver" => {
+            let ms = spec.sqlserver_config().map_err(|e| e.to_string())?;
+            ms.validate_url()
+                .map_err(|e| format!("catalog '{name}': {e}"))?;
+        }
         other => {
             return Err(format!(
-                "unsupported catalog type '{other}' (expected hive, iceberg, postgresql, mysql \
-                 or clickhouse)"
+                "unsupported catalog type '{other}' (expected hive, iceberg, postgresql, mysql, \
+                 clickhouse, sqlserver or kafka)"
             ))
         }
     }
@@ -1858,6 +1934,8 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
             // Without the checks these ask for, another server could answer.
             "ssl_mode": spec.ssl_mode,
             "ssl_root_cert": spec.ssl_root_cert,
+            // PLAIN shows the server the password, SCRAM does not.
+            "sasl_mechanism": spec.sasl_mechanism,
             "metastore_uri": spec.metastore_uri,
             "metastore": spec.metastore,
             "region": spec.region,
@@ -1876,13 +1954,17 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 }
 
 /// Whether a catalog of `catalog_type` accepts `url` as its
-/// `connection_url`. A `mysql` or `clickhouse` URL that validates carries no
+/// `connection_url`. A `mysql`, `clickhouse`, `sqlserver` or `kafka` URL that validates carries no
 /// password (the connector refuses one); any other type is read as
 /// PostgreSQL's.
 fn url_validates(catalog_type: &str, url: &str) -> bool {
     match catalog_type {
         "mysql" => arneb_mysql::MysqlConfig::new(url).validate_url().is_ok(),
         "clickhouse" => arneb_clickhouse::ClickhouseConfig::new(url)
+            .validate_url()
+            .is_ok(),
+        "kafka" => arneb_kafka::KafkaConfig::new(url).validate_url().is_ok(),
+        "sqlserver" => arneb_sqlserver::SqlServerConfig::new(url)
             .validate_url()
             .is_ok(),
         _ => arneb_postgresql::PostgresConfig::new(url)
@@ -1893,11 +1975,14 @@ fn url_validates(catalog_type: &str, url: &str) -> bool {
 
 /// The scheme prefix a refused URL of `catalog_type` keeps when redacted:
 /// `mysql://` (any case) for a `mysql` catalog, `http://` or `https://` for a
-/// `clickhouse` one, `postgresql://` or `postgres://` otherwise.
+/// `clickhouse` one, `sqlserver://` for a `sqlserver` one,
+/// `kafka://` for a `kafka` one, `postgresql://` or `postgres://` otherwise.
 fn scheme_len(catalog_type: &str, url: &str) -> Option<usize> {
     let schemes: &[&str] = match catalog_type {
         "mysql" => &["mysql://"],
         "clickhouse" => &["http://", "https://"],
+        "sqlserver" => &["sqlserver://"],
+        "kafka" => &["kafka://"],
         _ => return pg_scheme_len(url),
     };
     schemes
@@ -3534,6 +3619,42 @@ mod tests {
             .contains("requires connection_url"));
     }
 
+    /// A `sqlserver` spec: like `mysql`, its URL may not carry a password.
+    #[test]
+    fn sqlserver_specs_validate_and_redact() {
+        let with = |url: &str| {
+            spec(serde_json::json!({
+                "name": "ms", "type": "sqlserver",
+                "connection_url": url, "user": "app", "password": "hunter2"
+            }))
+        };
+        let ok = with("sqlserver://db.internal:1433/sales");
+        assert_eq!(validate_spec(&ok), Ok(()));
+        let shown = redacted_spec(&ok);
+        assert_eq!(
+            shown["connection_url"],
+            "sqlserver://db.internal:1433/sales"
+        );
+        assert_eq!(shown["password"], REDACTED);
+        assert_eq!(secret_fields(&ok), vec!["password"]);
+        assert!(!same_destination(&ok, &with("sqlserver://elsewhere/sales")));
+
+        for url in [
+            "sqlserver://app:hunter2@db/sales",
+            "SQLSERVER://app:hunter2@db/sales",
+            "sqlserver://db/sales;password=hunter2",
+            "Server=db;Password=hunter2",
+        ] {
+            let s = with(url);
+            let e = validate_spec(&s).unwrap_err();
+            assert!(!e.contains("hunter2"), "{e}");
+            let shown = redacted_spec(&s);
+            assert!(!shown.to_string().contains("hunter2"), "{shown}");
+            let kept = shown["connection_url"].as_str().unwrap();
+            assert!(kept.ends_with(REDACTED), "{kept}");
+        }
+    }
+
     /// A `clickhouse` spec: like `mysql`, its URL may not carry credentials.
     #[test]
     fn clickhouse_specs_validate_and_redact() {
@@ -3570,6 +3691,47 @@ mod tests {
         assert!(validate_spec(&no_url)
             .unwrap_err()
             .contains("requires connection_url"));
+    }
+
+    /// A `kafka` spec: several servers, and no credentials in the URL.
+    #[test]
+    fn kafka_specs_validate_and_redact() {
+        let with = |url: &str, mechanism: &str| {
+            spec(serde_json::json!({
+                "name": "events", "type": "kafka", "connection_url": url,
+                "user": "app", "password": "hunter2", "sasl_mechanism": mechanism
+            }))
+        };
+        let scram = "SCRAM-SHA-256";
+        let ok = with("kafka://a:9092,b:9092", scram);
+        assert_eq!(validate_spec(&ok), Ok(()));
+        let shown = redacted_spec(&ok);
+        assert_eq!(shown["connection_url"], "kafka://a:9092,b:9092");
+        assert_eq!(shown["password"], REDACTED);
+        assert_eq!(secret_fields(&ok), vec!["password"]);
+        assert!(!same_destination(
+            &ok,
+            &with("kafka://a:9092,evil:9092", scram)
+        ));
+        // PLAIN would show the stored password to whoever answers.
+        assert!(!same_destination(
+            &ok,
+            &with("kafka://a:9092,b:9092", "PLAIN")
+        ));
+
+        for url in ["kafka://app:hunter2@a:9092", "a:9092,app:hunter2@b:9092"] {
+            let s = with(url, scram);
+            let e = validate_spec(&s).unwrap_err();
+            assert!(!e.contains("hunter2"), "{e}");
+            let shown = redacted_spec(&s);
+            assert!(!shown.to_string().contains("hunter2"), "{shown}");
+        }
+        let on_mysql = spec(serde_json::json!({
+            "name": "my", "type": "mysql", "connection_url": "mysql://h", "sasl_mechanism": "PLAIN"
+        }));
+        assert!(validate_spec(&on_mysql)
+            .unwrap_err()
+            .contains("sasl_mechanism"));
     }
 
     /// An `iceberg` spec: the OAuth2 secret (or token) is the `password`,

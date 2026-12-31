@@ -799,14 +799,18 @@ export interface components {
             oauth2_server_uri?: string;
             password?: string;
             region?: string;
+            /** @description `kafka`: how `user` authenticates: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`. */
+            sasl_mechanism?: string;
+            /** @description `sqlserver`: read under `SNAPSHOT` isolation when the database allows it (default `true`). */
+            snapshot_isolation_enabled?: boolean;
             split_min_rows?: number;
-            /** @description `postgresql`, `mysql`: `disable`, `prefer` (default), `require`, `verify-ca` (`postgresql` only) or `verify-full`. */
+            /** @description `postgresql`, `mysql`, `sqlserver`, `kafka`: `disable` (default for `kafka`), `prefer` (default for the others, not for `kafka`), `require`, `verify-ca` (`postgresql` and `kafka` only) or `verify-full`. */
             ssl_mode?: string;
-            /** @description `postgresql`, `mysql`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's. */
+            /** @description `postgresql`, `mysql`, `sqlserver`, `kafka`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's (`sqlserver`: besides them). */
             ssl_root_cert?: string;
             storage?: Record<string, never>;
             topn_pushdown_enabled?: boolean;
-            /** @description `hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql` or `clickhouse` (need `connection_url`). */
+            /** @description `hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver` or `kafka` (need `connection_url`). */
             type: string;
             /** @description `iceberg`: base URL of the REST catalog, without `/v1`. */
             uri?: string;

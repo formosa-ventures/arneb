@@ -69,7 +69,7 @@ impl TypeCoercion {
 
 // Casts can convert an input of a different type. Keep their hints separate
 // until comparisons and arithmetic have established the required input types.
-struct CoercionContext<'a> {
+pub(super) struct CoercionContext<'a> {
     dialect: SqlDialect,
     param_types: &'a mut HashMap<usize, DataType>,
     cast_hints: HashMap<usize, DataType>,
@@ -154,6 +154,7 @@ impl AnalysisPass for TypeCoercion {
         };
 
         let plan = analyze_plan(plan, &mut coercion)?;
+        super::map_keys::check(&plan)?;
 
         for (index, hint) in coercion.cast_hints.drain() {
             coercion.param_types.entry(index).or_insert(hint);
@@ -723,6 +724,26 @@ fn coerce_mod_args(
     }
 }
 
+/// `__is_distinct_from(a, b)`, planned for `a IS [NOT] DISTINCT FROM b`,
+/// compares what `a = b` compares. Out of line as [`coerce_mod_args`].
+#[inline(never)]
+fn coerce_distinct_from_args(
+    args: Vec<PlanExpr>,
+    schema: &[ColumnInfo],
+    location: Option<arneb_common::error::Location>,
+    ctx: &mut CoercionContext<'_>,
+) -> Result<Vec<PlanExpr>, PlanError> {
+    match <[PlanExpr; 2]>::try_from(args) {
+        Ok([left, right]) => {
+            let op = ast::BinaryOp::Eq;
+            let (left, right) = json::comparison_operands(left, &op, right, schema, location)?;
+            let (left, right) = unify_binary_operands(left, right, &op, schema, location, ctx)?;
+            Ok(vec![left, right])
+        }
+        Err(args) => Ok(args),
+    }
+}
+
 fn coerce_expr(
     expr: PlanExpr,
     schema: &[ColumnInfo],
@@ -903,6 +924,10 @@ fn coerce_expr(
                 args = coerce_mod_args(args, schema, span.map(|s| s.start), ctx)?;
             }
 
+            if name.eq_ignore_ascii_case("__is_distinct_from") {
+                args = coerce_distinct_from_args(args, schema, span.map(|s| s.start), ctx)?;
+            }
+
             if name.eq_ignore_ascii_case("round")
                 && args.get(1).and_then(untyped_parameter_index).is_some()
             {
@@ -913,6 +938,8 @@ fn coerce_expr(
                     ctx,
                 )?;
             }
+
+            args = super::array_functions::coerce_arguments(&name, args, schema, span, ctx)?;
 
             let order_by = coerce_order_by(order_by, schema, ctx)?;
             json::check_function(&name, &args, schema, span)?;
@@ -934,13 +961,17 @@ fn coerce_expr(
 
             // A direct cast can supply a missing input type. Further casts of
             // the same parameter convert that input to their own target types.
-            if let Some(index) = untyped_parameter_index(&expr) {
+            let parameter = untyped_parameter_index(&expr).filter(|_| data_type != DataType::Json);
+            if let Some(index) = parameter {
                 ctx.cast_hints
                     .entry(index)
                     .or_insert_with(|| data_type.cast_result_type());
             }
             if plan_expr_type(&expr, schema) == Some(DataType::Json) {
                 return json::cast_from_json(expr, data_type, span);
+            }
+            if data_type == DataType::Json {
+                return super::array_functions::cast_to_json(expr, schema, span);
             }
 
             Ok(PlanExpr::Cast {
@@ -1583,7 +1614,8 @@ fn array_items(array: &PlanExpr) -> Option<Vec<PlanExpr>> {
 }
 
 /// `coerce_expr` for [`PlanExpr::ArrayElement`]: the operand must be an
-/// array (or an untyped NULL) and the index an integer. Out of line so the
+/// array (or an untyped NULL) and the index an integer, or the operand a map
+/// and the index a key of it. Out of line so the
 /// recursive `coerce_expr` frame stays small.
 #[inline(never)]
 #[allow(clippy::boxed_local)]
@@ -1596,17 +1628,20 @@ fn coerce_array_element(
     let array = coerce_expr(array, schema, ctx)?;
     let index = coerce_expr(index, schema, ctx)?;
 
-    if let Some(i) = untyped_parameter_index(&index) {
-        record_parameter(i, &DataType::Int64, None, ctx)?;
-    }
-
     match plan_expr_type(&array, schema) {
         None | Some(DataType::Null) | Some(DataType::List(_)) => {}
+        Some(DataType::Map(key, _)) => {
+            let index = coerce_map_key(index, &key, schema, ctx)?;
+            return Ok(PlanExpr::ArrayElement(Box::new((array, index))));
+        }
         Some(t) => {
             return Err(PlanError::invalid_expression(format!(
-                "cannot subscript type {t} because it is not an array"
+                "cannot subscript type {t} because it is not an array or a map"
             )))
         }
+    }
+    if let Some(i) = untyped_parameter_index(&index) {
+        record_parameter(i, &DataType::Int64, None, ctx)?;
     }
     match plan_expr_type(&index, schema) {
         None
@@ -1619,6 +1654,41 @@ fn coerce_array_element(
         }
     }
     Ok(PlanExpr::ArrayElement(Box::new((array, index))))
+}
+
+/// The subscript of a map with keys of type `key`, in the common type of the
+/// two: `m[3000000000]` on a map with INTEGER keys has no entry, it is no
+/// overflow. The lookup casts the keys to it.
+pub(super) fn coerce_map_key(
+    index: PlanExpr,
+    key: &DataType,
+    schema: &[ColumnInfo],
+    ctx: &mut CoercionContext<'_>,
+) -> Result<PlanExpr, PlanError> {
+    if untyped_parameter_index(&index).is_some() {
+        return record_and_annotate_parameter(index, key, None, ctx);
+    }
+    let Some(found) = plan_expr_type(&index, schema) else {
+        return Ok(index);
+    };
+    if &found == key || found == DataType::Null {
+        return Ok(index);
+    }
+    let site = CoercionSite::Binary {
+        left_is_literal: is_literal_like(&index),
+        right_is_literal: false,
+    };
+    match common_supertype(&found, key, site) {
+        Some(common) if common == found => Ok(index),
+        Some(common) => Ok(PlanExpr::Cast {
+            expr: Box::new(index),
+            data_type: common,
+            span: None,
+        }),
+        None => Err(PlanError::invalid_expression(format!(
+            "subscript of type {found} does not fit a map with keys of type {key}"
+        ))),
+    }
 }
 
 /// `coerce_expr` for [`PlanExpr::GetField`]: checks the field exists in the
@@ -1642,7 +1712,7 @@ fn coerce_get_field(
 /// (`$n` in the array position is `List(type of expr)`), and a bare NULL
 /// array is a NULL of `List(type of expr)`.
 #[inline(never)]
-fn unify_array_contains(
+pub(super) fn unify_array_contains(
     expr: PlanExpr,
     array: PlanExpr,
     schema: &[ColumnInfo],

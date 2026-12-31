@@ -1,10 +1,10 @@
 [workspace]
-members = ["crates/common", "crates/sql-parser", "crates/catalog", "crates/planner", "crates/execution", "crates/connectors", "crates/engine", "crates/arneb", "crates/protocol", "crates/state", "crates/server", "crates/scheduler", "crates/spool", "crates/rpc", "crates/hive", "crates/iceberg", "crates/delta", "crates/rdbms", "crates/postgresql", "crates/mysql", "crates/clickhouse", "crates/hive-metastore", "crates/hive-metastore/thrift_build"]
+members = ["crates/common", "crates/sql-parser", "crates/catalog", "crates/planner", "crates/execution", "crates/connectors", "crates/engine", "crates/arneb", "crates/protocol", "crates/state", "crates/server", "crates/scheduler", "crates/spool", "crates/rpc", "crates/hive", "crates/iceberg", "crates/delta", "crates/rdbms", "crates/postgresql", "crates/mysql", "crates/clickhouse", "crates/sqlserver", "crates/kafka", "crates/hive-metastore", "crates/hive-metastore/thrift_build"]
 exclude = ["benchmarks/tpch", "python"]
 resolver = "2"
 
 [workspace.package]
-version = "0.3.8"
+version = "0.3.9"
 edition = "2021"
 rust-version = "1.89.0"
 license = "Apache-2.0"
@@ -85,6 +85,11 @@ deadpool-postgres = { version = "0.14", default-features = false, features = ["r
 # MySQL client + pool for the mysql connector (crates/mysql). TLS through
 # rustls and the pure-Rust zlib, so it links no system library.
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "rustls-tls", "tls12", "aws-lc-rs"] }
+
+# SQL Server client for the sqlserver connector (crates/sqlserver), and the
+# pool its connections are kept in (the one deadpool-postgres is built on).
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls"] }
+deadpool = { version = "0.13", default-features = false, features = ["managed", "rt_tokio_1"] }
 
 # TLS to remote databases (crates/rdbms, crates/postgresql, crates/mysql)
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }

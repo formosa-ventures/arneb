@@ -8,8 +8,10 @@ engine (Trino, Spark, Flink) writes, in place. It finds them through:
 - an **[Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/)**:
   `iceberg.catalog.type=rest` in Trino.
 
-Reads use the table's **current snapshot**. Tables in a REST catalog can also
-take [`INSERT` and `CREATE TABLE AS SELECT`](#writing), if you turn that on. Everything else is read-only.
+Reads use the table's **current snapshot**, or [an earlier one](#time-travel) if
+the query asks for it. Tables in a REST catalog can also take [`INSERT` and
+`CREATE TABLE AS SELECT`](#writing), if you turn that on. Everything else is
+read-only.
 
 ## Hive Metastore
 
@@ -135,6 +137,20 @@ server around the commit.
 All three support the `stage-create` that `CREATE TABLE` needs. The tests used an
 S3-compatible store and the same storage credentials for every engine.
 
+### Writing on a cluster
+
+With workers, the tasks that produce the rows also write them: each task has
+files of its own, and the coordinator only commits. The workers need the same
+access to the bucket as the coordinator. A table can thus get a file per
+worker from a small `INSERT ... SELECT`.
+
+The coordinator writes the rows itself when it has to handle them last, as for
+a `LIMIT` or `VALUES`. With an `ORDER BY`, one task writes all rows, in order.
+
+If a worker is lost, the statement fails and has written nothing, or runs again
+with [`retry_policy = "query"`](/guide/distributed). Files of the lost worker
+can [stay behind](#files-left-behind).
+
 ### What a statement guarantees
 
 - **All rows or none.** The rows of a statement appear in one new snapshot.
@@ -221,6 +237,10 @@ the rows by the partition columns to load many partitions at once:
 INSERT INTO lake.sales.events SELECT * FROM hive.raw.events ORDER BY event_day;
 ```
 
+On a cluster every task writes the partitions of its own rows, so a partition
+gets up to one file per task. The `ORDER BY` helps there too: one task then
+writes everything.
+
 ### Tables that are refused
 
 Arneb refuses a table it could not write correctly, before it writes a file:
@@ -228,14 +248,62 @@ Arneb refuses a table it could not write correctly, before it writes a file:
 - a format version other than 2;
 - a table partitioned by a transform Arneb does not know, or by a `uuid`
   column itself (`bucket(id, 16)` is fine);
-- a table with a column of a type Arneb does not read (`time`, `struct`,
-  `list`, `map`) or cannot write;
+- a table with a `struct`, `list`, `map` or `time` column, or one of another
+  type Arneb cannot write;
 - a table whose `write.format.default` is not Parquet;
 - a table whose schema changed between planning and writing. Run the statement
   again.
 
 A sort order is not applied: the rows are correct, but filters skip fewer
 files until the table is compacted.
+
+## Time Travel
+
+A query can read a table as it was at an earlier snapshot, with Trino's syntax.
+The clause goes behind the table's name and before its alias:
+
+```sql
+-- By time: the snapshot that was current then
+SELECT * FROM lake.sales.orders FOR TIMESTAMP AS OF TIMESTAMP '2026-12-01 09:00:00';
+SELECT * FROM lake.sales.orders FOR TIMESTAMP AS OF current_timestamp - INTERVAL '1' DAY;
+
+-- By snapshot ID, or by the name of a tag or branch
+SELECT * FROM lake.sales.orders FOR VERSION AS OF 6289287513460777583;
+SELECT * FROM lake.sales.orders FOR VERSION AS OF 'end-of-year';
+
+-- What has changed since
+SELECT now.id, old.total, now.total
+FROM lake.sales.orders AS now
+JOIN lake.sales.orders FOR VERSION AS OF 6289287513460777583 AS old ON now.id = old.id
+WHERE now.total <> old.total;
+
+-- Keep the old rows in a table of their own
+CREATE TABLE lake.sales.orders_before AS
+SELECT * FROM lake.sales.orders FOR VERSION AS OF 6289287513460777583;
+```
+
+It works for tables in a Hive Metastore and in a REST catalog.
+
+- **Columns are those of that time.** A column that was added later is not
+  there, a dropped one is back, and a renamed one has its old name. This also
+  holds for branches. (Trino does the same.) Some format v1 tables do not
+  record the schema of a snapshot; those are read with the current columns.
+- **The value is a constant**: a literal, a parameter, or an expression without
+  columns and subqueries. A `DATE` means midnight, and a date or timestamp
+  without a time zone is UTC. A time in the future is refused.
+- **Snapshots expire.** Once `expire_snapshots` has removed a snapshot, or if
+  the table is younger than the time you ask for, the query fails with an
+  error (SQLSTATE `22023`). It never falls back to other rows.
+- **Time follows the table's history**, not the time the rows were written: after
+  a rollback, a time before it shows what readers saw then.
+- **Not for views and `WITH` queries**, nor for the tables of other connectors.
+  These are refused. A view's own query may use the clause.
+
+Arneb does not have the metadata tables that list snapshots yet. In Trino:
+
+```sql
+SELECT snapshot_id, committed_at, operation FROM "orders$snapshots" ORDER BY committed_at;
+```
 
 ## Schema Evolution
 
@@ -267,7 +335,16 @@ property isn't set, it matches columns by their current names.
 | `timestamptz` / `timestamptz_ns` | Timestamp(µs / ns, UTC) |
 | `string` | Utf8 |
 | `uuid`, `fixed[L]`, `binary` | Binary |
-| `time`, `struct`, `list`, `map` | Not supported yet. The column is hidden and a warning is logged |
+| `struct` / `list` / `map` | Struct / List / Map of the types above |
+| `time` | Not supported yet. The column is hidden and a warning is logged, also when the `time` is inside a nested type |
+
+The fields of a struct follow schema changes as columns do, at every level:
+renamed and reordered fields read correctly, a field that a data file does not
+have is NULL, and a dropped field does not come back under a new one of the
+same name. A query reads all of a nested column, even if it uses one field, and
+filters on a field do not skip files. See
+[Struct Fields](../sql/expressions.md#struct-fields) and
+[ARRAY](../sql/expressions.md#array-constructor-and-any-all) for how to read the parts.
 
 ## Supported and Unsupported Features
 
@@ -288,7 +365,8 @@ property isn't set, it matches columns by their current names.
 | `INSERT`, `CREATE TABLE` and `DROP TABLE` in a REST catalog | ✅ Off by default, see [Writing](#writing) |
 | Writes to tables in a Hive Metastore | ❌ Read-only |
 | `DELETE`, `UPDATE`, `MERGE` | ❌ Not supported |
-| Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ❌ Planned follow-up |
+| Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ✅ See [Time Travel](#time-travel) |
+| Metadata tables (`"orders$snapshots"`) | ❌ Planned follow-up |
 | Glue and JDBC catalogs | ❌ Planned follow-up |
 
 ### File pruning

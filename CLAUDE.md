@@ -62,6 +62,10 @@ cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-mys
 docker compose up -d clickhouse                             # ClickHouse 26.8 on :8124 (HTTP) for the clickhouse connector
 docker compose run --rm clickhouse-tpch-seed                # TPC-H dims into clickhouse.tpch_mixed
 cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-clickhouse.toml  # hive facts + clickhouse dims (queries-mixed-clickhouse/)
+docker compose up -d sqlserver                              # SQL Server 2022 (amd64 image) on :1434 for the sqlserver connector
+docker compose run --rm sqlserver-tpch-seed                 # TPC-H dims into sqlserver.tpch_mixed
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-sqlserver.toml  # hive facts + sqlserver dims (queries-mixed-sqlserver/)
+docker compose up -d --wait kafka                           # Kafka 4.4 on :9094 (SASL :9095, SASL+TLS :9096) for the kafka connector
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```
@@ -182,7 +186,7 @@ crates/
 │                  # PlanFragmenter for distributed execution
 ├── execution/     # Physical operators (scan, filter, project, join, aggregate,
 │                  # sort, limit, semi-join, set ops, window, explain),
-│                  # ScalarFunction trait + 95 built-in functions,
+│                  # ScalarFunction trait + 108 built-in functions,
 │                  # DataSource trait, ExecutionContext
 ├── connectors/    # ConnectorFactory/ConnectorRegistry/DDLProvider traits,
 │                  # memory + file (CSV/Parquet) connectors,
@@ -199,7 +203,8 @@ crates/
 │                  # column resolution over the shared connectors::parquet_scan.
 │                  # v2 delete files applied in the scan (deletes.rs).
 │                  # See docs/connectors/iceberg.md.
-├── delta/         # Read-only Delta Lake tables by path (`[[tables]] format = "delta"`):
+├── delta/         # Read-only Delta Lake tables, by path (`[[tables]] format = "delta"`) and
+│                  # in a hive catalog's metastore (`DeltaTables`):
 │                  # `delta_kernel` reads the log (snapshot.rs), the shared Parquet scan the
 │                  # files (datasource.rs). The version travels in the plan. `delta_kernel` is
 │                  # pinned: from 0.31 it needs a newer Rust than `rust-version`.
@@ -216,12 +221,23 @@ crates/
 │                  # mapping, collation-aware MysqlDialect (strings pushed only
 │                  # under *_bin NO PAD), mysql_async binary protocol → Arrow.
 │                  # Aggregate, TopN and same-catalog join pushdown (pushdown.rs).
+│                  # MariaDB, StarRocks and Doris too, told apart at connect (product.rs).
 │                  # Live tests need ARNEB_TEST_MYSQL_URL (docker compose up -d mysql).
 ├── clickhouse/    # Read-only ClickHouse catalog (`type = "clickhouse"`) on arneb-rdbms:
 │                  # HTTP interface with FORMAT ArrowStream (decode.rs accepts only a
 │                  # stream with its end marker), type mapping from system.columns,
 │                  # projection/filter/aggregate pushdown, one stream per table.
 │                  # Live tests need ARNEB_TEST_CLICKHOUSE_URL (docker compose up -d clickhouse).
+├── sqlserver/     # Read-only SQL Server catalog (`type = "sqlserver"`, one database) on
+│                  # arneb-rdbms: TDS through `tiberius`, discovery from `sys.*`, filters
+│                  # pushed with typed literals (no strings), PK splits, SNAPSHOT
+│                  # isolation if the database allows it. Live tests need
+│                  # ARNEB_TEST_SQLSERVER_URL (docker compose up -d sqlserver).
+├── kafka/         # Read-only Kafka catalog (`type = "kafka"`), each topic a table with
+│                  # Trino's `_message`, `_partition_offset`, ... columns. Own client over the
+│                  # message encodings of `kafka-protocol` (client.rs); offset ranges are fixed
+│                  # at planning and carried in the plan (split.rs); committed messages only
+│                  # (records.rs). Live tests need ARNEB_TEST_KAFKA_URL (docker compose up -d kafka).
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.
@@ -310,19 +326,19 @@ Aggregates take `FILTER (WHERE ...)` (rewritten to CASE in the parser), also as 
 `read_parquet('glob')`, `read_csv('glob', header => true, delim => ',')` and `FROM 'path'` query Parquet and CSV files (local or object store) without registering a table; off on a server unless `[files] enabled = true` (`docs/sql/files.md`, v0.3 E3)
 
 ### Arrays
-`ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with ORDER BY), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)
+`ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with ORDER BY), UNNEST in FROM (`planner/unnest.rs`: a `ProjectSet` over what is left of it; also maps, arrays of structs, `WITH ORDINALITY`), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)
 
 ### APPROX_DISTINCT
 Trino's HyperLogLog aggregate with the optional maximum error (`crates/execution/src/approx_distinct.rs`); workers send mergeable sketches (`docs/sql/advanced.md#approx_distinct`)
 
-### Scalar Functions (95, Trino semantics — full reference in `docs/sql/functions.md`)
+### Scalar Functions (108, Trino semantics — full reference in `docs/sql/functions.md`)
 Conditional: IF (desugared to CASE in the parser), TRY (handled in `expression.rs`), GREATEST, LEAST
 String: UPPER, LOWER, SUBSTRING, TRIM, LTRIM, RTRIM, CONCAT (`||`), CONCAT_WS, LENGTH, REPLACE, POSITION, STRPOS, SPLIT_PART, STARTS_WITH, REVERSE, LPAD, RPAD, CHR, CODEPOINT, TRANSLATE, LEVENSHTEIN_DISTANCE, HAMMING_DISTANCE
 Regex: REGEXP_LIKE, REGEXP_EXTRACT, REGEXP_REPLACE, REGEXP_COUNT
 Math: ABS, ROUND, CEIL, FLOOR, TRUNCATE, MOD, POWER, SQRT, CBRT, EXP, LN, LOG2, LOG10, LOG, SIGN, PI, E, RANDOM, DEGREES, RADIANS, SIN/COS/TAN, ASIN/ACOS/ATAN/ATAN2, SINH/COSH/TANH, NAN, INFINITY, IS_NAN, IS_FINITE, IS_INFINITE
 Date: EXTRACT, CURRENT_DATE, NOW, DATE_TRUNC, DATE_ADD, DATE_DIFF, YEAR, QUARTER, MONTH, WEEK, DAY, DAY_OF_WEEK, DAY_OF_YEAR, YEAR_OF_WEEK, HOUR, MINUTE, SECOND, MILLISECOND, LAST_DAY_OF_MONTH, DATE, FROM_UNIXTIME, TO_UNIXTIME, DATE_FORMAT, DATE_PARSE, FORMAT_DATETIME
 JSON (`DataType::Json`, stored as text; casts and `=` are lowered by the planner in `analyzer/json.rs`): JSON_EXTRACT, JSON_EXTRACT_SCALAR, JSON_PARSE, JSON_FORMAT
-Array: ARRAY_JOIN
+Array and map: ARRAY_JOIN, CARDINALITY, ELEMENT_AT, CONTAINS, ARRAY_POSITION, ARRAY_DISTINCT, ARRAY_SORT, ARRAY_MAX, ARRAY_MIN, SLICE, SEQUENCE, MAP_KEYS, MAP_VALUES, MAP_ENTRIES (argument types in `analyzer/array_functions.rs`)
 Aliases: CEILING, POW, RAND, DAY_OF_MONTH, DOW, DOY, WEEK_OF_YEAR, YOW, CURRENT_TIMESTAMP, LOCALTIMESTAMP
 
 Adding a function: implement `ScalarFunction` in `crates/execution/src/functions/`, register it, and add its return type to `function_return_type` in `crates/planner/src/analyzer/mod.rs` (the `planner_and_registry_return_types_agree` test enforces they match — `ProjectionExec` casts results to the planned type).
@@ -357,7 +373,7 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.6: E6 first slice, databases on disk: `Connection::open(dir)`, `arneb.connect(database=)`, `arneb sql --db` (#574, refs #371); A5 finished: TS client (`clients/typescript`, private), Python remote client and handler query parameters checked against the OpenAPI document (#570, closes #381); C5 CLI packaging: release binaries (Linux: glibc 2.28), `install.sh`, Homebrew, `cargo binstall` (#569, #589); Helm chart on GHCR (#615); MySQL same-catalog join pushdown, off by default (#587); wrong results fixed: Parquet scan column order (#604), look-alike expressions (#596), subquery key types (#597), join under OR subqueries (#595), long IN lists (#606), window call coercion (#607), scalar subquery types (#609); `mod()` is `%` (#611); long operator chains (#612); set-operation state and channel batches on the pool (#568, #575); partial aggregate state bounded (#580); AVG over DECIMAL split across workers (#593); 1 MiB HTTP/2 frames between nodes (#613); macOS tests run daily in `macos.yml`, not on PRs (#616)
 - v0.3.7: the rest of A4 (read-only API tokens #623, query tags from Trino and pgwire clients #624, `[agent_api] audit_statements` #625); A6 read-only Arrow Flight SQL endpoint, off by default (#566, #675, #681); `.deb`/`.rpm` packages (#592) and Python wheels (#588) on each release; Iceberg REST catalogs (#642), v2 delete files (#643), file pruning (#645) and `INSERT`, off by default (#656, #664, #678, #686, #692; #640); Hive files skipped by partition filters (#641); ClickHouse connector (#662); views (#660), CUBE / GROUPING SETS (#658), LAG/LEAD/FIRST_VALUE/LAST_VALUE/NTILE (#657), `FILTER (WHERE ...)` (#663, #688), JSON functions and `approx_distinct` (#661); `DISTINCT` aggregates and set operations spill (#620, #621), top-k for `ORDER BY ... LIMIT` (#618, #677); planner (#585, #628); wrong results fixed: Hive Parquet columns by name (#627), INT96 dates (#650), `VARCHAR(n)` casts (#648), `-0.0` (#654), NaN (#674), group keys past 4 GiB (#676), `random()` sort keys (#691); pgwire parameters (#577, #582, #679, #682, #683)
 - v0.3.8: Iceberg REST catalogs: `CREATE TABLE AS` (#694, refs #640; check with `scripts/iceberg-write-smoke.py`), branch retention settings kept and lost races as `40001` (#709), whole manifests skipped by partition summaries (#699, closes #639); Parquet columns of types SQL does not have (#718, refs #708; left: a file with a `time64` or `duration` column); `arneb mcp --db` (#706, refs #371); the embedded engine on Windows, built from source, tests in `windows.yml` (#717); scalar subqueries in every operator (#703); wrong values fixed: `INSERT` (#696) and array casts (#715) convert as `CAST`, CSV codes with leading zeros are text (#716), text that is no number is an error (#697); `CREATE TABLE` refuses the clauses it ignored (#713, breaking); zoned literals next to nanosecond columns (#714); Describe over `system.runtime.queries` (#701)
-- on main since v0.3.8, not released yet: Iceberg writes (refs #640): `INSERT` into partitioned tables (#719), `CREATE TABLE` and `DROP TABLE` in REST catalogs
+- v0.3.9: Iceberg writes (refs #640): `INSERT` into partitioned tables (#719), `CREATE TABLE` and `DROP TABLE` in REST catalogs (#734), workers write the files (#738; `remote_write.rs`, `write_stages.rs`); Iceberg time travel, `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF` (the clause is cut out of the tokens before sqlparser, `sql-parser/table_version.rs`; `TableProvider::at_version`; scans are told apart by `arneb_planner::scan_name`, never by the table's name alone) (#747); connectors: Delta Lake by path (#726, #736) and in HMS (#739), SQL Server (#752, #635), Kafka (#754), MariaDB / StarRocks / Doris (#750), ClickHouse aggregate pushdown (#732), `ssl_mode` for PostgreSQL and MySQL (#725); array, map and struct columns (#741, #751, #753), `UNNEST` in FROM (#756), array and map functions (#757); ROWS frames and the WINDOW clause (#728), `max_by` / `approx_percentile` / `listagg` (#730), `IS DISTINCT FROM` (#759), `VARBINARY` keys and `X'...'` (#749); ignored clauses are errors (#724, breaking); equal stages of a query run once (#735); hyper 1.13 against hanging Flight calls (#758); a lost worker found behind a lost reader (#764; some cases left); window keys by value (#765); bytea text with `\x` (#768)
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
 - later: the rest of E6 (compaction, #371), publishing the TS client
 

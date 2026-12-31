@@ -76,7 +76,7 @@ pub use dynamic_filter_collector::DynamicFilterCollector;
 pub use dynamic_filter_publisher::{
     build_partition_domain_for_column, DynamicFilterPublisher, DynamicFilterPublisherRef,
 };
-pub use expression::cast_array;
+pub use expression::{cast_array, evaluate_constant};
 pub use functions::{default_registry, FunctionRegistry, ScalarFunction};
 pub use operator::ExecutionPlan;
 pub use optimizer::{OptimizationRule, PhysicalPlanOptimizer};

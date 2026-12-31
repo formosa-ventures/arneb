@@ -162,6 +162,8 @@ impl QueryPlanner<'_> {
         let planner = QueryPlanner {
             copied_nodes: Arc::clone(&self.copied_nodes),
             scan_stats: Arc::clone(&self.scan_stats),
+            version_stats: Arc::clone(&self.version_stats),
+            evaluate_constant: self.evaluate_constant,
             planning_parallelism: self.planning_parallelism,
             distributed: self.distributed,
             dynamic_filters: self.dynamic_filters,
@@ -189,7 +191,10 @@ impl QueryPlanner<'_> {
 
 /// `plan` with the casts its expressions need, which settle the types of
 /// its columns.
-fn coerce_types(plan: LogicalPlan, dialect: SqlDialect) -> Result<LogicalPlan, PlanError> {
+pub(super) fn coerce_types(
+    plan: LogicalPlan,
+    dialect: SqlDialect,
+) -> Result<LogicalPlan, PlanError> {
     let mut ctx = AnalyzerContext::new();
     ctx.dialect = dialect;
     Analyzer::new(vec![Box::new(TypeCoercion::new())]).run(plan, &mut ctx)
@@ -255,7 +260,8 @@ fn in_view(name: &TableReference, e: PlanError) -> PlanError {
         PlanError::View(_)
         | PlanError::AccessDenied(_)
         | PlanError::SourceUnavailable(_)
-        | PlanError::TableUnreadable(_) => e,
+        | PlanError::TableUnreadable(_)
+        | PlanError::TableVersion(_) => e,
         PlanError::TableNotFound(table) if table.contains(" (read by view ") => {
             PlanError::TableNotFound(table)
         }

@@ -11,64 +11,84 @@ use arneb_common::identifiers::{QueryId, StageId, TaskId};
 use arneb_common::stack::{step_with_room, with_planning_stack};
 use arneb_common::stream::collect_stream;
 use arneb_common::DynamicFilterId;
+use arneb_engine::RemoteWrite;
 use arneb_planner::LogicalPlan;
 use arneb_protocol::{BatchSink, DistributedExecutor};
+use arneb_rpc::TaskFailureReport;
 use arneb_scheduler::{DynamicFilterService, DynamicFilterServiceRegistry, NodeRegistry};
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
+use tokio::sync::oneshot;
 
 use arneb_execution::ExecutionContext;
 
 use crate::fragment_pruning::prune_fragment_tree;
 use crate::plan_json;
+use crate::shared_stages::SharedStages;
 
-/// The first task failure of each running distributed query, as its
-/// workers report it (`report_task_failure`). Without it the coordinator
+/// Task failures of each running distributed query, as its workers
+/// report them (`report_task_failure`). Without this the coordinator
 /// learns of a failure only when a consumer reads the failed task's
 /// output, which can be much later (a `UNION ALL` drains its inputs in
 /// order) and then as a downstream fragment's knock-on error (#279).
 #[derive(Clone, Default)]
 pub struct TaskFailures {
-    waiting: Arc<
-        std::sync::Mutex<
-            HashMap<QueryId, tokio::sync::oneshot::Sender<arneb_rpc::TaskFailureReport>>,
-        >,
-    >,
+    waiting: Arc<std::sync::Mutex<HashMap<QueryId, TaskFailureSenders>>>,
+}
+
+struct TaskFailureSenders {
+    cause: oneshot::Sender<TaskFailureReport>,
+    consumer_gone: Option<oneshot::Sender<TaskFailureReport>>,
+}
+
+// The two must-drain guards in task_manager report an untyped failure.
+// The reader's own task or worker may still be reporting why it stopped.
+fn is_consumer_gone(report: &TaskFailureReport) -> bool {
+    if report.resource_exhausted || report.data_kind.is_some() {
+        return false;
+    }
+    let message = &report.message;
+    message.contains("consumer dropped receiver mid-stream on a must-drain exchange")
+        || message.contains("consumer dropped receiver during spill drain on a must-drain exchange")
 }
 
 impl TaskFailures {
-    /// Deliver a worker's report to its query. Only the first failure of a
-    /// query counts; later ones, and reports for queries that are no
-    /// longer running here, are dropped.
-    pub fn report(&self, report: arneb_rpc::TaskFailureReport) {
-        let waiting = self
-            .waiting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&report.query_id);
-        if let Some(tx) = waiting {
+    /// Keep the first dropped reader as a fallback without using up the
+    /// query's one slot for the first failure that explains it.
+    pub fn report(&self, report: TaskFailureReport) {
+        let consumer_gone = is_consumer_gone(&report);
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = if consumer_gone {
+            waiting
+                .get_mut(&report.query_id)
+                .and_then(|w| w.consumer_gone.take())
+        } else {
+            waiting.remove(&report.query_id).map(|w| w.cause)
+        };
+        drop(waiting);
+        if let Some(tx) = tx {
             let _ = tx.send(report);
         }
     }
 
     /// Wait for `query_id`'s first task failure until the guard drops.
-    fn watch(
-        &self,
-        query_id: QueryId,
-    ) -> (
-        tokio::sync::oneshot::Receiver<arneb_rpc::TaskFailureReport>,
-        TaskFailureWatch,
-    ) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    fn watch(&self, query_id: QueryId) -> (oneshot::Receiver<TaskFailureReport>, TaskFailureWatch) {
+        let (cause, rx) = oneshot::channel();
+        let (tx, consumer_gone) = oneshot::channel();
+        let senders = TaskFailureSenders {
+            cause,
+            consumer_gone: Some(tx),
+        };
         self.waiting
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(query_id, tx);
+            .insert(query_id, senders);
         (
             rx,
             TaskFailureWatch {
                 failures: self.clone(),
                 query_id,
+                consumer_gone,
             },
         )
     }
@@ -83,6 +103,7 @@ impl TaskFailures {
 struct TaskFailureWatch {
     failures: TaskFailures,
     query_id: QueryId,
+    consumer_gone: oneshot::Receiver<TaskFailureReport>,
 }
 
 impl Drop for TaskFailureWatch {
@@ -95,11 +116,8 @@ impl Drop for TaskFailureWatch {
     }
 }
 
-/// Resolves with the first reported task failure; never resolves when the
-/// watch ended without one.
-async fn first_task_failure(
-    rx: tokio::sync::oneshot::Receiver<arneb_rpc::TaskFailureReport>,
-) -> arneb_rpc::TaskFailureReport {
+/// Resolves with the first cause, staying pending if the watch ended without one.
+async fn first_task_failure(rx: oneshot::Receiver<TaskFailureReport>) -> TaskFailureReport {
     match rx.await {
         Ok(report) => report,
         Err(_) => std::future::pending().await,
@@ -145,8 +163,7 @@ impl QueryCoordinator {
         self
     }
 
-    /// Fail a query as soon as a worker reports one of its tasks failed;
-    /// share `failures` with the coordinator's Flight `task_failure_callback`.
+    /// Share worker failure reports with the coordinator's Flight `task_failure_callback`.
     pub fn with_task_failures(mut self, failures: TaskFailures) -> Self {
         self.task_failures = failures;
         self
@@ -287,14 +304,19 @@ impl QueryCoordinator {
         exec_ctx: &ExecutionContext,
         sink: Option<&tokio::sync::Mutex<&mut dyn BatchSink>>,
     ) -> Result<Vec<RecordBatch>, ExecutionError> {
-        if let Some(sink) = sink {
-            sink.lock().await.reset();
-        }
+        let write = match sink {
+            Some(sink) => {
+                let mut sink = sink.lock().await;
+                sink.reset();
+                sink.remote_write()
+            }
+            None => None,
+        };
         // The protocol layer records the statement in the query tracker;
         // this id only keys the distributed tasks.
         let query_id = QueryId::new();
         // Registered before any task is dispatched, so no report is missed.
-        let (task_failed, _task_failure_watch) = self.task_failures.watch(query_id);
+        let (task_failed, mut task_failure_watch) = self.task_failures.watch(query_id);
 
         // The DF service is built shortly after fragmentation, once we
         // know which DF ids exist + how many partitions each producer
@@ -329,6 +351,10 @@ impl QueryCoordinator {
         // `fragment_pruning.rs` for the algorithm; based on Trino's
         // `PruneExchangeColumns` rule.
         prune_fragment_tree(&mut root_fragment);
+        let writing = match write {
+            Some(write) => WriteStages::of(&write, &mut root_fragment)?,
+            None => None,
+        };
 
         // dist-mxn-nested-joins T2 (2026-06-05): env-gated fragment-tree dump.
         if fragments_traced() {
@@ -356,6 +382,25 @@ impl QueryCoordinator {
             "starting distributed execution"
         );
 
+        // Equal stages run once: a copy is neither submitted nor known to
+        // the dynamic filters, and its reader reads the stage that runs.
+        let shared = SharedStages::find(
+            &root_fragment,
+            workers.len(),
+            &writing
+                .as_ref()
+                .map(|w| w.stages.clone())
+                .unwrap_or_default(),
+        );
+        if shared.any() {
+            tracing::debug!(
+                target: "arneb::cluster",
+                query_id = %query_id,
+                stages = %shared,
+                "equal stages run once"
+            );
+        }
+
         // A1.5 (2026-05-27): collect every cross-fragment dynamic
         // filter id this query touches, with its producing stage id +
         // expected partition count. The DF service must be registered
@@ -363,8 +408,10 @@ impl QueryCoordinator {
         // reports race ahead of registration and get dropped). The
         // walker uses the same stage-task-count formula as
         // `execute_child_on_worker` below.
-        let producers = collect_df_producers(&root_fragment, workers.len());
-        let consumers = collect_df_consumers(&root_fragment);
+        let mut producers = collect_df_producers(&root_fragment, workers.len());
+        producers.retain(|p| shared.runs(p.stage_id));
+        let mut consumers = collect_df_consumers(&root_fragment);
+        consumers.retain(|c| shared.runs(c.stage_id));
         let register_entries: Vec<(DynamicFilterId, StageId, u32)> = producers
             .iter()
             .map(|p| (p.df_id, p.stage_id, p.task_count))
@@ -423,12 +470,14 @@ impl QueryCoordinator {
                     child,
                     &workers,
                     &self.node_registry,
+                    &shared,
                     &mut stage_results,
                     &query_id,
                     root_must_drain,
                     // The coordinator's root plan is the one consumer.
                     1,
                     exec_ctx.catalog_version(),
+                    writing.as_ref(),
                 )
                 .await?;
             }
@@ -536,10 +585,19 @@ impl QueryCoordinator {
             // pull from the worker `OutputBuffer`s registered above. The coord no
             // longer re-executes the entire original plan locally — that was the
             // 2026-05-20 placeholder we just removed.
-            let coord_stage_results = expand_stage_results_for_single_consumer(
+            let mut coord_stage_results = expand_stage_results_for_single_consumer(
                 &root_fragment.source_fragments,
                 &stage_results,
             );
+            for child in &root_fragment.source_fragments {
+                for output in coord_stage_results
+                    .get_mut(&child.id.0)
+                    .into_iter()
+                    .flatten()
+                {
+                    output.2 += shared.first_ticket(child.id);
+                }
+            }
             let coord_ctx = exec_ctx.with_stage_results(coord_stage_results);
             let physical_plan = coord_ctx.create_physical_plan(&root_fragment.root)?;
             // Same coalesce wrap the pgwire handler applies in single-node mode:
@@ -568,37 +626,62 @@ impl QueryCoordinator {
             let mut rows = 0;
             while let Some(batch) = futures::StreamExt::next(&mut stream).await {
                 let batch = batch.map_err(collected)?;
-                rows += batch.num_rows();
                 let mut sink = sink.lock().await;
-                sink.push(batch);
+                if writing.is_some() {
+                    let files = RemoteWrite::files(&batch)?;
+                    rows += files.iter().map(|f| f.rows as usize).sum::<usize>();
+                    sink.push_files(files);
+                } else {
+                    rows += batch.num_rows();
+                    sink.push(batch);
+                }
                 // Not read from the workers until the sink has room, so
                 // their output buffers fill and hold the stages back.
                 sink.ready().await;
             }
             Ok((Vec::new(), rows))
         };
-        // `biased`: when the stream breaks because its worker died, both
-        // branches can be ready in the same poll; report the lost worker.
-        let (batches, rows) = tokio::select! {
-            biased;
-            lost = watch_workers(&self.node_registry, &worker_ids, WORKER_WATCH_INTERVAL) => {
-                Err(lost_worker_error(&lost))
+        let task_error = |report: TaskFailureReport| {
+            tracing::warn!(
+                target: "arneb::cluster",
+                query_id = %query_id,
+                task_id = %report.task_id,
+                error = %report.message,
+                "task failed on a worker; failing the query"
+            );
+            report
+                .failure()
+                .into_execution_error(format_args!("task {} failed", report.task_id))
+        };
+        let attempt = async {
+            tokio::select! {
+                biased;
+                // Prefer a known loss to the stream error it caused.
+                lost = watch_workers(&self.node_registry, &worker_ids, WORKER_WATCH_INTERVAL) => {
+                    Err(lost_worker_error(&lost))
+                }
+                result = run => result,
+                // A completed result wins over a late failure in the same poll.
+                report = first_task_failure(task_failed) => Err(task_error(report)),
             }
-            result = run => result.map_err(|e| attribute_worker_failure(e, &workers, &self.node_registry)),
-            // After `run`: when the result is complete in the same poll,
-            // a late failure of a task nobody needs any more is not an error.
-            report = first_task_failure(task_failed) => {
-                tracing::warn!(
-                    target: "arneb::cluster",
-                    query_id = %query_id,
-                    task_id = %report.task_id,
-                    error = %report.message,
-                    "task failed on a worker; failing the query"
-                );
-                let error = report.failure().into_execution_error(format_args!("task {} failed", report.task_id));
-                Err(attribute_worker_failure(error, &workers, &self.node_registry))
+        };
+        let (batches, rows) = {
+            tokio::pin!(attempt);
+            tokio::select! {
+                biased;
+                result = &mut attempt => result,
+                Ok(report) = &mut task_failure_watch.consumer_gone => {
+                    // Keep polling the same root stream, liveness watch and task
+                    // reports. Once a must-drain partition was truncated, even
+                    // a successful root cannot make the result safe to return.
+                    match tokio::time::timeout(CONSUMER_GONE_GRACE, attempt).await {
+                        Ok(Err(cause)) => Err(cause),
+                        _ => Err(task_error(report)),
+                    }
+                }
             }
-        }?;
+        }
+        .map_err(|e| attribute_worker_failure(e, &workers, &self.node_registry))?;
 
         tracing::info!(
             query_id = %query_id,
@@ -738,6 +821,9 @@ fn no_workers_message(registry: &NodeRegistry) -> String {
 /// How often a running distributed query checks its workers' liveness.
 const WORKER_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// Allow for exchange reopens (100 + 200 + 400 ms) and a liveness poll.
+const CONSUMER_GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Resolves once one of `worker_ids` is lost (marked dead or past its
 /// heartbeat deadline); pending forever otherwise.
 async fn watch_workers(
@@ -820,13 +906,46 @@ fn attribute_worker_failure(
     }
 }
 
+/// The stages whose tasks write the rows of a statement to files.
+struct WriteStages {
+    stages: std::collections::HashSet<StageId>,
+    /// The [`RemoteWrite`], as the tasks get it.
+    write: serde_json::Value,
+    /// The catalog of the table.
+    catalog: String,
+}
+
+impl WriteStages {
+    /// Has stages of `root` write, if they can.
+    fn of(
+        write: &RemoteWrite,
+        root: &mut arneb_planner::PlanFragment,
+    ) -> Result<Option<Self>, ExecutionError> {
+        let stages = with_planning_stack(|| {
+            arneb_planner::write_in_stages(root, &RemoteWrite::file_columns())
+        });
+        if stages.is_empty() {
+            return Ok(None);
+        }
+        tracing::info!(stages = stages.len(), "workers write the rows");
+        Ok(Some(Self {
+            stages,
+            write: serde_json::to_value(write).map_err(|e| {
+                ExecutionError::InvalidOperation(format!("write serialization failed: {e}"))
+            })?,
+            catalog: write.catalog().to_owned(),
+        }))
+    }
+}
+
 /// `version` with only the catalogs `plan` (a serialized fragment) scans:
 /// every `TableScan`'s catalog, or the default catalog for one that names
 /// none, as the worker qualifies it. A scan inside a subquery expression
-/// counts too, since the whole tree is searched.
+/// counts too, since the whole tree is searched. And `written`.
 fn scanned_catalog_version(
     version: &arneb_common::CatalogVersion,
     plan: &serde_json::Value,
+    written: Option<&str>,
 ) -> arneb_common::CatalogVersion {
     fn scanned(value: &serde_json::Value, default: &str, out: &mut BTreeSet<String>) {
         match value {
@@ -852,7 +971,7 @@ fn scanned_catalog_version(
         }
     }
     use std::collections::BTreeSet;
-    let mut names = BTreeSet::new();
+    let mut names: BTreeSet<_> = written.map(str::to_owned).into_iter().collect();
     scanned(plan, &version.default_catalog, &mut names);
     let mut filtered = version.clone();
     filtered.catalogs.retain(|name, _| names.contains(name));
@@ -860,7 +979,7 @@ fn scanned_catalog_version(
 }
 
 /// A fragment's plan as the JSON its tasks carry, with `version` cut down
-/// to the catalogs the fragment scans: the worker checks no others, and
+/// to the catalogs the fragment scans, and `written`, the one it writes: the worker checks no others, and
 /// the rest (secret-derived) need not go to every task. The plan goes
 /// through `to_string`, which writes any `i128` (a large `Decimal128`
 /// literal); `to_value` refuses one outside the i64/u64 range. The scans
@@ -869,6 +988,7 @@ fn scanned_catalog_version(
 fn serialize_fragment_plan(
     root: &LogicalPlan,
     version: Option<&arneb_common::CatalogVersion>,
+    written: Option<&str>,
 ) -> Result<(String, Option<arneb_common::CatalogVersion>), ExecutionError> {
     let failed = |e: serde_json::Error| {
         ExecutionError::InvalidOperation(format!("plan serialization failed: {e}"))
@@ -878,7 +998,7 @@ fn serialize_fragment_plan(
         let version = match version {
             Some(v) => {
                 let plan: serde_json::Value = plan_json::from_json(&plan_json).map_err(failed)?;
-                Some(scanned_catalog_version(v, &plan))
+                Some(scanned_catalog_version(v, &plan, written))
             }
             None => None,
         };
@@ -992,12 +1112,14 @@ impl Drop for CancelGuard {
     }
 }
 
-/// Dispatch a child fragment to a worker.
+/// Dispatch a child fragment to a worker, or point its reader to the output
+/// of the equal stage that runs for it.
 #[allow(clippy::too_many_arguments)]
 async fn execute_child_on_worker(
     fragment: &arneb_planner::PlanFragment,
     workers: &[arneb_scheduler::WorkerInfo],
     registry: &arneb_scheduler::NodeRegistry,
+    shared: &SharedStages,
     stage_results: &mut std::collections::HashMap<u32, Vec<(String, String, u32)>>,
     query_id: &QueryId,
     // q21 SF30 fix: true when THIS fragment's own consumer must drain it fully
@@ -1011,7 +1133,17 @@ async fn execute_child_on_worker(
     consumer_tasks: u32,
     // The catalog set the query was planned against, for every task.
     catalog_version: Option<Arc<arneb_common::CatalogVersion>>,
+    writing: Option<&WriteStages>,
 ) -> Result<(), ExecutionError> {
+    if !shared.runs(fragment.id) {
+        let outputs = stage_results
+            .get(&shared.source_of(fragment.id).0)
+            .cloned()
+            .unwrap_or_default();
+        stage_results.insert(fragment.id.0, outputs);
+        return Ok(());
+    }
+
     // Multi-worker scan (2026-06-10): a SOURCE fragment whose root is a
     // PartialAggregate is an A1-fused scan-direct aggregate. Run it as one
     // task per worker; each task strides 1/M of the scan's DataSource
@@ -1022,9 +1154,12 @@ async fn execute_child_on_worker(
     let (task_count, scan_task_count) =
         fragment_task_counts(fragment, workers.len(), data_parallel_scan_enabled());
 
-    // A task whose reader is gone stops, except one with a broadcast output:
-    // that runs to its end, whoever still reads it.
+    // A task whose reader is gone stops, except one with a broadcast output
+    // or one that several stages read: that runs to its end, whoever still
+    // reads it.
+    let output_readers = shared.readers(fragment.id);
     let output_may_stop = !consumer_must_drain
+        && output_readers == 1
         && !matches!(
             fragment.output_partitioning,
             arneb_planner::PartitioningScheme::Broadcast
@@ -1043,19 +1178,25 @@ async fn execute_child_on_worker(
             child,
             workers,
             registry,
+            shared,
             stage_results,
             query_id,
             child_must_drain,
             task_count,
             catalog_version.clone(),
+            writing,
         )))
         .await?;
     }
 
     let stage_id = fragment.id;
 
-    let (plan_json, catalog_version) =
-        serialize_fragment_plan(&fragment.root, catalog_version.as_deref())?;
+    let write = writing.filter(|w| w.stages.contains(&stage_id));
+    let (plan_json, catalog_version) = serialize_fragment_plan(
+        &fragment.root,
+        catalog_version.as_deref(),
+        write.map(|w| w.catalog.as_str()),
+    )?;
 
     // W3-Hash.6 (2026-05-20): distinguish β producer from α consumer.
     // Trino uses α: N parallel tasks each emitting 1 output partition.
@@ -1077,22 +1218,7 @@ async fn execute_child_on_worker(
     // gate (step 4) populates non-empty columns on a HashPartitioned
     // fragment's output_partitioning; today only Source fragments get
     // non-empty hash columns on their output.
-    let output_partitions = match (&fragment.fragment_type, &fragment.output_partitioning) {
-        (
-            arneb_planner::FragmentType::Source | arneb_planner::FragmentType::Fixed,
-            arneb_planner::PartitioningScheme::Hash {
-                partition_count, ..
-            },
-        ) => *partition_count, // β producer
-        (
-            arneb_planner::FragmentType::HashPartitioned,
-            arneb_planner::PartitioningScheme::Hash {
-                partition_count,
-                columns,
-            },
-        ) if !columns.is_empty() => *partition_count, // M×N α producer-AND-consumer
-        _ => 1,
-    };
+    let output_partitions = output_partition_count(fragment);
 
     let task_count = task_count as usize;
 
@@ -1147,8 +1273,12 @@ async fn execute_child_on_worker(
             .source_fragments
             .iter()
             .flat_map(|child| {
-                let partition_ids =
-                    exchange_partition_ids_for_consumer(child, consumer_k, task_count as u32);
+                let first_ticket = shared.first_ticket(child.id);
+                let partition_ids: Vec<u32> =
+                    exchange_partition_ids_for_consumer(child, consumer_k, task_count as u32)
+                        .into_iter()
+                        .map(|partition_id| first_ticket + partition_id)
+                        .collect();
                 stage_results
                     .get(&child.id.0)
                     .into_iter()
@@ -1202,7 +1332,8 @@ async fn execute_child_on_worker(
                 fragment.output_partitioning,
                 arneb_planner::PartitioningScheme::Broadcast
             ),
-            broadcast_consumers: consumer_tasks,
+            broadcast_consumers: shared.broadcast_consumers(stage_id, consumer_tasks),
+            output_readers,
             source_exchanges,
             // q21 SF30 fix: fail loud on a mid-stream consumer drop when the
             // consumer must drain this output fully (silent truncation guard).
@@ -1212,6 +1343,7 @@ async fn execute_child_on_worker(
             // resolved Domains. Until then the worker collector
             // starts empty and the scan side has nothing to consume.
             pending_dynamic_filters: Vec::new(),
+            write: write.map(|w| w.write.clone()),
             // Multi-worker scan parallelism: M (one task per worker) for an
             // A1-fused scan SOURCE fragment, else 1. The worker strides the
             // scan by (task_id.partition_id, scan_task_count).
@@ -1269,7 +1401,27 @@ async fn execute_child_on_worker(
     Ok(())
 }
 
-fn hash_output_bucket_count(fragment: &arneb_planner::PlanFragment) -> Option<usize> {
+/// How many partitions each task of `fragment` writes.
+pub(crate) fn output_partition_count(fragment: &arneb_planner::PlanFragment) -> usize {
+    match (&fragment.fragment_type, &fragment.output_partitioning) {
+        (
+            arneb_planner::FragmentType::Source | arneb_planner::FragmentType::Fixed,
+            arneb_planner::PartitioningScheme::Hash {
+                partition_count, ..
+            },
+        ) => *partition_count, // β producer
+        (
+            arneb_planner::FragmentType::HashPartitioned,
+            arneb_planner::PartitioningScheme::Hash {
+                partition_count,
+                columns,
+            },
+        ) if !columns.is_empty() => *partition_count, // M×N α producer-AND-consumer
+        _ => 1,
+    }
+}
+
+pub(crate) fn hash_output_bucket_count(fragment: &arneb_planner::PlanFragment) -> Option<usize> {
     match &fragment.output_partitioning {
         arneb_planner::PartitioningScheme::Hash {
             columns,
@@ -1580,7 +1732,7 @@ fn effective_task_count_for_fragment(
 }
 
 /// Return the scheduled task count and scan parallelism.
-fn fragment_task_counts(
+pub(crate) fn fragment_task_counts(
     fragment: &arneb_planner::PlanFragment,
     worker_count: usize,
     data_parallel_scan_enabled: bool,
@@ -1668,7 +1820,7 @@ fn fragments_traced() -> bool {
 /// on both axes) — so it is ON BY DEFAULT. `ARNEB_DATA_PARALLEL_SCAN=0` is a
 /// disable escape-hatch (e.g. if a very large worker count makes the M×N
 /// fan-out connection count a concern); any other value (or unset) keeps it on.
-fn data_parallel_scan_enabled() -> bool {
+pub(crate) fn data_parallel_scan_enabled() -> bool {
     static DATA_PARALLEL_SCAN_ENABLED: OnceLock<bool> = OnceLock::new();
 
     *DATA_PARALLEL_SCAN_ENABLED.get_or_init(|| {
@@ -1873,7 +2025,7 @@ mod tests {
             "left": scan(Some("pg")),
             "right": {"Filter": {"input": scan(None)}}
         }});
-        let filtered = scanned_catalog_version(&version, &plan);
+        let filtered = scanned_catalog_version(&version, &plan, None);
         assert_eq!(filtered.catalogs.keys().collect::<Vec<_>>(), ["lake", "pg"]);
         assert_eq!(
             (
@@ -1895,8 +2047,12 @@ mod tests {
             properties: Default::default(),
             dynamic_filters_consumed: Default::default(),
         };
-        let filtered = scanned_catalog_version(&version, &serde_json::to_value(&real).unwrap());
-        assert_eq!(filtered.catalogs.keys().collect::<Vec<_>>(), ["other"]);
+        let filtered =
+            scanned_catalog_version(&version, &serde_json::to_value(&real).unwrap(), Some("pg"));
+        assert_eq!(
+            filtered.catalogs.keys().collect::<Vec<_>>(),
+            ["other", "pg"]
+        );
     }
 
     /// Round 6: a fragment holding a `Decimal128` literal outside the
@@ -1949,7 +2105,7 @@ mod tests {
         let mut scanned = Vec::new();
         while let Some(fragment) = fragments.pop() {
             fragments.extend(&fragment.source_fragments);
-            let (json, filtered) = serialize_fragment_plan(&fragment.root, Some(&version))
+            let (json, filtered) = serialize_fragment_plan(&fragment.root, Some(&version), None)
                 .unwrap_or_else(|e| panic!("{e}"));
             assert!(serde_json::from_str::<LogicalPlan>(&json).is_ok(), "{json}");
             scanned.extend(filtered.unwrap().catalogs.into_keys());
@@ -3395,6 +3551,141 @@ mod explain_on_a_cluster {
         assert_eq!(sink.rows, 1000);
     }
 
+    /// What a surviving worker reports when the reader of its output was on
+    /// the lost worker (`task_manager.rs`): a consequence, not the cause.
+    const CONSUMER_GONE: [&str; 2] = [
+        "consumer dropped receiver during spill drain on a must-drain exchange — an upstream \
+         stall/reset truncated the partition (q21 SF30 silent-truncation guard)",
+        "partition 0 consumer dropped receiver mid-stream on a must-drain exchange — an upstream \
+         stall/reset truncated the partition (q21 SF30 silent-truncation guard)",
+    ];
+
+    /// What happens to a running query, in this order.
+    enum Event {
+        Report(arneb_rpc::TaskFailure),
+        Wait(u64),
+        Lose(&'static str),
+    }
+
+    /// Runs a query whose sink is stuck, so that only `events` can end it.
+    async fn run_through(
+        retry: Option<QueryRetry>,
+        events: Vec<Event>,
+    ) -> (Result<(), ArnebError>, SlowSink, std::time::Duration) {
+        let mut cluster = Cluster::start().await;
+        cluster.coordinator.retry = retry;
+        let (pushed, first_push) = tokio::sync::oneshot::channel();
+        let mut sink = SlowSink {
+            stuck: true,
+            pushed: Some(pushed),
+            ..Default::default()
+        };
+        let mut started = std::time::Instant::now();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let happen = async {
+                first_push.await.unwrap();
+                started = std::time::Instant::now();
+                let failures = &cluster.coordinator.task_failures;
+                let query = *failures.waiting.lock().unwrap().keys().next().unwrap();
+                for (n, event) in events.into_iter().enumerate() {
+                    match event {
+                        Event::Report(failure) => failures.report(
+                            arneb_rpc::TaskFailureReport::new(query, format!("q.{n}.0"), &failure),
+                        ),
+                        Event::Wait(ms) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await
+                        }
+                        Event::Lose(id) => {
+                            cluster.coordinator.node_registry.mark_dead(id, "test");
+                        }
+                    }
+                }
+            };
+            let run = cluster.run_into("SELECT k, v FROM t", &mut sink);
+            tokio::join!(run, happen).0
+        })
+        .await
+        .expect("the query did not end");
+        (result, sink, started.elapsed())
+    }
+
+    /// A worker is lost, and a surviving one reports that the reader of its
+    /// output is gone before the coordinator knows why. The query failed
+    /// because of the lost worker, and is re-run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_that_is_gone_does_not_hide_the_lost_worker() {
+        for message in CONSUMER_GONE {
+            let events = || {
+                vec![
+                    Event::Report(message.into()),
+                    Event::Wait(700),
+                    Event::Lose("worker-1"),
+                ]
+            };
+            let (result, ..) = run_through(None, events()).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(ArnebError::Execution(ExecutionError::WorkerLost { worker_id, .. }))
+                        if worker_id == "worker-1"
+                ),
+                "{result:?}"
+            );
+
+            let retry = QueryRetry {
+                max_retries: 1,
+                initial_delay: std::time::Duration::from_millis(10),
+            };
+            let (result, sink, _) = run_through(Some(retry), events()).await;
+            result.unwrap();
+            assert_eq!(sink.rows, 1000);
+        }
+    }
+
+    /// The task that read the output can have failed by itself: its report,
+    /// which comes second, says why the query failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_that_is_gone_does_not_hide_the_failure_of_its_task() {
+        let limit = arneb_rpc::TaskFailure::resource_exhausted("over the memory limit");
+        for wait in [0, 300] {
+            let events = vec![
+                Event::Report(CONSUMER_GONE[0].into()),
+                Event::Report(CONSUMER_GONE[1].into()),
+                Event::Wait(wait),
+                Event::Report(limit.clone()),
+            ];
+            let (result, ..) = run_through(None, events).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(ArnebError::Execution(ExecutionError::ResourceExhausted(m)))
+                        if m.contains("over the memory limit")
+                ),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// With no other cause in sight the query still fails, with that report
+    /// and soon; and a failure that is a cause itself does not wait for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_that_is_gone_without_a_reason_still_fails_the_query() {
+        let events = vec![Event::Report(CONSUMER_GONE[0].into())];
+        let (result, _, took) = run_through(None, events).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("consumer dropped receiver"), "{message}");
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+
+        let events = vec![
+            Event::Report("division by zero".into()),
+            Event::Wait(5000),
+            Event::Lose("worker-1"),
+        ];
+        let (result, ..) = run_through(None, events).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("division by zero"), "{message}");
+    }
+
     fn text(batches: &[RecordBatch]) -> String {
         let mut out = String::new();
         for batch in batches {
@@ -3650,5 +3941,126 @@ mod explain_on_a_cluster {
         );
         assert!(cluster.tasks() > 0, "EXPLAIN ANALYZE ran no task");
         assert!(plan.contains("Actual: rows=10,"), "{plan}");
+    }
+
+    /// Reads an aggregation of `t` twice (shared-stages).
+    const SHARED: &str = "WITH s AS (SELECT k, count(*) AS c FROM t GROUP BY k) \
+                          SELECT a.k, b.c FROM s a JOIN s b ON a.k = b.k";
+
+    /// The whole table for each value of `k`.
+    fn assert_counts(batches: &[RecordBatch]) {
+        let values = |column: usize| {
+            batches.iter().flat_map(move |b| {
+                let column = b.column(column).as_any().downcast_ref::<Int64Array>();
+                column.unwrap().values().to_vec()
+            })
+        };
+        let mut rows: Vec<_> = values(0).zip(values(1)).collect();
+        rows.sort_unstable();
+        assert_eq!(rows, (0..10).map(|k| (k, 100)).collect::<Vec<_>>());
+    }
+
+    /// EXPLAIN ANALYZE counts a shared stage once, as the query itself runs
+    /// it once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn explain_analyze_runs_a_shared_stage_once() {
+        let cluster = Cluster::start().await;
+        let apart = SHARED.replace("s b ON", "(SELECT k, count(v) AS c FROM t GROUP BY k) b ON");
+        assert_counts(&cluster.run(&apart).await.unwrap());
+        let twice = cluster.tasks();
+
+        assert_counts(&cluster.run(SHARED).await.unwrap());
+        let once = cluster.tasks() - twice;
+        assert!(once > 0 && once < twice, "{once} tasks, {twice} apart");
+
+        let explained = format!("EXPLAIN ANALYZE {SHARED}");
+        let plan = text(&cluster.run(&explained).await.unwrap());
+        assert_eq!(cluster.tasks() - twice - once, once, "{plan}");
+        assert!(plan.contains("Actual: rows=10,"), "{plan}");
+
+        // The plan shows both, as each has a place of its own in it.
+        let before = cluster.tasks();
+        let plan = text(&cluster.run(&format!("EXPLAIN {SHARED}")).await.unwrap());
+        assert_eq!(cluster.tasks(), before);
+        assert_eq!(plan.matches("TableScan").count(), 2, "{plan}");
+    }
+
+    /// The re-run after a lost worker shares its stages again, and reads
+    /// nothing of the first run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_query_with_shared_stages_is_retried() {
+        /// Keeps the rows, and is stuck from the first batch to the re-run.
+        struct Rows {
+            rows: Vec<RecordBatch>,
+            sink: SlowSink,
+        }
+        impl BatchSink for Rows {
+            fn push(&mut self, batch: RecordBatch) {
+                self.rows.push(batch.clone());
+                self.sink.push(batch);
+            }
+            fn reset(&mut self) {
+                self.rows.clear();
+                self.sink.reset();
+            }
+            fn ready(&mut self) -> futures::future::BoxFuture<'_, ()> {
+                self.sink.ready()
+            }
+        }
+
+        let mut cluster = Cluster::start().await;
+        cluster.coordinator.retry = Some(QueryRetry {
+            max_retries: 1,
+            initial_delay: std::time::Duration::from_millis(10),
+        });
+        let (pushed, first_push) = tokio::sync::oneshot::channel();
+        let mut sink = Rows {
+            rows: Vec::new(),
+            sink: SlowSink {
+                stuck: true,
+                pushed: Some(pushed),
+                ..Default::default()
+            },
+        };
+        let first_run = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let lose = async {
+                first_push.await.unwrap();
+                let nodes = &cluster.coordinator.node_registry;
+                nodes.mark_dead("worker-1", "test");
+                cluster.tasks()
+            };
+            let (result, first_run) = tokio::join!(cluster.run_into(SHARED, &mut sink), lose);
+            result.unwrap();
+            first_run
+        })
+        .await
+        .expect("the query ends");
+        assert!(cluster.tasks() > first_run, "it ran once");
+        assert_counts(&sink.rows);
+    }
+
+    /// One reader of a shared stage is done after its first row. The other
+    /// one still gets all of them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_with_a_limit_does_not_end_a_shared_stage() {
+        let cluster = Cluster::with_rows(100_000).await;
+        let run = async |copy: &str| {
+            let sql = format!(
+                "WITH s AS (SELECT v, count(*) AS c FROM t GROUP BY v) \
+                 SELECT count(*) FROM (SELECT v FROM s LIMIT 1) l \
+                 UNION ALL SELECT count(*) FROM {copy}"
+            );
+            let before = cluster.tasks();
+            let batches = cluster.run(&sql).await.unwrap();
+            let counts = batches.iter().flat_map(|b| {
+                let counts = b.column(0).as_any().downcast_ref::<Int64Array>();
+                counts.unwrap().values().to_vec()
+            });
+            assert_eq!(counts.collect::<Vec<_>>(), [1, 100_000], "{copy}");
+            cluster.tasks() - before
+        };
+        let apart = run("(SELECT v, count(*) AS c FROM t WHERE v >= 0 GROUP BY v) s").await;
+        let shared = run("s").await;
+        assert!(shared < apart, "{shared} tasks, {apart} apart");
     }
 }

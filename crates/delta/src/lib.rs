@@ -21,4 +21,4 @@ mod snapshot;
 mod table;
 
 pub use datasource::DeltaDataSource;
-pub use table::{DeltaTable, DeltaTableProvider};
+pub use table::{DeltaTable, DeltaTableProvider, DeltaTables};

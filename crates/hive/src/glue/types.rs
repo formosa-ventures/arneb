@@ -7,7 +7,9 @@ use serde::Deserialize;
 
 use super::client::malformed;
 use crate::datasource::HivePartition;
-use crate::metastore::{extract_table_stats, hive_column, partition_column, HiveTableMeta};
+use crate::metastore::{
+    delta_location, extract_table_stats, hive_column, partition_column, HiveTableMeta,
+};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -36,6 +38,8 @@ struct StorageDescriptor {
 struct SerdeInfo {
     #[serde(rename = "SerializationLibrary")]
     library: Option<String>,
+    #[serde(rename = "Parameters")]
+    parameters: Option<HashMap<String, String>>,
 }
 
 #[derive(Deserialize)]
@@ -65,7 +69,15 @@ impl Table {
         let descriptor = self.storage_descriptor.unwrap_or_default();
         let iceberg = arneb_iceberg::is_iceberg_table(&parameters);
 
-        if !iceberg && descriptor.location.as_deref().is_none_or(str::is_empty) {
+        let path = descriptor
+            .serde_info
+            .as_ref()
+            .and_then(|serde: &SerdeInfo| serde.parameters.as_ref()?.get("path"))
+            .map(String::as_str);
+        let location = descriptor.location.unwrap_or_default();
+        let delta_location = delta_location(&parameters, path, &location);
+
+        if !iceberg && delta_location.as_deref().unwrap_or(&location).is_empty() {
             return Err(ConnectorError::ReadError(
                 "Glue table lacks a storage location".into(),
             ));
@@ -80,7 +92,7 @@ impl Table {
             })
             .collect();
 
-        let partition_columns = if iceberg {
+        let partition_columns = if iceberg || delta_location.is_some() {
             Vec::new()
         } else {
             self.partition_keys
@@ -97,7 +109,8 @@ impl Table {
             partition_columns,
             db_name: self.database_name,
             table_name: self.name,
-            location: descriptor.location.unwrap_or_default(),
+            location,
+            delta_location,
             input_format: descriptor.input_format.unwrap_or_default(),
             serde_lib: descriptor
                 .serde_info

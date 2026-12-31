@@ -12,6 +12,7 @@
 //! Add a test file as `tests/protocol/<name>.rs` and declare it below.
 
 mod aggregate_filter;
+mod array_functions;
 mod support;
 mod token_source;
 
@@ -60,6 +61,7 @@ mod memory_limit;
 mod metabase_features;
 mod nested_aggregates;
 mod nested_join;
+mod nested_types;
 mod not_in_null_semantics;
 mod not_in_null_semantics_at_scale;
 mod or_subquery_join_columns;
@@ -90,6 +92,7 @@ mod subquery_key_types;
 mod subquery_under_or_and_not;
 mod subquery_under_or_at_scale;
 mod subquery_under_or_with_comma_join;
+mod table_versions;
 mod timeout;
 mod trino;
 mod trino_auth;

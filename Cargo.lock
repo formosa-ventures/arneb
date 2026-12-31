@@ -182,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "arneb"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -204,7 +204,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-catalog"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-common",
  "arrow",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-clickhouse"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -242,7 +242,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-common"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arrow",
  "async-trait",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-connectors"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -287,7 +287,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-delta"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -312,7 +312,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-engine"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -322,9 +322,9 @@ dependencies = [
  "arneb-scheduler",
  "arneb-sql-parser",
  "arrow",
- "async-recursion",
  "async-trait",
  "futures",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",
@@ -332,7 +332,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-execution"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "ahash",
  "arneb-catalog",
@@ -358,16 +358,19 @@ dependencies = [
 
 [[package]]
 name = "arneb-hive"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
  "arneb-connectors",
+ "arneb-delta",
+ "arneb-engine",
  "arneb-execution",
  "arneb-iceberg",
  "arneb-planner",
  "arneb-sql-parser",
  "arrow",
+ "arrow-json",
  "async-trait",
  "base64 0.23.1",
  "bytes",
@@ -390,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-iceberg"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "apache-avro",
  "arneb-catalog",
@@ -400,6 +403,7 @@ dependencies = [
  "arneb-planner",
  "arneb-sql-parser",
  "arrow",
+ "arrow-json",
  "async-trait",
  "axum",
  "bytes",
@@ -416,8 +420,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "arneb-kafka"
+version = "0.3.9"
+dependencies = [
+ "arneb-catalog",
+ "arneb-common",
+ "arneb-connectors",
+ "arneb-engine",
+ "arneb-execution",
+ "arneb-planner",
+ "arneb-rdbms",
+ "arneb-sql-parser",
+ "arrow",
+ "async-stream",
+ "async-trait",
+ "aws-lc-rs",
+ "base64 0.23.1",
+ "bytes",
+ "futures",
+ "kafka-protocol",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
 name = "arneb-mysql"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -439,7 +473,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-planner"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -455,7 +489,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-postgresql"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -480,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-protocol"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -492,6 +526,7 @@ dependencies = [
  "arneb-sql-parser",
  "arrow",
  "arrow-flight",
+ "arrow-json",
  "async-recursion",
  "async-trait",
  "aws-lc-rs",
@@ -533,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-rdbms"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-common",
  "arneb-planner",
@@ -547,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-rpc"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-common",
  "arrow",
@@ -570,7 +605,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-scheduler"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-common",
  "thiserror 2.0.21",
@@ -581,7 +616,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-server"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "arneb",
@@ -594,6 +629,7 @@ dependencies = [
  "arneb-execution",
  "arneb-hive",
  "arneb-iceberg",
+ "arneb-kafka",
  "arneb-mysql",
  "arneb-planner",
  "arneb-postgresql",
@@ -601,6 +637,7 @@ dependencies = [
  "arneb-rpc",
  "arneb-scheduler",
  "arneb-sql-parser",
+ "arneb-sqlserver",
  "arneb-state",
  "arrow",
  "arrow-csv",
@@ -647,7 +684,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-spool"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-common",
  "arrow",
@@ -667,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-sql-parser"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-common",
  "chrono",
@@ -677,8 +714,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "arneb-sqlserver"
+version = "0.3.9"
+dependencies = [
+ "arneb-catalog",
+ "arneb-common",
+ "arneb-connectors",
+ "arneb-engine",
+ "arneb-execution",
+ "arneb-planner",
+ "arneb-rdbms",
+ "arneb-sql-parser",
+ "arrow",
+ "async-stream",
+ "async-trait",
+ "deadpool",
+ "futures",
+ "percent-encoding",
+ "tiberius",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+]
+
+[[package]]
 name = "arneb-state"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "arneb-protocol",
  "aws-lc-rs",
@@ -1059,6 +1122,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+]
+
+[[package]]
+name = "asynchronous-codec"
+version = "0.7.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a860072022177f903e59730004fb5dc13db9275b79bb2aef7ba8ce831956c233"
+dependencies = [
+ "bytes",
+ "futures-sink",
+ "futures-util",
+ "memchr",
+ "pin-project-lite",
 ]
 
 [[package]]
@@ -1560,6 +1636,12 @@ checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
 ]
+
+[[package]]
+name = "connection-string"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "510ca239cf13b7f8d16a2b48f263de7b4f8c566f0af58d901031473c76afb1e3"
 
 [[package]]
 name = "const-oid"
@@ -2087,6 +2169,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "enumflags2"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1027f7680c853e056ebcec683615fb6fbbc07dbaa13b4d5d9442b146ded4ecef"
+dependencies = [
+ "enumflags2_derive",
+]
+
+[[package]]
+name = "enumflags2_derive"
+version = "0.7.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "67c78a4d8fdf9953a5c9d458f9efe940fd97a0cab0941c075a813ac594733827"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "equivalent"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2312,6 +2414,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd"
 
 [[package]]
+name = "futures-timer"
+version = "3.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af43fadb8a98512d547e37b4e92e0ced13e205c061b87b4623eff01d918d6968"
+
+[[package]]
 name = "futures-util"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2484,7 +2592,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hive-metastore"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2495,7 +2603,7 @@ dependencies = [
 
 [[package]]
 name = "hive-metastore-thrift-build"
-version = "0.3.8"
+version = "0.3.9"
 dependencies = [
  "pilota-build",
  "volo-build",
@@ -2581,9 +2689,9 @@ dependencies = [
 
 [[package]]
 name = "hyper"
-version = "1.10.1"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "55281c53a1894c864990125767da440a4e630446785086f52523b20033b74498"
+checksum = "0b4103e2402359816f712c8d94e2258d6a1af36030e67bdec27448b22526eb0c"
 dependencies = [
  "atomic-waker",
  "bytes",
@@ -2990,6 +3098,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "kafka-protocol"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eed844b4c0410899a27dc2c54601a23340417486344e00e59c5abe7fd37d0b96"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "crc-fast",
+ "flate2",
+ "indexmap",
+ "lz4",
+ "snap",
+ "uuid",
+ "zstd",
+]
+
+[[package]]
 name = "keyed_priority_queue"
 version = "0.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3193,6 +3318,25 @@ name = "lru-slab"
 version = "0.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "112b39cec0b298b6c1999fee3e31427f74f676e4cb9879ed1a121b43661a4154"
+
+[[package]]
+name = "lz4"
+version = "1.28.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a20b523e860d03443e98350ceaac5e71c6ba89aea7d960769ec3ce37f4de5af4"
+dependencies = [
+ "lz4-sys",
+]
+
+[[package]]
+name = "lz4-sys"
+version = "1.11.1+lz4-1.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6bd8c0d6c6ed0cd30b3652886bb8711dc4bb01d637a68105a3d5158039b418e6"
+dependencies = [
+ "cc",
+ "libc",
+]
 
 [[package]]
 name = "lz4_flex"
@@ -4272,6 +4416,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pretty-hex"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9a65843dfefbafd3c879c683306959a6de478443ffe9c9adf02f5976432402d7"
+
+[[package]]
 name = "prettyplease"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5258,6 +5408,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
+name = "secrecy"
+version = "0.10.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e891af845473308773346dc847b2c23ee78fe442e0472ac50e22a18a93d3ae5a"
+dependencies = [
+ "zeroize",
+]
+
+[[package]]
 name = "security-framework"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5891,6 +6050,50 @@ dependencies = [
 ]
 
 [[package]]
+name = "tiberius"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e07324791de2bdaed058af4aa433a0b5ec5c0beac407a9797419c19805df2415"
+dependencies = [
+ "async-trait",
+ "asynchronous-codec",
+ "byteorder",
+ "bytes",
+ "connection-string",
+ "encoding_rs",
+ "enumflags2",
+ "futures-timer",
+ "futures-util",
+ "libc",
+ "num-traits",
+ "once_cell",
+ "pin-project-lite",
+ "pretty-hex",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "rustls-webpki",
+ "secrecy",
+ "thiserror 2.0.21",
+ "tiberius-macros",
+ "tokio-rustls",
+ "tokio-util",
+ "tracing",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "tiberius-macros"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "907fed5ea55695d902cc3359fffa4a35021dfa9b95ab4eb9c8376d42ffb9eec8"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.118",
+]
+
+[[package]]
 name = "tikv-jemalloc-ctl"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6103,6 +6306,7 @@ checksum = "9ae9cec805b01e8fc3fd2fe289f89149a9b66dd16786abd8b19cfa7b48cb0098"
 dependencies = [
  "bytes",
  "futures-core",
+ "futures-io",
  "futures-sink",
  "pin-project-lite",
  "tokio",
@@ -6591,9 +6795,9 @@ dependencies = [
 
 [[package]]
 name = "want"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bfa7760aed19e106de2c7c0b581b509f2f25d3dacaf737cb82ac61bc6d760b0e"
+checksum = "ec4cdd0dd910afe868b7ef477227d8d538b46b3075031afee8a9f2acb0a2ed0b"
 dependencies = [
  "try-lock",
 ]

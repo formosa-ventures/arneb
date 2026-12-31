@@ -181,6 +181,17 @@ pub(crate) fn evaluate(
     with_room(|| evaluate_node(expr, batch, registry))
 }
 
+/// The value of an expression that reads no column, such as
+/// `current_timestamp - INTERVAL '1' DAY`.
+pub fn evaluate_constant(expr: &PlanExpr) -> Result<ScalarValue, ExecutionError> {
+    let one_row = RecordBatch::try_new_with_options(
+        Arc::new(arrow::datatypes::Schema::empty()),
+        vec![],
+        &RecordBatchOptions::new().with_row_count(Some(1)),
+    )?;
+    crate::operator::extract_scalar(&evaluate(expr, &one_row, None)?, 0)
+}
+
 fn evaluate_node(
     expr: &PlanExpr,
     batch: &RecordBatch,
@@ -731,6 +742,9 @@ fn inlist_mask(
                 ScalarValue::Float64(v) => *v)
         }
         ArrowDataType::Utf8 => lookup!(as_string::<i32>, Some, ScalarValue::Utf8(v) => v.as_str()),
+        ArrowDataType::Binary => {
+            lookup!(as_binary::<i32>, Some, ScalarValue::Binary(v) => v.as_slice())
+        }
         ArrowDataType::Date32 => {
             lookup!(as_primitive::<Date32Type>, Some, ScalarValue::Date32(v) => *v)
         }
@@ -963,7 +977,50 @@ fn evaluate_array_element(
 ) -> Result<ArrayRef, ExecutionError> {
     let list = evaluate(&pair.0, batch, registry)?;
     let index = evaluate(&pair.1, batch, registry)?;
-    array_element(&list, &index)
+    match list.as_map_opt() {
+        Some(map) => map_element(map, &index),
+        None => array_element(&list, &index),
+    }
+}
+
+/// The value of the key `index` in the map of each row; NULL for a NULL map
+/// or key, or a key the map does not have. The planner has given `index` a
+/// type that holds every key.
+pub(crate) fn map_element(
+    map: &arrow::array::MapArray,
+    index: &ArrayRef,
+) -> Result<ArrayRef, ExecutionError> {
+    let rows = map.len();
+    if index.data_type() == &ArrowDataType::Null {
+        return Ok(arrow::array::new_null_array(map.value_type(), rows));
+    }
+    let offsets = map.value_offsets();
+    let (first, last) = (offsets[0] as usize, offsets[rows] as usize);
+    // The row of each entry, so all keys are compared in one kernel call.
+    let mut owner = vec![0u32; last - first];
+    for row in 0..rows {
+        let entries = offsets[row] as usize - first..offsets[row + 1] as usize - first;
+        owner[entries].fill(row as u32);
+    }
+    let keys = map.keys().slice(first, last - first);
+    let keys = kernels::cast::cast(&keys, index.data_type())?;
+    let wanted = kernels::take::take(index.as_ref(), &UInt32Array::from(owner), None)?;
+    let equal = compare_op(&keys, &wanted, CompareOp::Eq)?;
+    let positions: UInt32Array = (0..rows)
+        .map(|row| {
+            if map.is_null(row) || index.is_null(row) {
+                return None;
+            }
+            (offsets[row] as usize..offsets[row + 1] as usize)
+                .find(|&i| equal.is_valid(i - first) && equal.value(i - first))
+                .map(|i| i as u32)
+        })
+        .collect();
+    Ok(kernels::take::take(
+        map.values().as_ref(),
+        &positions,
+        None,
+    )?)
 }
 
 /// The element at the 1-based `index` of each row of `list`; NULL for a NULL
@@ -1014,7 +1071,8 @@ fn evaluate_get_field(
     get_field(&value, &pair.1)
 }
 
-/// The field `name` (case-insensitive) of each row of a struct array; NULL
+/// The field `name` (see [`arneb_common::types::struct_field_position`]) of
+/// each row of a struct array; NULL
 /// where the struct is NULL.
 pub(crate) fn get_field(value: &ArrayRef, name: &str) -> Result<ArrayRef, ExecutionError> {
     let rows = value.len();
@@ -1027,16 +1085,13 @@ pub(crate) fn get_field(value: &ArrayRef, name: &str) -> Result<ArrayRef, Execut
             value.data_type()
         )));
     };
-    let position = st
-        .fields()
-        .iter()
-        .position(|f| f.name().eq_ignore_ascii_case(name))
-        .ok_or_else(|| {
-            ExecutionError::InvalidOperation(format!(
-                "column \"{name}\" not found in data type {}",
-                value.data_type()
-            ))
-        })?;
+    let names = st.fields().iter().map(|f| f.name().as_str());
+    let position = arneb_common::types::struct_field_position(names, name).ok_or_else(|| {
+        ExecutionError::InvalidOperation(format!(
+            "column \"{name}\" not found in data type {}",
+            value.data_type()
+        ))
+    })?;
     let column = st.column(position).clone();
     let Some(outer) = st.nulls() else {
         return Ok(column);
@@ -1167,7 +1222,7 @@ fn text_to_list(array: &ArrayRef, element: &DataType) -> Result<ArrayRef, Execut
 /// mismatched call here indicates the analyzer was bypassed or
 /// regressed; we fail loudly with a clear error rather than silently
 /// coercing (historical behavior).
-fn compare_op(
+pub(crate) fn compare_op(
     left: &ArrayRef,
     right: &ArrayRef,
     op: CompareOp,
@@ -1219,6 +1274,11 @@ fn compare_op(
         ArrowDataType::Utf8 => {
             let l = left.as_string::<i32>();
             let r = right.as_string::<i32>();
+            typed_cmp(l, r, op)
+        }
+        ArrowDataType::Binary => {
+            let l = left.as_binary::<i32>();
+            let r = right.as_binary::<i32>();
             typed_cmp(l, r, op)
         }
         ArrowDataType::Boolean => {

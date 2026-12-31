@@ -442,3 +442,23 @@ async fn mismatched_partition_values_stop_before_statistics() {
     assert!(matches!(result, Err(CatalogError::TableUnreadable(_))));
     assert_eq!(requests.lock().unwrap()[2].0, "AWSGlue.GetPartitions");
 }
+
+#[tokio::test]
+async fn delta_table_uses_serde_path_instead_of_placeholder_location() {
+    let (client, _) = mock(vec![(
+        200,
+        json!({"Table": {
+            "Name": "events",
+            "DatabaseName": "db",
+            "Parameters": {"spark.sql.sources.provider": "delta"},
+            "StorageDescriptor": {
+                "Location": "s3://b/placeholder",
+                "SerdeInfo": {"Parameters": {"path": "s3://b/events"}}
+            }
+        }}),
+    )]);
+
+    let table = client.get_table("db", "events").await.unwrap();
+
+    assert_eq!(table.delta_location.as_deref(), Some("s3://b/events"));
+}

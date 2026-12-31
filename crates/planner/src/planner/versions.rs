@@ -28,14 +28,24 @@ impl VersionStats {
         self.0
     }
 
-    /// Keep the entire snapshot with the larger row estimate.
-    pub(super) fn add(&mut self, table: &TableReference, stats: TableStatistics) {
-        if self
-            .0
-            .get(table)
-            .is_some_and(|known: &TableStatistics| known.row_count > stats.row_count)
-        {
-            return;
+    /// Prefer more rows, then more bytes. If both estimates tie, only
+    /// statistics shared by all tied snapshots can describe the table.
+    pub(super) fn add(&mut self, table: &TableReference, mut stats: TableStatistics) {
+        if let Some(known) = self.0.get(table) {
+            let previous = (known.row_count, known.size_bytes);
+            let candidate = (stats.row_count, stats.size_bytes);
+
+            match previous.cmp(&candidate) {
+                std::cmp::Ordering::Greater => return,
+                std::cmp::Ordering::Equal => {
+                    stats.columns.retain(
+                        |name: &String, column: &mut arneb_catalog::ColumnStatistics| {
+                            known.columns.get(name) == Some(column)
+                        },
+                    );
+                }
+                std::cmp::Ordering::Less => {}
+            }
         }
 
         self.0.insert(table.clone(), stats);
@@ -249,6 +259,50 @@ fn micros(value: &ScalarValue) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tied_snapshots_are_independent_of_scan_order() {
+        let table = TableReference::table("sales");
+        let column = |ndv: u64| arneb_catalog::ColumnStatistics {
+            ndv: Some(ndv),
+            ..Default::default()
+        };
+        let snapshot = |rows: Option<u64>, bytes: Option<u64>, ndv: u64| TableStatistics {
+            row_count: rows,
+            size_bytes: bytes,
+            columns: [("id".into(), column(ndv)), ("day".into(), column(7))].into(),
+        };
+
+        for rows in [None, Some(100)] {
+            for bytes in [None, Some(800)] {
+                let a = snapshot(rows, bytes, 11);
+                let b = snapshot(rows, bytes, 22);
+                for order in [[&a, &b], [&b, &a]] {
+                    let mut versions = VersionStats::default();
+                    for stats in order {
+                        versions.add(&table, stats.clone());
+                    }
+
+                    let result = versions.into_catalog_stats();
+                    let chosen = result.get(&table).unwrap();
+                    assert_eq!(chosen.row_count, rows);
+                    assert_eq!(chosen.size_bytes, bytes);
+                    assert_eq!(chosen.columns, [("day".into(), column(7))].into());
+                }
+            }
+
+            let smaller = snapshot(rows, Some(800), 22);
+            let larger = snapshot(rows, Some(1600), 11);
+            for order in [[&smaller, &larger], [&larger, &smaller]] {
+                let mut versions = VersionStats::default();
+                for stats in order {
+                    versions.add(&table, stats.clone());
+                }
+
+                assert_eq!(versions.into_catalog_stats().get(&table), Some(&larger));
+            }
+        }
+    }
 
     #[test]
     fn largest_snapshot_wins_regardless_of_scan_order() {

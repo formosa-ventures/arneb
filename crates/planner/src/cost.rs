@@ -49,7 +49,8 @@ fn array_length(kind: SrfKind, array: &PlanExpr) -> Cost {
 /// Per-query snapshot of statistics for every `TableScan`-referenced table.
 ///
 /// Each scan contributes the statistics of the provider it resolved.
-/// For multiple versions of one table the largest row estimate wins.
+/// For multiple versions prefer the largest row estimate, then byte size.
+/// On a tie only matching column statistics survive.
 /// Analyzer passes read this snapshot without looking up tables again.
 ///
 /// The snapshot also carries the parallelism the cost model assumes

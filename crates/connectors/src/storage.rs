@@ -8,7 +8,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf, Prefix};
 use std::sync::{Arc, OnceLock, RwLock};
 
-use object_store::aws::AmazonS3Builder;
+use object_store::aws::{AmazonS3Builder, AwsCredentialProvider};
 use object_store::client::SpawnedReqwestConnector;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjectPath;
@@ -107,6 +107,38 @@ pub struct S3StorageConfig {
 pub struct CloudStorageConfig {
     /// AWS S3 configuration.
     pub s3: Option<S3StorageConfig>,
+}
+
+impl CloudStorageConfig {
+    /// Use the S3 credential chain for another AWS service in this region.
+    pub fn aws_credentials(&self, region: &str) -> Result<AwsCredentialProvider, ConnectorError> {
+        // object_store requires a bucket to build the provider. No S3 request is sent.
+        let store = self
+            .aws_builder()
+            .with_region(region)
+            .with_bucket_name("credentials")
+            .build()
+            .map_err(|_: object_store::Error| {
+                ConnectorError::ConnectionFailed("invalid AWS credential configuration".into())
+            })?;
+
+        Ok(store.credentials().clone())
+    }
+
+    fn aws_builder(&self) -> AmazonS3Builder {
+        let mut builder = AmazonS3Builder::from_env();
+
+        if let Some(s3) = &self.s3 {
+            if let Some(key) = &s3.access_key_id {
+                builder = builder.with_access_key_id(key);
+            }
+            if let Some(secret) = &s3.secret_access_key {
+                builder = builder.with_secret_access_key(secret);
+            }
+        }
+
+        builder
+    }
 }
 
 /// Parsed storage URI with scheme, bucket, and object path.
@@ -560,8 +592,7 @@ impl StorageRegistry {
     /// Credential resolution: `from_env()` loads AWS env vars as a base,
     /// then config values override when present (config > env > defaults).
     fn build_s3_store(&self, bucket: &str) -> Result<Arc<dyn ObjectStore>, ConnectorError> {
-        // Start from env vars (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_DEFAULT_REGION, etc.)
-        let mut builder = AmazonS3Builder::from_env().with_bucket_name(bucket);
+        let mut builder = self.config.aws_builder().with_bucket_name(bucket);
 
         // Config values override env vars when present
         if let Some(s3_config) = &self.config.s3 {
@@ -573,12 +604,6 @@ impl StorageRegistry {
             }
             if s3_config.allow_http {
                 builder = builder.with_allow_http(true);
-            }
-            if let Some(key_id) = &s3_config.access_key_id {
-                builder = builder.with_access_key_id(key_id);
-            }
-            if let Some(secret) = &s3_config.secret_access_key {
-                builder = builder.with_secret_access_key(secret);
             }
         }
 
@@ -673,6 +698,23 @@ mod tests {
         );
         let bytes = rt.block_on(result.bytes()).unwrap();
         assert_eq!(bytes.len(), BODY);
+    }
+
+    #[tokio::test]
+    async fn aws_credentials_use_the_configured_keys() {
+        let config = CloudStorageConfig {
+            s3: Some(S3StorageConfig {
+                access_key_id: Some("configured".into()),
+                secret_access_key: Some("local-secret".into()),
+                ..Default::default()
+            }),
+        };
+
+        let provider = config.aws_credentials("us-east-1").unwrap();
+        let credentials = provider.get_credential().await.unwrap();
+
+        assert_eq!(credentials.key_id, "configured");
+        assert_eq!(credentials.secret_key, "local-secret");
     }
 
     #[test]

@@ -1,0 +1,129 @@
+//! Glue response fields and conversion to Hive metadata.
+
+use std::collections::HashMap;
+
+use arneb_common::error::ConnectorError;
+use serde::Deserialize;
+
+use super::client::malformed;
+use crate::datasource::HivePartition;
+use crate::metastore::{extract_table_stats, hive_column, partition_column, HiveTableMeta};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct Named {
+    pub(super) name: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Column {
+    name: String,
+    #[serde(rename = "Type")]
+    ty: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "PascalCase")]
+struct StorageDescriptor {
+    columns: Option<Vec<Column>>,
+    location: Option<String>,
+    input_format: Option<String>,
+    serde_info: Option<SerdeInfo>,
+}
+
+#[derive(Deserialize)]
+struct SerdeInfo {
+    #[serde(rename = "SerializationLibrary")]
+    library: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct Table {
+    name: String,
+    database_name: String,
+    storage_descriptor: Option<StorageDescriptor>,
+    partition_keys: Option<Vec<Column>>,
+    parameters: Option<HashMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub(super) struct Partition {
+    values: Vec<String>,
+    storage_descriptor: Option<StorageDescriptor>,
+}
+
+impl Table {
+    pub(super) fn into_metadata(self) -> Result<HiveTableMeta, ConnectorError> {
+        if self.database_name.is_empty() || self.name.is_empty() {
+            return Err(malformed("GetTable"));
+        }
+
+        let parameters = self.parameters.unwrap_or_default();
+        let descriptor = self.storage_descriptor.unwrap_or_default();
+        let iceberg = arneb_iceberg::is_iceberg_table(&parameters);
+
+        if !iceberg && descriptor.location.as_deref().is_none_or(str::is_empty) {
+            return Err(ConnectorError::ReadError(
+                "Glue table lacks a storage location".into(),
+            ));
+        }
+
+        let columns = descriptor
+            .columns
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|field: Column| {
+                hive_column(field.name, &field.ty, &self.database_name, &self.name)
+            })
+            .collect();
+
+        let partition_columns = if iceberg {
+            Vec::new()
+        } else {
+            self.partition_keys
+                .unwrap_or_default()
+                .into_iter()
+                .map(|field: Column| partition_column(field.name, &field.ty))
+                .collect::<Result<Vec<_>, _>>()?
+        };
+
+        let (row_count, size_bytes) = extract_table_stats(&parameters);
+
+        Ok(HiveTableMeta {
+            columns,
+            partition_columns,
+            db_name: self.database_name,
+            table_name: self.name,
+            location: descriptor.location.unwrap_or_default(),
+            input_format: descriptor.input_format.unwrap_or_default(),
+            serde_lib: descriptor
+                .serde_info
+                .and_then(|info: SerdeInfo| info.library)
+                .unwrap_or_default(),
+            row_count,
+            size_bytes,
+            column_stats: HashMap::new(),
+            parameters,
+        })
+    }
+}
+
+impl Partition {
+    pub(super) fn into_hive(self) -> Result<HivePartition, ConnectorError> {
+        let location = self
+            .storage_descriptor
+            .and_then(|descriptor: StorageDescriptor| descriptor.location)
+            .filter(|s: &String| !s.is_empty())
+            .ok_or_else(|| {
+                ConnectorError::ReadError("Glue partition lacks a storage location".into())
+            })?;
+
+        Ok(HivePartition {
+            values: self.values,
+            location,
+        })
+    }
+}

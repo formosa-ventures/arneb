@@ -38,14 +38,14 @@ pub struct HiveTableMeta {
     pub row_count: Option<u64>,
     /// Total on-disk byte size, from `Table.parameters["totalSize"]`.
     pub size_bytes: Option<u64>,
-    /// Optional column statistics used for selectivity estimates.
+    /// Statistics supplied with the table, used if a separate lookup fails.
     pub column_stats: HashMap<String, ColumnStatistics>,
     /// Raw metastore parameters (e.g. `table_type=ICEBERG`,
     /// `metadata_location=...` for Iceberg tables).
     pub parameters: HashMap<String, String>,
 }
 
-/// Metadata operations used by Hive catalogs. Hidden objects read as missing,
+/// Metadata operations shared by HMS and Glue. Hidden objects read as missing,
 /// while service failures return [`ConnectorError::ConnectionFailed`].
 #[async_trait]
 pub trait Metastore: fmt::Debug + Send + Sync {
@@ -108,4 +108,25 @@ pub(crate) fn hive_column(
             None
         }
     }
+}
+
+// A missing key would shift the remaining values, or turn the table into
+// an unpartitioned scan of the root. Never skip unsupported partition keys.
+pub(crate) fn partition_column(
+    name: String,
+    hive_type: &str,
+) -> Result<ColumnInfo, ConnectorError> {
+    if name.is_empty() {
+        return Err(ConnectorError::ReadError("unnamed partition key".into()));
+    }
+
+    let data_type = hive_type_to_data_type(hive_type).map_err(|e: ConnectorError| {
+        ConnectorError::ReadError(format!("invalid partition key '{name}': {e}"))
+    })?;
+
+    Ok(ColumnInfo {
+        name,
+        data_type,
+        nullable: true,
+    })
 }

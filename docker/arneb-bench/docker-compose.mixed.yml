@@ -7,6 +7,9 @@
 #   EXTRA_COMPOSE=docker/arneb-bench/docker-compose.mixed.yml \
 #     QDIR=benchmarks/tpch/queries-mixed ./benchmarks/tpch/scripts/run_memory_bench.sh
 services:
+  # Part of this layout, so not only started by name.
+  postgres:
+    profiles: !reset []
   arneb:
     volumes:
       - ./docker/arneb-bench/coord-mixed.toml:/etc/arneb/coord.toml:ro

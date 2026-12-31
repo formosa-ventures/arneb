@@ -70,7 +70,8 @@ docker compose up -d --wait schema-registry                 # Confluent schema r
 docker compose up -d --wait mongodb                         # MongoDB 8.0 on :27018 (arneb / arneb-dev), empty, for the mongodb connector
 docker compose up -d elasticsearch opensearch              # Elasticsearch 9.2 on :9200 (elastic / arneb-dev), OpenSearch 3.4 on :9201, both empty
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
-docker compose down                                         # tear down
+docker compose --profile '*' down                           # tear down (a plain `down` leaves servers with a profile, such as mysql, running)
+./scripts/test-connector.sh mysql                           # a connector's live tests: starts its server, runs them, removes it (--keep to leave it up)
 ```
 
 ### Build artifact housekeeping

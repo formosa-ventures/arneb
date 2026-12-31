@@ -16,7 +16,7 @@
 mod producer;
 
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arneb_catalog::{CatalogManager, CatalogProvider, SchemaProvider, TableProvider};
 use arneb_common::memory_pool::{MemoryPool, UnboundedMemoryPool};
@@ -453,11 +453,20 @@ async fn splits_cover_the_topic_once() {
     }
     assert_eq!(rows, 8_000);
 
-    // Created again under the same name, it is another topic.
+    // Created again under the same name, it is another topic. A broker that
+    // has just started can take a moment to hear of it, and still sends the
+    // messages of the old one.
     p.delete(&topic).await;
     p.create(&topic, 3, &[]).await;
-    let mut stream = source.scan(&ScanContext::default(), 0).await.unwrap();
-    let error = stream.next().await.unwrap().unwrap_err().to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let error = loop {
+        let mut stream = source.scan(&ScanContext::default(), 0).await.unwrap();
+        match stream.next().await.unwrap() {
+            Err(error) => break error.to_string(),
+            Ok(_) => assert!(Instant::now() < deadline, "still the old topic"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert!(error.contains("created again"), "{error}");
 }
 

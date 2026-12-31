@@ -69,6 +69,16 @@ pub struct KafkaConfig {
     pub ssl_mode: SslMode,
     /// PEM file with the CA certificates a verifying mode trusts.
     pub ssl_root_cert: Option<PathBuf>,
+    /// Base URLs of a Confluent-compatible schema registry, separated by
+    /// commas and without credentials. Unset: messages are read as text.
+    pub schema_registry_url: Option<String>,
+    /// User for the registry (HTTP basic authentication).
+    pub schema_registry_user: Option<String>,
+    /// Password for the registry. Never logged.
+    pub schema_registry_password: Option<String>,
+    /// PEM file with the CA certificates trusted for the registry instead of
+    /// the system's.
+    pub schema_registry_ssl_root_cert: Option<PathBuf>,
     /// Concurrent requests per node.
     pub max_connections: usize,
     /// Minimum number of messages per split.
@@ -92,6 +102,10 @@ impl KafkaConfig {
             sasl_mechanism: None,
             ssl_mode: SslMode::Disable,
             ssl_root_cert: None,
+            schema_registry_url: None,
+            schema_registry_user: None,
+            schema_registry_password: None,
+            schema_registry_ssl_root_cert: None,
             max_connections: DEFAULT_MAX_CONNECTIONS,
             split_min_rows: DEFAULT_SPLIT_MIN_ROWS,
             max_splits: DEFAULT_MAX_SPLITS,
@@ -131,6 +145,63 @@ impl KafkaConfig {
     /// error never contains any part of the URL.
     pub fn validate_url(&self) -> Result<(), String> {
         self.servers().map(|_| ())
+    }
+
+    /// The schema registry's servers, or an error that never contains any
+    /// part of the URL. None without a registry.
+    pub(crate) fn registry_servers(&self) -> Result<Vec<reqwest::Url>, String> {
+        let Some(list) = &self.schema_registry_url else {
+            return Ok(Vec::new());
+        };
+        list.split(',')
+            .map(|server| {
+                let url = reqwest::Url::parse(server.trim())
+                    .ok()
+                    .filter(|u| matches!(u.scheme(), "http" | "https") && u.has_host())
+                    .ok_or("schema_registry_url must be http[s]://host[:port][,...]")?;
+                if !url.username().is_empty() || url.password().is_some() || server.contains('@') {
+                    return Err("schema_registry_url must not carry credentials; set \
+                                schema_registry_user and schema_registry_password"
+                        .into());
+                }
+                if url.query().is_some() || url.fragment().is_some() {
+                    return Err("schema_registry_url must not have a query or fragment".into());
+                }
+                Ok(url)
+            })
+            .collect()
+    }
+
+    /// Checks the schema registry's settings (not the file that
+    /// `schema_registry_ssl_root_cert` names). The error never contains any
+    /// part of the URL.
+    pub fn validate_registry(&self) -> Result<(), String> {
+        let servers = self.registry_servers()?;
+        if self.schema_registry_user.is_some() != self.schema_registry_password.is_some() {
+            return Err(
+                "schema_registry_user and schema_registry_password must be set together".into(),
+            );
+        }
+        for (set, field) in [
+            (self.schema_registry_user.is_some(), "schema_registry_user"),
+            (
+                self.schema_registry_ssl_root_cert.is_some(),
+                "schema_registry_ssl_root_cert",
+            ),
+        ] {
+            if set && servers.is_empty() {
+                return Err(format!("{field} needs schema_registry_url"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the registry's password goes over an unencrypted connection.
+    pub(crate) fn sends_registry_password_in_clear(&self) -> bool {
+        self.schema_registry_password.is_some()
+            && self
+                .registry_servers()
+                .is_ok_and(|servers| servers.iter().any(|s| s.scheme() == "http"))
     }
 
     /// Checks the TLS and SASL settings (not the file `ssl_root_cert` names,
@@ -212,6 +283,22 @@ impl fmt::Debug for KafkaConfig {
             .field("sasl_mechanism", &self.sasl_mechanism)
             .field("ssl_mode", &self.ssl_mode.as_str())
             .field("ssl_root_cert", &self.ssl_root_cert)
+            .field(
+                "schema_registry",
+                &self
+                    .registry_servers()
+                    .map(|s| s.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    .unwrap_or_else(|_| vec!["<invalid schema_registry_url>".into()]),
+            )
+            .field("schema_registry_user", &self.schema_registry_user)
+            .field(
+                "schema_registry_password",
+                &self.schema_registry_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field(
+                "schema_registry_ssl_root_cert",
+                &self.schema_registry_ssl_root_cert,
+            )
             .field("max_connections", &self.max_connections)
             .field("split_min_rows", &self.split_min_rows)
             .field("max_splits", &self.max_splits)

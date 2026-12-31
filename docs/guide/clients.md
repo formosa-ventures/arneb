@@ -95,6 +95,7 @@ All supported parameter types accept nulls, including Arrow `Null` values.
 | Integer | `Int8`, `Int16`, `Int32`, `Int64` |
 | Floating point | `Float32`, `Float64` |
 | Text | `Utf8`, `LargeUtf8`, `Utf8View` |
+| Binary | `Binary`, `LargeBinary`, `BinaryView`, `FixedSizeBinary` |
 | Date | `Date32` |
 | Timestamp | `Timestamp` without a time zone |
 | Decimal | `Decimal128` with a nonnegative scale |
@@ -403,9 +404,12 @@ subscripts, field access, untyped literals) and
   Precision and scale must fit within 38 digits. Malformed text returns
   `22P02`, malformed binary data returns `22P03` and values outside the
   supported range return `22003`. A `numeric` NaN or infinity returns `0A000`.
-- **Binary parameters** support integers, floats, booleans, text, dates,
-  timestamps and finite `numeric` values. Send unsupported binary types
-  such as `bytea` and `uuid` as text.
+- **Binary parameters** support integers, floats, booleans, text, `bytea`,
+  dates, timestamps and finite `numeric` values. Send unsupported binary
+  types such as `uuid` as text.
+- **`bytea` parameters** in text format take PostgreSQL's hex form
+  (`\x6162`) or its escape form (`ab\000`). Malformed text returns `22P02`.
+  `'\x6162'::bytea`, which psycopg2 writes for `bytes`, reads the same forms.
 - **Float parameters.** For a parameter declared as `float4` or `float8`,
   `SELECT $1` returns the same type. In `SELECT $1 + $2`, a single declared
   float type determines the other parameter's type and the result type.

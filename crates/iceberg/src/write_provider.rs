@@ -24,6 +24,7 @@ use crate::data_writer::{check_writable, IcebergDataWriter};
 use crate::datasource::resolve;
 use crate::manifest_writer::NewDataFile;
 use crate::metadata::IcebergField;
+use crate::metadata_tables::MetadataTable;
 use crate::table_catalog::TableCatalog;
 
 /// Writes the Iceberg tables of a catalog.
@@ -238,6 +239,14 @@ impl TableWriteProvider for IcebergWriteProvider {
         schema: &[ColumnInfo],
     ) -> Result<WriteHandle, ConnectorError> {
         let (namespace, name) = names(table)?;
+        // Even if there is no such table yet: once there is, its metadata
+        // table would hide the new one.
+        if let Some((of, _)) = MetadataTable::split(name) {
+            return Err(ConnectorError::WriteError(format!(
+                "cannot create Iceberg table '{table}': the name stands for a metadata table \
+                 of '{of}'"
+            )));
+        }
         let schema = new_schema(table, schema)?;
         let staged = self.catalog.stage_create(namespace, name, &schema).await?;
         self.begin(query_id, table, staged, true)

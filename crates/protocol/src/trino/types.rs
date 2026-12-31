@@ -509,6 +509,48 @@ mod tests {
         assert_eq!(ty.jdbc_type_code(), 1);
     }
 
+    /// `typeof(x)` gives the name that a client sees for the column `x`.
+    #[test]
+    fn typeof_names_are_the_column_types() {
+        use arneb_common::types::{DataType as T, TimeUnit as U};
+        let zoned = Some("UTC".to_string());
+        let timestamp = |unit, timezone| T::Timestamp { unit, timezone };
+        let field = |name: &str, t| (name.to_string(), t);
+        for t in [
+            T::Null,
+            T::Boolean,
+            T::Int8,
+            T::Int16,
+            T::Int32,
+            T::Int64,
+            T::Float32,
+            T::Float64,
+            T::Decimal128 {
+                precision: 12,
+                scale: 2,
+            },
+            T::Decimal64 {
+                precision: 9,
+                scale: 0,
+            },
+            T::Utf8,
+            T::LargeUtf8,
+            T::Char(3),
+            T::Json,
+            T::Binary,
+            T::Date32,
+            timestamp(U::Second, None),
+            timestamp(U::Millisecond, None),
+            timestamp(U::Microsecond, zoned.clone()),
+            timestamp(U::Nanosecond, zoned),
+            T::List(Box::new(T::Int32)),
+            T::Map(Box::new(T::Utf8), Box::new(T::Float64)),
+            T::Struct(vec![field("a", T::Int32), field("b c", T::Utf8)]),
+        ] {
+            assert_eq!(t.sql_name(), trino_type_of(&t).display());
+        }
+    }
+
     /// The digits Trino sends, and the same REAL once a client narrows it.
     #[test]
     fn real_is_sent_with_its_shortest_digits() {

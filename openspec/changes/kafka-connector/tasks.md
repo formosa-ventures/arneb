@@ -27,6 +27,7 @@
 ## Later
 
 - [ ] Declared JSON fields
-- [ ] Avro and Protobuf with a schema registry
+- [x] Avro with a schema registry (`openspec/changes/kafka-schema-registry`)
+- [ ] Protobuf with a schema registry
 - [ ] Message headers
 - [ ] Upper bound on `_timestamp` for `LogAppendTime` topics

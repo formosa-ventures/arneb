@@ -14,9 +14,11 @@ use arneb_common::DynamicFilterId;
 use arneb_engine::RemoteWrite;
 use arneb_planner::LogicalPlan;
 use arneb_protocol::{BatchSink, DistributedExecutor};
+use arneb_rpc::TaskFailureReport;
 use arneb_scheduler::{DynamicFilterService, DynamicFilterServiceRegistry, NodeRegistry};
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
+use tokio::sync::oneshot;
 
 use arneb_execution::ExecutionContext;
 
@@ -24,53 +26,69 @@ use crate::fragment_pruning::prune_fragment_tree;
 use crate::plan_json;
 use crate::shared_stages::SharedStages;
 
-/// The first task failure of each running distributed query, as its
-/// workers report it (`report_task_failure`). Without it the coordinator
+/// Task failures of each running distributed query, as its workers
+/// report them (`report_task_failure`). Without this the coordinator
 /// learns of a failure only when a consumer reads the failed task's
 /// output, which can be much later (a `UNION ALL` drains its inputs in
 /// order) and then as a downstream fragment's knock-on error (#279).
 #[derive(Clone, Default)]
 pub struct TaskFailures {
-    waiting: Arc<
-        std::sync::Mutex<
-            HashMap<QueryId, tokio::sync::oneshot::Sender<arneb_rpc::TaskFailureReport>>,
-        >,
-    >,
+    waiting: Arc<std::sync::Mutex<HashMap<QueryId, TaskFailureSenders>>>,
+}
+
+struct TaskFailureSenders {
+    cause: oneshot::Sender<TaskFailureReport>,
+    consumer_gone: Option<oneshot::Sender<TaskFailureReport>>,
+}
+
+// The two must-drain guards in task_manager report an untyped failure.
+// The reader's own task or worker may still be reporting why it stopped.
+fn is_consumer_gone(report: &TaskFailureReport) -> bool {
+    if report.resource_exhausted || report.data_kind.is_some() {
+        return false;
+    }
+    let message = &report.message;
+    message.contains("consumer dropped receiver mid-stream on a must-drain exchange")
+        || message.contains("consumer dropped receiver during spill drain on a must-drain exchange")
 }
 
 impl TaskFailures {
-    /// Deliver a worker's report to its query. Only the first failure of a
-    /// query counts; later ones, and reports for queries that are no
-    /// longer running here, are dropped.
-    pub fn report(&self, report: arneb_rpc::TaskFailureReport) {
-        let waiting = self
-            .waiting
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&report.query_id);
-        if let Some(tx) = waiting {
+    /// Keep the first dropped reader as a fallback without using up the
+    /// query's one slot for the first failure that explains it.
+    pub fn report(&self, report: TaskFailureReport) {
+        let consumer_gone = is_consumer_gone(&report);
+        let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = if consumer_gone {
+            waiting
+                .get_mut(&report.query_id)
+                .and_then(|w| w.consumer_gone.take())
+        } else {
+            waiting.remove(&report.query_id).map(|w| w.cause)
+        };
+        drop(waiting);
+        if let Some(tx) = tx {
             let _ = tx.send(report);
         }
     }
 
     /// Wait for `query_id`'s first task failure until the guard drops.
-    fn watch(
-        &self,
-        query_id: QueryId,
-    ) -> (
-        tokio::sync::oneshot::Receiver<arneb_rpc::TaskFailureReport>,
-        TaskFailureWatch,
-    ) {
-        let (tx, rx) = tokio::sync::oneshot::channel();
+    fn watch(&self, query_id: QueryId) -> (oneshot::Receiver<TaskFailureReport>, TaskFailureWatch) {
+        let (cause, rx) = oneshot::channel();
+        let (tx, consumer_gone) = oneshot::channel();
+        let senders = TaskFailureSenders {
+            cause,
+            consumer_gone: Some(tx),
+        };
         self.waiting
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(query_id, tx);
+            .insert(query_id, senders);
         (
             rx,
             TaskFailureWatch {
                 failures: self.clone(),
                 query_id,
+                consumer_gone,
             },
         )
     }
@@ -85,6 +103,7 @@ impl TaskFailures {
 struct TaskFailureWatch {
     failures: TaskFailures,
     query_id: QueryId,
+    consumer_gone: oneshot::Receiver<TaskFailureReport>,
 }
 
 impl Drop for TaskFailureWatch {
@@ -97,11 +116,8 @@ impl Drop for TaskFailureWatch {
     }
 }
 
-/// Resolves with the first reported task failure; never resolves when the
-/// watch ended without one.
-async fn first_task_failure(
-    rx: tokio::sync::oneshot::Receiver<arneb_rpc::TaskFailureReport>,
-) -> arneb_rpc::TaskFailureReport {
+/// Resolves with the first cause, staying pending if the watch ended without one.
+async fn first_task_failure(rx: oneshot::Receiver<TaskFailureReport>) -> TaskFailureReport {
     match rx.await {
         Ok(report) => report,
         Err(_) => std::future::pending().await,
@@ -147,8 +163,7 @@ impl QueryCoordinator {
         self
     }
 
-    /// Fail a query as soon as a worker reports one of its tasks failed;
-    /// share `failures` with the coordinator's Flight `task_failure_callback`.
+    /// Share worker failure reports with the coordinator's Flight `task_failure_callback`.
     pub fn with_task_failures(mut self, failures: TaskFailures) -> Self {
         self.task_failures = failures;
         self
@@ -301,7 +316,7 @@ impl QueryCoordinator {
         // this id only keys the distributed tasks.
         let query_id = QueryId::new();
         // Registered before any task is dispatched, so no report is missed.
-        let (task_failed, _task_failure_watch) = self.task_failures.watch(query_id);
+        let (task_failed, mut task_failure_watch) = self.task_failures.watch(query_id);
 
         // The DF service is built shortly after fragmentation, once we
         // know which DF ids exist + how many partitions each producer
@@ -626,28 +641,47 @@ impl QueryCoordinator {
             }
             Ok((Vec::new(), rows))
         };
-        // `biased`: when the stream breaks because its worker died, both
-        // branches can be ready in the same poll; report the lost worker.
-        let (batches, rows) = tokio::select! {
-            biased;
-            lost = watch_workers(&self.node_registry, &worker_ids, WORKER_WATCH_INTERVAL) => {
-                Err(lost_worker_error(&lost))
+        let task_error = |report: TaskFailureReport| {
+            tracing::warn!(
+                target: "arneb::cluster",
+                query_id = %query_id,
+                task_id = %report.task_id,
+                error = %report.message,
+                "task failed on a worker; failing the query"
+            );
+            report
+                .failure()
+                .into_execution_error(format_args!("task {} failed", report.task_id))
+        };
+        let attempt = async {
+            tokio::select! {
+                biased;
+                // Prefer a known loss to the stream error it caused.
+                lost = watch_workers(&self.node_registry, &worker_ids, WORKER_WATCH_INTERVAL) => {
+                    Err(lost_worker_error(&lost))
+                }
+                result = run => result,
+                // A completed result wins over a late failure in the same poll.
+                report = first_task_failure(task_failed) => Err(task_error(report)),
             }
-            result = run => result.map_err(|e| attribute_worker_failure(e, &workers, &self.node_registry)),
-            // After `run`: when the result is complete in the same poll,
-            // a late failure of a task nobody needs any more is not an error.
-            report = first_task_failure(task_failed) => {
-                tracing::warn!(
-                    target: "arneb::cluster",
-                    query_id = %query_id,
-                    task_id = %report.task_id,
-                    error = %report.message,
-                    "task failed on a worker; failing the query"
-                );
-                let error = report.failure().into_execution_error(format_args!("task {} failed", report.task_id));
-                Err(attribute_worker_failure(error, &workers, &self.node_registry))
+        };
+        let (batches, rows) = {
+            tokio::pin!(attempt);
+            tokio::select! {
+                biased;
+                result = &mut attempt => result,
+                Ok(report) = &mut task_failure_watch.consumer_gone => {
+                    // Keep polling the same root stream, liveness watch and task
+                    // reports. Once a must-drain partition was truncated, even
+                    // a successful root cannot make the result safe to return.
+                    match tokio::time::timeout(CONSUMER_GONE_GRACE, attempt).await {
+                        Ok(Err(cause)) => Err(cause),
+                        _ => Err(task_error(report)),
+                    }
+                }
             }
-        }?;
+        }
+        .map_err(|e| attribute_worker_failure(e, &workers, &self.node_registry))?;
 
         tracing::info!(
             query_id = %query_id,
@@ -786,6 +820,9 @@ fn no_workers_message(registry: &NodeRegistry) -> String {
 
 /// How often a running distributed query checks its workers' liveness.
 const WORKER_WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Allow for exchange reopens (100 + 200 + 400 ms) and a liveness poll.
+const CONSUMER_GONE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Resolves once one of `worker_ids` is lost (marked dead or past its
 /// heartbeat deadline); pending forever otherwise.
@@ -3512,6 +3549,141 @@ mod explain_on_a_cluster {
         let (result, sink) = lose_a_worker_while_the_sink_is_stuck(Some(retry)).await;
         result.unwrap();
         assert_eq!(sink.rows, 1000);
+    }
+
+    /// What a surviving worker reports when the reader of its output was on
+    /// the lost worker (`task_manager.rs`): a consequence, not the cause.
+    const CONSUMER_GONE: [&str; 2] = [
+        "consumer dropped receiver during spill drain on a must-drain exchange — an upstream \
+         stall/reset truncated the partition (q21 SF30 silent-truncation guard)",
+        "partition 0 consumer dropped receiver mid-stream on a must-drain exchange — an upstream \
+         stall/reset truncated the partition (q21 SF30 silent-truncation guard)",
+    ];
+
+    /// What happens to a running query, in this order.
+    enum Event {
+        Report(arneb_rpc::TaskFailure),
+        Wait(u64),
+        Lose(&'static str),
+    }
+
+    /// Runs a query whose sink is stuck, so that only `events` can end it.
+    async fn run_through(
+        retry: Option<QueryRetry>,
+        events: Vec<Event>,
+    ) -> (Result<(), ArnebError>, SlowSink, std::time::Duration) {
+        let mut cluster = Cluster::start().await;
+        cluster.coordinator.retry = retry;
+        let (pushed, first_push) = tokio::sync::oneshot::channel();
+        let mut sink = SlowSink {
+            stuck: true,
+            pushed: Some(pushed),
+            ..Default::default()
+        };
+        let mut started = std::time::Instant::now();
+        let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let happen = async {
+                first_push.await.unwrap();
+                started = std::time::Instant::now();
+                let failures = &cluster.coordinator.task_failures;
+                let query = *failures.waiting.lock().unwrap().keys().next().unwrap();
+                for (n, event) in events.into_iter().enumerate() {
+                    match event {
+                        Event::Report(failure) => failures.report(
+                            arneb_rpc::TaskFailureReport::new(query, format!("q.{n}.0"), &failure),
+                        ),
+                        Event::Wait(ms) => {
+                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await
+                        }
+                        Event::Lose(id) => {
+                            cluster.coordinator.node_registry.mark_dead(id, "test");
+                        }
+                    }
+                }
+            };
+            let run = cluster.run_into("SELECT k, v FROM t", &mut sink);
+            tokio::join!(run, happen).0
+        })
+        .await
+        .expect("the query did not end");
+        (result, sink, started.elapsed())
+    }
+
+    /// A worker is lost, and a surviving one reports that the reader of its
+    /// output is gone before the coordinator knows why. The query failed
+    /// because of the lost worker, and is re-run.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_that_is_gone_does_not_hide_the_lost_worker() {
+        for message in CONSUMER_GONE {
+            let events = || {
+                vec![
+                    Event::Report(message.into()),
+                    Event::Wait(700),
+                    Event::Lose("worker-1"),
+                ]
+            };
+            let (result, ..) = run_through(None, events()).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(ArnebError::Execution(ExecutionError::WorkerLost { worker_id, .. }))
+                        if worker_id == "worker-1"
+                ),
+                "{result:?}"
+            );
+
+            let retry = QueryRetry {
+                max_retries: 1,
+                initial_delay: std::time::Duration::from_millis(10),
+            };
+            let (result, sink, _) = run_through(Some(retry), events()).await;
+            result.unwrap();
+            assert_eq!(sink.rows, 1000);
+        }
+    }
+
+    /// The task that read the output can have failed by itself: its report,
+    /// which comes second, says why the query failed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_that_is_gone_does_not_hide_the_failure_of_its_task() {
+        let limit = arneb_rpc::TaskFailure::resource_exhausted("over the memory limit");
+        for wait in [0, 300] {
+            let events = vec![
+                Event::Report(CONSUMER_GONE[0].into()),
+                Event::Report(CONSUMER_GONE[1].into()),
+                Event::Wait(wait),
+                Event::Report(limit.clone()),
+            ];
+            let (result, ..) = run_through(None, events).await;
+            assert!(
+                matches!(
+                    &result,
+                    Err(ArnebError::Execution(ExecutionError::ResourceExhausted(m)))
+                        if m.contains("over the memory limit")
+                ),
+                "{result:?}"
+            );
+        }
+    }
+
+    /// With no other cause in sight the query still fails, with that report
+    /// and soon; and a failure that is a cause itself does not wait for one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reader_that_is_gone_without_a_reason_still_fails_the_query() {
+        let events = vec![Event::Report(CONSUMER_GONE[0].into())];
+        let (result, _, took) = run_through(None, events).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("consumer dropped receiver"), "{message}");
+        assert!(took < std::time::Duration::from_secs(10), "{took:?}");
+
+        let events = vec![
+            Event::Report("division by zero".into()),
+            Event::Wait(5000),
+            Event::Lose("worker-1"),
+        ];
+        let (result, ..) = run_through(None, events).await;
+        let message = result.unwrap_err().to_string();
+        assert!(message.contains("division by zero"), "{message}");
     }
 
     fn text(batches: &[RecordBatch]) -> String {

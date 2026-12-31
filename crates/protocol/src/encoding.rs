@@ -200,10 +200,11 @@ fn encode_value(array: &dyn Array, row: usize) -> Option<String> {
             let arr = array.as_any().downcast_ref::<LargeStringArray>().unwrap();
             Some(arr.value(row).to_string())
         }
-        arrow_types::DataType::Binary => {
-            let arr = array.as_any().downcast_ref::<BinaryArray>().unwrap();
-            Some(hex::encode(arr.value(row)))
+        arrow_types::DataType::Binary => Some(format_bytea(array.as_binary::<i32>().value(row))),
+        arrow_types::DataType::LargeBinary => {
+            Some(format_bytea(array.as_binary::<i64>().value(row)))
         }
+        arrow_types::DataType::BinaryView => Some(format_bytea(array.as_binary_view().value(row))),
         arrow_types::DataType::Date32 => {
             let arr = array.as_any().downcast_ref::<Date32Array>().unwrap();
             let days = arr.value(row);
@@ -272,6 +273,10 @@ fn encode_value(array: &dyn Array, row: usize) -> Option<String> {
         }
         _ => arrow::util::display::array_value_to_string(array, row).ok(),
     }
+}
+
+fn format_bytea(bytes: &[u8]) -> String {
+    format!(r"\x{}", hex::encode(bytes))
 }
 
 /// PostgreSQL text form (`{a,b,"c d",NULL}`) of the list at `row`.
@@ -859,6 +864,27 @@ mod tests {
             encode_pg_array_text(&list, 0),
             r#"{a,"","x y","Null",NULL}"#
         );
+    }
+
+    #[test]
+    fn every_binary_array_type_goes_as_prefixed_hex() {
+        let bytes: Vec<Option<&[u8]>> = vec![Some(b"\x00\xffab"), Some(b""), None];
+        let arrays: [ArrayRef; 3] = [
+            Arc::new(BinaryArray::from(bytes.clone())),
+            Arc::new(arrow::array::LargeBinaryArray::from(bytes.clone())),
+            Arc::new(arrow::array::BinaryViewArray::from(bytes)),
+        ];
+        for array in arrays {
+            let texts: Vec<_> = (0..3)
+                .map(|row| encode_value(array.as_ref(), row))
+                .collect();
+            assert_eq!(
+                texts,
+                [Some(r"\x00ff6162".into()), Some(r"\x".into()), None],
+                "{}",
+                array.data_type()
+            );
+        }
     }
 
     #[test]

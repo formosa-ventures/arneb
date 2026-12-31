@@ -60,4 +60,4 @@ Connectors apply as many pushdown hints as they support. The query engine always
 - [SQL Server](/connectors/sqlserver) — a SQL Server database as a read-only catalog, with filter pushdown and parallel key-range reads
 - [Kafka](/connectors/kafka) — the topics of a Kafka cluster as a read-only catalog, read up to where they end when the query is planned
 - [MongoDB](/connectors/mongodb) — the collections of a MongoDB deployment as a read-only catalog, with columns found in the documents
-- [Elasticsearch and OpenSearch](/connectors/elasticsearch) — a cluster as a read-only catalog (one table per index, alias or data stream), with filter pushdown and parallel slices
+- [Elasticsearch and OpenSearch](/connectors/elasticsearch) — a cluster as a read-only catalog (one table per index, alias or data stream), with filter, aggregate and TopN pushdown and parallel slices

@@ -223,7 +223,7 @@ database in one statement*.
 - **A read-only MongoDB connector**: columns come from a sample of the documents,
   and a value that does not fit its column is an error, never a silent NULL.
 - **A read-only Elasticsearch and OpenSearch connector** that reads indices in
-  parallel slices, with filter pushdown.
+  parallel slices, with filter, aggregate and TopN pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection or in an Iceberg REST catalog, which also takes `INSERT`,

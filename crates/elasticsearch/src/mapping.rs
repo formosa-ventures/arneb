@@ -88,6 +88,9 @@ pub(crate) struct Search {
     pub(crate) ignore_above: Option<u64>,
     /// The index holds a changed value, such as one in lower case.
     pub(crate) normalized: bool,
+    /// The index also holds the values by document, which sorts and
+    /// aggregations read.
+    pub(crate) doc_values: bool,
 }
 
 /// One column of a table.
@@ -300,6 +303,7 @@ pub(crate) fn columns(
             field: ID_COLUMN.into(),
             ignore_above: None,
             normalized: false,
+            doc_values: false,
         }),
     });
     Ok(out)
@@ -332,6 +336,7 @@ fn merge(a: Column, b: Column) -> Result<Column, String> {
             field: x.field,
             ignore_above: x.ignore_above.into_iter().chain(y.ignore_above).min(),
             normalized: x.normalized || y.normalized,
+            doc_values: x.doc_values && y.doc_values,
         }),
         _ => None,
     };
@@ -511,6 +516,7 @@ impl Reader<'_> {
                         field: format!("{path}.{name}"),
                         ignore_above: self.ignore_above(sub),
                         normalized: false,
+                        doc_values: has_doc_values(sub),
                     })
                 })
                 .max_by_key(|s| s.ignore_above.unwrap_or(u64::MAX)),
@@ -523,6 +529,7 @@ impl Reader<'_> {
                     _ => None,
                 },
                 normalized: field.contains_key("normalizer"),
+                doc_values: has_doc_values(field),
             }),
         }
     }
@@ -565,6 +572,10 @@ impl Reader<'_> {
             .and_then(|arrays| path.split('.').try_fold(arrays, |at, name| at.get(name)))
             .is_some_and(|at| at.get("isArray") == Some(&Value::Bool(true)))
     }
+}
+
+fn has_doc_values(field: &Map<String, Value>) -> bool {
+    !field.get("doc_values").is_some_and(is_false)
 }
 
 fn is_false(value: &Value) -> bool {
@@ -688,7 +699,8 @@ mod tests {
             Some(Search {
                 field: "dynamic.raw".into(),
                 ignore_above: Some(256),
-                normalized: false
+                normalized: false,
+                doc_values: true,
             })
         );
         for name in ["plain", "lower", "unindexed", "hidden"] {

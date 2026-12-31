@@ -741,7 +741,8 @@ An Elasticsearch or OpenSearch catalog takes `connection_url`
 (`http://host:9200` or `https://host:9200`, without credentials), `user` and
 `password` (or an API key in `password` alone), `ssl_root_cert`,
 `split_min_rows`, `max_splits`, `max_connections`, `connect_timeout_secs`,
-`pool_wait_timeout_secs` and `domain_compaction_threshold`. See
+`pool_wait_timeout_secs`, `domain_compaction_threshold`,
+`aggregation_pushdown_enabled` and `topn_pushdown_enabled`. See
 [Elasticsearch and OpenSearch](/connectors/elasticsearch).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:

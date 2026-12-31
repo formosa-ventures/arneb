@@ -17,6 +17,7 @@ mod client;
 mod config;
 mod decode;
 mod mapping;
+mod pushdown;
 mod query;
 mod source;
 

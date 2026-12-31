@@ -1429,6 +1429,8 @@ async fn build_elasticsearch(spec: &CatalogConfig) -> Result<BuiltCatalog, Catal
         split_min_rows = c.split_min_rows,
         max_splits = c.max_splits,
         domain_compaction_threshold = c.domain_compaction_threshold,
+        aggregation_pushdown_enabled = c.aggregation_pushdown_enabled,
+        topn_pushdown_enabled = c.topn_pushdown_enabled,
         "connected to {}", spec.catalog_type
     );
     let connector = Arc::new(catalog.connector_factory());

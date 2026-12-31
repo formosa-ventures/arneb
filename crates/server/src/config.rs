@@ -2010,11 +2010,11 @@ pub struct CatalogConfig {
     /// Maximum splits per table (default 16).
     pub max_splits: Option<usize>,
     /// Execute eligible aggregates in the remote database (default true;
-    /// postgresql, mysql and clickhouse).
+    /// postgresql, mysql, clickhouse and elasticsearch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_pushdown_enabled: Option<bool>,
     /// Execute eligible ordered limits in the remote database (default
-    /// true; postgresql and mysql).
+    /// true; postgresql, mysql and elasticsearch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topn_pushdown_enabled: Option<bool>,
     /// Run eligible joins between the catalog's tables in the remote
@@ -2407,14 +2407,6 @@ impl CatalogConfig {
             .ok_or_else(|| anyhow::anyhow!("{kind} catalog '{name}' requires connection_url"))?;
         for (set, field) in [
             (
-                self.aggregation_pushdown_enabled.is_some(),
-                "aggregation_pushdown_enabled",
-            ),
-            (
-                self.topn_pushdown_enabled.is_some(),
-                "topn_pushdown_enabled",
-            ),
-            (
                 self.join_pushdown_enabled.is_some(),
                 "join_pushdown_enabled",
             ),
@@ -2460,6 +2452,12 @@ impl CatalogConfig {
         if let Some(v) = self.domain_compaction_threshold {
             positive(v as u64, "domain_compaction_threshold")?;
             c.domain_compaction_threshold = v;
+        }
+        if let Some(enabled) = self.aggregation_pushdown_enabled {
+            c.aggregation_pushdown_enabled = enabled;
+        }
+        if let Some(enabled) = self.topn_pushdown_enabled {
+            c.topn_pushdown_enabled = enabled;
         }
         Ok(c)
     }
@@ -4935,6 +4933,7 @@ metastore_uri = "127.0.0.1:9083"
             };
             let mut c = catalog(
                 "max_connections = 3\nsplit_min_rows = 5\nmax_splits = 2\n\
+                 aggregation_pushdown_enabled = false\ntopn_pushdown_enabled = false\n\
                  ssl_root_cert = \"/ca.pem\"\n",
             );
             c.apply_env(|var| (var == "ARNEB_CATALOG_LOGS_PASSWORD").then(|| "hunter2".into()));
@@ -4944,12 +4943,13 @@ metastore_uri = "127.0.0.1:9083"
                 (es.max_connections, es.split_min_rows, es.max_splits),
                 (3, 5, 2)
             );
+            assert!(!es.aggregation_pushdown_enabled && !es.topn_pushdown_enabled);
+            let default = catalog("").elasticsearch_config().unwrap();
+            assert!(default.aggregation_pushdown_enabled && default.topn_pushdown_enabled);
             assert_eq!(es.ssl_root_cert, Some(PathBuf::from("/ca.pem")));
             assert!(!format!("{c:?} {es:?}").contains("hunter2"));
 
             for (field, value) in [
-                ("aggregation_pushdown_enabled", "true"),
-                ("topn_pushdown_enabled", "true"),
                 ("join_pushdown_enabled", "false"),
                 ("unconstrained_numeric_scale", "2"),
                 ("ssl_mode", "\"require\""),

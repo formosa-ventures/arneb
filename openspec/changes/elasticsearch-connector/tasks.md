@@ -19,6 +19,6 @@
 
 ## Later
 
-- Aggregate and TopN pushdown
+- Aggregate and TopN pushdown (`elasticsearch-agg-topn-pushdown`)
 - Runtime fields, `nested` fields
 - AWS SigV4 authentication

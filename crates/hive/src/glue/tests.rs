@@ -443,22 +443,56 @@ async fn mismatched_partition_values_stop_before_statistics() {
     assert_eq!(requests.lock().unwrap()[2].0, "AWSGlue.GetPartitions");
 }
 
-#[tokio::test]
-async fn delta_table_uses_serde_path_instead_of_placeholder_location() {
-    let (client, _) = mock(vec![(
-        200,
-        json!({"Table": {
-            "Name": "events",
-            "DatabaseName": "db",
-            "Parameters": {"spark.sql.sources.provider": "delta"},
-            "StorageDescriptor": {
-                "Location": "s3://b/placeholder",
-                "SerdeInfo": {"Parameters": {"path": "s3://b/events"}}
-            }
-        }}),
-    )]);
+#[tokio::test(flavor = "multi_thread")]
+async fn glue_delta_scan_uses_the_serde_path_and_only_live_files() {
+    use arneb_common::types::TableReference;
+    use arneb_connectors::ConnectorFactory;
+    use arneb_execution::ScanContext;
 
-    let table = client.get_table("db", "events").await.unwrap();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../delta/tests/data/spark/rewritten");
+    let (client, _) = mock(vec![
+        (200, json!({"Database": {"Name": "db"}})),
+        (
+            200,
+            json!({"Table": {
+                "Name": "events",
+                "DatabaseName": "db",
+                "Parameters": {"spark.sql.sources.provider": "delta"},
+                "StorageDescriptor": {
+                    "Location": "s3://b/placeholder",
+                    "SerdeInfo": {"Parameters": {"path": path}}
+                }
+            }}),
+        ),
+    ]);
 
-    assert_eq!(table.delta_location.as_deref(), Some("s3://b/events"));
+    let catalog = HiveCatalogProvider::new(Arc::new(client), Arc::new(StorageRegistry::new()));
+    let schema = catalog.try_schema("db").await.unwrap().unwrap();
+    let table = schema.table("events").await.unwrap();
+    let source = catalog
+        .connector_factory()
+        .create_data_source(
+            &TableReference::table("events"),
+            &table.schema(),
+            &table.properties(),
+        )
+        .await
+        .unwrap();
+
+    // The directory also contains files removed by earlier commits.
+    let mut rows = 0;
+    for partition in 0..source.partition_count() {
+        let stream = source
+            .scan(&ScanContext::default(), partition)
+            .await
+            .unwrap();
+        let batches = arneb_common::stream::collect_stream(stream).await.unwrap();
+        rows += batches
+            .iter()
+            .map(arrow::record_batch::RecordBatch::num_rows)
+            .sum::<usize>();
+    }
+
+    assert_eq!(rows, 4);
 }

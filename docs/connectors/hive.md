@@ -64,8 +64,11 @@ also use `glue:GetTable`. Grant `s3:ListBucket` and `s3:GetObject` for the
 data and Iceberg metadata locations. Arneb reads files directly and does
 not enforce Lake Formation row or column permissions.
 
-Glue lookups treat denied or missing tables as absent. Throttled requests
-are retried. Service failures surface as catalog errors. Column statistics
+Glue lookups treat denied or missing tables as absent. A denied listing
+returns no names. Arneb logs denied requests at WARN with the operation,
+HTTP status and AWS error code when supplied. Service errors include the
+AWS code so operators can distinguish expired credentials from throttling.
+Throttled requests are retried. Column statistics
 are optional. A Glue statistics lookup has a one-second budget across all
 batches. An unavailable statistics service does not prevent a scan.
 An unreadable table reports SQLSTATE `58030` over pgwire. A missing or

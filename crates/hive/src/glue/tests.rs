@@ -496,3 +496,33 @@ async fn glue_delta_scan_uses_the_serde_path_and_only_live_files() {
 
     assert_eq!(rows, 4);
 }
+
+#[tokio::test(start_paused = true)]
+async fn failures_report_the_aws_code_without_the_response_message() {
+    for (code, attempts) in [
+        ("ExpiredTokenException", 1),
+        ("SignatureDoesNotMatch", 1),
+        ("ThrottlingException", 4),
+    ] {
+        let body =
+            json!({"__type": format!("aws.glue#{code}:detail"), "Message": "private details"});
+        let (client, requests) = mock(vec![(400, body); attempts]);
+
+        let error = client.get_table("db", "t").await.unwrap_err();
+        assert!(matches!(error, ConnectorError::ConnectionFailed(message)
+            if message == format!("Glue GetTable returned 400 Bad Request ({code})")));
+        assert_eq!(requests.lock().unwrap().len(), attempts);
+    }
+}
+
+#[tokio::test]
+async fn denied_database_listing_is_empty_but_invalid_credentials_are_an_outage() {
+    let (client, _) = mock(vec![
+        (403, json!({"__type": "AccessDeniedException"})),
+        (403, json!({"__type": "ExpiredTokenException"})),
+    ]);
+
+    assert!(client.get_all_databases().await.unwrap().is_empty());
+    assert!(matches!(client.get_all_databases().await,
+        Err(ConnectorError::ConnectionFailed(message)) if message.contains("ExpiredTokenException")));
+}

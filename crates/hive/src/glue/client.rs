@@ -9,6 +9,7 @@ use http::{Request, StatusCode};
 use object_store::aws::AwsAuthorizer;
 use object_store::client::HttpClient;
 use serde_json::{json, Value};
+use tracing::warn;
 
 use super::types::Named;
 use super::{GlueClient, GlueConfig, TABLE_COLUMN_STATS};
@@ -159,12 +160,13 @@ impl GlueClient {
                 .split_once(':')
                 .map_or(code, |(name, _): (&str, &str)| name);
 
-            if (status == StatusCode::FORBIDDEN && code.is_empty())
-                || matches!(
-                    code,
-                    "AccessDeniedException" | "AccessDenied" | "EntityNotFoundException"
-                )
-            {
+            let denied = (status == StatusCode::FORBIDDEN && code.is_empty())
+                || matches!(code, "AccessDeniedException" | "AccessDenied");
+            if denied {
+                warn!(operation, %status, aws_code = code, "Glue access denied");
+            }
+
+            if denied || code == "EntityNotFoundException" {
                 return Err(ConnectorError::TableNotFound(format!("Glue {operation}")));
             }
 
@@ -181,9 +183,12 @@ impl GlueClient {
             match (retryable, delays.next()) {
                 (true, Some(delay)) => tokio::time::sleep(Duration::from_millis(delay)).await,
                 _ => {
-                    return Err(ConnectorError::ConnectionFailed(format!(
-                        "Glue {operation} returned {status}"
-                    )))
+                    let mut message = format!("Glue {operation} returned {status}");
+                    if !code.is_empty() {
+                        message.push_str(&format!(" ({code})"));
+                    }
+
+                    return Err(ConnectorError::ConnectionFailed(message));
                 }
             }
         }

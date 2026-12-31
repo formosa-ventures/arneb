@@ -13,6 +13,10 @@ use bytes::{Buf, Bytes};
 use kafka_protocol::messages::fetch_response::AbortedTransaction;
 use kafka_protocol::records::{Record, RecordBatchDecoder};
 
+use crate::decode::{json_text, Decoder, Format, Table};
+use crate::registry::Registry;
+use crate::value::{Builder, Value};
+
 pub(crate) const PARTITION_COLUMN: usize = 0;
 pub(crate) const OFFSET_COLUMN: usize = 1;
 pub(crate) const TIMESTAMP_COLUMN: usize = 2;
@@ -166,27 +170,41 @@ pub(crate) struct BatchBuilder {
     schema: SchemaRef,
     columns: Vec<Column>,
     rows: usize,
-    /// Bytes of text collected.
-    text_bytes: usize,
+    /// About how many bytes of text and other values were collected.
+    bytes: usize,
+    decoders: Vec<Decoder>,
 }
 
 enum Column {
     Partition(Int64Builder),
     Offset(Int64Builder),
     Timestamp(TimestampMillisecondBuilder),
-    Text(Source, StringBuilder),
-    Corrupt(Source, BooleanBuilder),
+    /// The flag says whether to pass over a schema ID.
+    Text(Source, bool, StringBuilder),
+    Corrupt(Source, bool, BooleanBuilder),
+    /// Whether decoding failed.
+    NotDecoded(Source, BooleanBuilder),
     Length(Source, Int64Builder),
+    /// A field of the decoded key or message.
+    Field(Source, usize, Builder),
 }
 
-#[derive(Clone, Copy)]
-enum Source {
+/// The part of a message that a column comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Source {
     Key,
     Message,
 }
 
 impl Source {
-    fn of(self, record: &Record) -> Option<&Bytes> {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => "the key",
+            Self::Message => "the message",
+        }
+    }
+
+    pub(crate) fn of(self, record: &Record) -> Option<&Bytes> {
         match self {
             Self::Key => record.key.as_ref(),
             Self::Message => record.value.as_ref(),
@@ -195,40 +213,110 @@ impl Source {
 }
 
 impl BatchBuilder {
-    /// `projection` holds indices into [`columns`], `schema` their fields.
-    pub(crate) fn new(schema: SchemaRef, projection: &[usize]) -> Self {
+    /// `projection` holds indices into the table's columns, `schema` their
+    /// fields.
+    pub(crate) fn new(
+        schema: SchemaRef,
+        projection: &[usize],
+        table: &Table,
+        registry: Option<&Arc<Registry>>,
+    ) -> Result<Self, String> {
+        let text = |source: Source| {
+            let json = matches!(table.format(source), Format::Json);
+            Column::Text(source, json, Default::default())
+        };
+        let corrupt = |source: Source| match table.format(source) {
+            Format::Avro { .. } => Column::NotDecoded(source, Default::default()),
+            format => {
+                let json = matches!(format, Format::Json);
+                Column::Corrupt(source, json, Default::default())
+            }
+        };
         let columns = projection
             .iter()
-            .map(|i| match i {
-                0 => Column::Partition(Default::default()),
-                1 => Column::Offset(Default::default()),
-                2 => Column::Timestamp(Default::default()),
-                3 => Column::Text(Source::Key, Default::default()),
-                4 => Column::Corrupt(Source::Key, Default::default()),
-                5 => Column::Length(Source::Key, Default::default()),
-                6 => Column::Text(Source::Message, Default::default()),
-                7 => Column::Corrupt(Source::Message, Default::default()),
-                8 => Column::Length(Source::Message, Default::default()),
-                _ => unreachable!("the projection was checked against the schema"),
+            .map(|i| {
+                Ok(match i {
+                    0 => Column::Partition(Default::default()),
+                    1 => Column::Offset(Default::default()),
+                    2 => Column::Timestamp(Default::default()),
+                    3 => text(Source::Key),
+                    4 => corrupt(Source::Key),
+                    5 => Column::Length(Source::Key, Default::default()),
+                    6 => text(Source::Message),
+                    7 => corrupt(Source::Message),
+                    8 => Column::Length(Source::Message, Default::default()),
+                    i => {
+                        let (source, field) = table
+                            .field(*i)
+                            .ok_or_else(|| format!("the table has no column {i}"))?;
+                        let data_type = &table.columns[*i].data_type;
+                        Column::Field(source, field, Builder::new(data_type)?)
+                    }
+                })
             })
-            .collect();
-        Self {
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut decoders = Vec::new();
+        for source in [Source::Key, Source::Message] {
+            let needed = columns.iter().any(|c| match c {
+                Column::NotDecoded(s, _) | Column::Field(s, ..) => *s == source,
+                _ => false,
+            });
+            if let (true, Format::Avro { columns, .. }) = (needed, table.format(source)) {
+                let registry = registry
+                    .ok_or("this node has no schema_registry_url for the catalog")?
+                    .clone();
+                decoders.push(Decoder::new(source, columns.clone(), registry));
+            }
+        }
+        Ok(Self {
             schema,
             columns,
             rows: 0,
-            text_bytes: 0,
-        }
+            bytes: 0,
+            decoders,
+        })
     }
 
     pub(crate) fn rows(&self) -> usize {
         self.rows
     }
 
-    pub(crate) fn text_bytes(&self) -> usize {
-        self.text_bytes
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
     }
 
-    pub(crate) fn push(&mut self, partition: i32, record: &Record) {
+    /// Has to be called with the records before they are pushed.
+    pub(crate) async fn prepare<'a, I: Iterator<Item = &'a Record>>(
+        &mut self,
+        records: impl Fn() -> I,
+    ) -> Result<(), String> {
+        for decoder in &mut self.decoders {
+            decoder.prepare(records()).await?;
+        }
+        Ok(())
+    }
+
+    /// After an error, the builder is of no use.
+    pub(crate) fn push(&mut self, partition: i32, record: &Record) -> Result<(), String> {
+        // `None` = it could not be decoded.
+        let mut key: Option<Vec<Value<'_>>> = None;
+        let mut message = None;
+        for decoder in &self.decoders {
+            let values = decoder.decode(record)?;
+            self.bytes += decoder.source().of(record).map_or(0, Bytes::len);
+            match decoder.source() {
+                Source::Key => key = values,
+                Source::Message => message = values,
+            }
+        }
+        let decoded = |source: &Source| match source {
+            Source::Key => key.as_ref(),
+            Source::Message => message.as_ref(),
+        };
+        let bytes = |source: &Source, json: &bool| {
+            let bytes = source.of(record)?;
+            Some(if *json { json_text(bytes) } else { bytes })
+        };
         for column in &mut self.columns {
             match column {
                 Column::Partition(b) => b.append_value(partition.into()),
@@ -237,24 +325,28 @@ impl BatchBuilder {
                 Column::Timestamp(b) => {
                     b.append_option((record.timestamp >= 0).then_some(record.timestamp))
                 }
-                Column::Text(source, b) => {
-                    let text = source
-                        .of(record)
-                        .and_then(|bytes| std::str::from_utf8(bytes).ok());
-                    self.text_bytes += text.map_or(0, str::len);
+                Column::Text(source, json, b) => {
+                    let text =
+                        bytes(source, json).and_then(|bytes| std::str::from_utf8(bytes).ok());
+                    self.bytes += text.map_or(0, str::len);
                     b.append_option(text);
                 }
-                Column::Corrupt(source, b) => b.append_value(
-                    source
-                        .of(record)
-                        .is_some_and(|bytes| std::str::from_utf8(bytes).is_err()),
+                Column::Corrupt(source, json, b) => b.append_value(
+                    bytes(source, json).is_some_and(|bytes| std::str::from_utf8(bytes).is_err()),
                 ),
+                Column::NotDecoded(source, b) => b.append_value(decoded(source).is_none()),
                 Column::Length(source, b) => {
                     b.append_option(source.of(record).map(|bytes| bytes.len() as i64))
                 }
+                Column::Field(source, field, b) => b.append(
+                    decoded(source)
+                        .and_then(|values| values.get(*field))
+                        .unwrap_or(&Value::Null),
+                ),
             }
         }
         self.rows += 1;
+        Ok(())
     }
 
     /// The messages collected since the last call.
@@ -262,20 +354,21 @@ impl BatchBuilder {
         let arrays: Vec<ArrayRef> = self
             .columns
             .iter_mut()
-            .map(|column| -> ArrayRef {
-                match column {
+            .map(|column| -> Result<ArrayRef, String> {
+                Ok(match column {
                     Column::Partition(b) | Column::Offset(b) | Column::Length(_, b) => {
                         Arc::new(b.finish())
                     }
                     Column::Timestamp(b) => Arc::new(b.finish()),
-                    Column::Text(_, b) => Arc::new(b.finish()),
-                    Column::Corrupt(_, b) => Arc::new(b.finish()),
-                }
+                    Column::Text(_, _, b) => Arc::new(b.finish()),
+                    Column::Corrupt(_, _, b) | Column::NotDecoded(_, b) => Arc::new(b.finish()),
+                    Column::Field(_, _, b) => b.finish()?,
+                })
             })
-            .collect();
+            .collect::<Result<_, _>>()?;
         let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
         self.rows = 0;
-        self.text_bytes = 0;
+        self.bytes = 0;
         RecordBatch::try_new_with_options(self.schema.clone(), arrays, &options)
             .map_err(|e| e.to_string())
     }
@@ -428,17 +521,19 @@ mod tests {
     fn messages_become_columns() {
         let all = columns();
         let schema = column_info_to_arrow_schema(&all);
-        let mut b = BatchBuilder::new(schema, &(0..all.len()).collect::<Vec<_>>());
-        b.push(3, &record(7, -1, "naïve"));
+        let table = Table::new(&Default::default(), |_, _| {}).unwrap();
+        let every: Vec<_> = (0..all.len()).collect();
+        let mut b = BatchBuilder::new(schema, &every, &table, None).unwrap();
+        b.push(3, &record(7, -1, "naïve")).unwrap();
         let mut binary = record(8, -1, "");
         binary.key = Some(Bytes::from_static(b"k"));
         binary.value = Some(Bytes::from_static(&[0xff, 0xfe]));
         binary.timestamp = -1;
-        b.push(3, &binary);
+        b.push(3, &binary).unwrap();
         let mut tombstone = record(9, -1, "");
         tombstone.value = None;
-        b.push(3, &tombstone);
-        assert_eq!((b.rows(), b.text_bytes()), (3, 7));
+        b.push(3, &tombstone).unwrap();
+        assert_eq!((b.rows(), b.bytes()), (3, 7));
         let batch = b.finish().unwrap();
         assert_eq!(b.rows(), 0);
         let int = |c: usize| batch.column(c).as_primitive::<Int64Type>().clone();
@@ -470,9 +565,10 @@ mod tests {
 
     #[test]
     fn no_columns_still_count_rows() {
-        let mut b = BatchBuilder::new(column_info_to_arrow_schema(&[]), &[]);
-        b.push(0, &record(0, -1, "a"));
-        b.push(0, &record(1, -1, "b"));
+        let table = Table::new(&Default::default(), |_, _| {}).unwrap();
+        let mut b = BatchBuilder::new(column_info_to_arrow_schema(&[]), &[], &table, None).unwrap();
+        b.push(0, &record(0, -1, "a")).unwrap();
+        b.push(0, &record(1, -1, "b")).unwrap();
         assert_eq!(b.finish().unwrap().num_rows(), 2);
     }
 }

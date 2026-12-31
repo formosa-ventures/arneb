@@ -31,7 +31,7 @@ use crate::auth::{AuthMethod, AuthStartupHandler};
 use crate::encoding::{
     column_info_to_field_info, encode_record_batches, with_described_types, with_result_formats,
 };
-use crate::parameter_literal::{float4_literal, float_literal, signed_literal};
+use crate::parameter_literal::{binary_literal, float4_literal, float_literal, signed_literal};
 use crate::session::{handle_search_path, SearchPath};
 use crate::statement::{AdvanceError, Outcome, Protocol, StatementResources, TrackedStatement};
 use arneb_scheduler::{KillSwitch, QueryState};
@@ -873,6 +873,7 @@ fn extract_params(
                                     | Type::BPCHAR
                                     | Type::FLOAT4
                                     | Type::FLOAT8
+                                    | Type::BYTEA
                             )
                     })
                 })
@@ -884,6 +885,7 @@ fn extract_params(
             Ok(literal.unwrap_or_else(|| match *input {
                 Type::FLOAT4 => "CAST(NULL AS REAL)".to_string(),
                 Type::FLOAT8 => "CAST(NULL AS DOUBLE PRECISION)".to_string(),
+                Type::BYTEA => "CAST(NULL AS VARBINARY)".to_string(),
                 _ => "NULL".to_string(),
             }))
         })
@@ -924,6 +926,7 @@ fn param_literal(
                 .as_deref()
                 .map(binary_numeric_literal)
                 .transpose()?,
+            Type::BYTEA => portal.parameters[i].as_deref().map(binary_literal),
             Type::BOOL => get!(bool, declared).map(bool_literal),
             Type::DATE => get!(chrono::NaiveDate, declared).map(|d| format!("DATE '{d}'")),
             Type::TIMESTAMP => get!(chrono::NaiveDateTime, declared).map(timestamp_literal),
@@ -968,6 +971,9 @@ fn param_literal(
             _ => return Err(invalid_parameter_text(declared)),
         },
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => quoted(value),
+        Type::BYTEA => arneb_common::pg_bytea::parse(&value)
+            .map(|bytes| binary_literal(&bytes))
+            .ok_or_else(|| invalid_parameter_text(declared))?,
         Type::INT2 | Type::INT4 | Type::INT8 => {
             let number =
                 text.parse::<i64>()
@@ -1337,6 +1343,7 @@ async fn plan_for_describe(
             Some(Type::TEXT | Type::VARCHAR | Type::BPCHAR) => DataType::Utf8,
             Some(Type::FLOAT4) => DataType::Float32,
             Some(Type::FLOAT8) => DataType::Float64,
+            Some(Type::BYTEA) => DataType::Binary,
             _ => continue,
         };
 

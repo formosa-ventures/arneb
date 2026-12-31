@@ -600,6 +600,7 @@ impl LiveCatalogs {
             "clickhouse" => build_clickhouse(spec).await,
             "sqlserver" => build_sqlserver(spec).await,
             "kafka" => build_kafka(spec).await,
+            "mongodb" => build_mongodb(spec).await,
             other => Err(CatalogBuildError::Invalid(format!(
                 "unsupported catalog type '{other}'"
             ))),
@@ -1313,6 +1314,35 @@ async fn build_clickhouse(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogB
     })
 }
 
+/// MongoDB. A bad config is `Invalid`; a failed connection `Unreachable`
+/// (the connector's errors never carry the password).
+async fn build_mongodb(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
+    let config = spec
+        .mongodb_config()
+        .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
+    let target = config.display_target();
+    let catalog = arneb_mongodb::MongodbCatalog::connect(&spec.name, config)
+        .await
+        .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+    let c = catalog.config();
+    tracing::info!(
+        catalog = %spec.name,
+        target = %target,
+        max_connections = c.max_connections,
+        connect_timeout_secs = c.connect_timeout_secs,
+        split_min_rows = c.split_min_rows,
+        max_splits = c.max_splits,
+        domain_compaction_threshold = c.domain_compaction_threshold,
+        schema_sample_size = c.schema_sample_size,
+        "connected to mongodb"
+    );
+    let connector = Arc::new(catalog.connector_factory());
+    Ok(BuiltCatalog {
+        provider: Arc::new(catalog),
+        connector,
+    })
+}
+
 /// Kafka. A bad config is `Invalid`; a failed connection `Unreachable`
 /// (the connector's errors never carry the password).
 async fn build_kafka(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
@@ -1334,6 +1364,8 @@ async fn build_kafka(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildE
         pool_wait_timeout_secs = c.pool_wait_timeout_secs,
         ssl_mode = %c.ssl_mode,
         sasl_mechanism = c.sasl_mechanism.map_or("none", |m| m.as_str()),
+        // Validation has refused one with credentials.
+        schema_registry = c.schema_registry_url.as_deref().unwrap_or("none"),
         "connected to kafka"
     );
     let connector = Arc::new(catalog.connector_factory());
@@ -1387,7 +1419,7 @@ pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 /// Checks a runtime catalog spec (D6): the name is 1–63 characters of
 /// `[a-z0-9_]` starting with a letter and not reserved; the type is `hive`
 /// (with `metastore_uri`), `iceberg` (with a valid `uri`), `postgresql`, `mysql`,
-/// `clickhouse`, `sqlserver` or `kafka` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
+/// `clickhouse`, `sqlserver`, `kafka` or `mongodb` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
 /// the name: an update or drop of an existing catalog uses
 /// [`validate_spec_fields`], since config-seeded catalogs (such as
 /// `pg-prod`) were never held to the name rule.
@@ -1447,6 +1479,12 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
                 .validate_url()
                 .map_err(|e| format!("catalog '{name}': {e}"))?;
         }
+        "mongodb" => {
+            let mongo = spec.mongodb_config().map_err(|e| e.to_string())?;
+            mongo
+                .validate()
+                .map_err(|e| format!("catalog '{name}': {e}"))?;
+        }
         "sqlserver" => {
             let ms = spec.sqlserver_config().map_err(|e| e.to_string())?;
             ms.validate_url()
@@ -1455,7 +1493,7 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
         other => {
             return Err(format!(
                 "unsupported catalog type '{other}' (expected hive, iceberg, postgresql, mysql, \
-                 clickhouse, sqlserver or kafka)"
+                 clickhouse, sqlserver, kafka or mongodb)"
             ))
         }
     }
@@ -1463,7 +1501,7 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
 }
 
 /// The spec as JSON with every secret replaced by `"<redacted>"`: the
-/// `password`, an Iceberg `uri` or `oauth2_server_uri` with credentials in it
+/// `password` and `schema_registry_password`, a `schema_registry_url` or an Iceberg `uri` or `oauth2_server_uri` with credentials in it
 /// (such a spec is refused), the password inside `connection_url` (all of it after a
 /// leading `postgresql://` when the URL fails validation, or the whole
 /// value when it starts with no such scheme), and the storage
@@ -1478,6 +1516,15 @@ pub fn redacted_spec(spec: &CatalogConfig) -> serde_json::Value {
     };
     if spec.password.is_some() {
         spec.password = Some(RedactedString(REDACTED.to_owned()));
+    }
+    if spec.schema_registry_password.is_some() {
+        spec.schema_registry_password = Some(RedactedString(REDACTED.to_owned()));
+    }
+    // Validation refuses credentials in it, but a config file may hold some.
+    if let Some(url) = &mut spec.schema_registry_url {
+        if url.0.contains('@') {
+            url.0 = REDACTED.to_owned();
+        }
     }
     let catalog_type = spec.catalog_type.clone();
     if let Some(url) = spec
@@ -1544,6 +1591,13 @@ pub fn fill_redacted(new: &mut CatalogConfig, stored: &CatalogConfig) {
     let is_redacted = |v: &Option<String>| v.as_deref() == Some(REDACTED);
     if new.password.as_ref().is_some_and(|p| p.0 == REDACTED) {
         new.password = stored.password.clone();
+    }
+    if new
+        .schema_registry_password
+        .as_ref()
+        .is_some_and(|p| p.0 == REDACTED)
+    {
+        new.schema_registry_password = stored.schema_registry_password.clone();
     }
     if let Some(url) = &mut new.connection_url {
         // The query comes after the userinfo, so fill it first: that keeps
@@ -1619,8 +1673,15 @@ pub fn fill_redacted(new: &mut CatalogConfig, stored: &CatalogConfig) {
 pub fn redacted_secrets(spec: &CatalogConfig) -> Vec<&'static str> {
     let is_redacted = |v: &Option<String>| v.as_deref() == Some(REDACTED);
     let mut found = Vec::new();
-    if spec.password.as_ref().is_some_and(|p| p.0 == REDACTED) {
+    let is_placeholder = |v: &Option<RedactedString>| v.as_ref().is_some_and(|v| v.0 == REDACTED);
+    if is_placeholder(&spec.password) {
         found.push("password");
+    }
+    if is_placeholder(&spec.schema_registry_password) {
+        found.push("schema_registry_password");
+    }
+    if is_placeholder(&spec.schema_registry_url) {
+        found.push("schema_registry_url credentials");
     }
     if let Some(url) = &spec.connection_url {
         let whole = url.0 == REDACTED
@@ -1689,7 +1750,8 @@ pub fn effective_secrets(global: &StorageConfig, specs: &[CatalogConfig]) -> Vec
         .collect()
 }
 
-/// The secrets `spec` carries, by field: `password`, a password in
+/// The secrets `spec` carries, by field: `password`,
+/// `schema_registry_password`, credentials in `schema_registry_url`, a password in
 /// `connection_url` (userinfo or query parameter; for a URL that fails
 /// validation, anything that may be one, see [`refused_url_may_hold_password`]),
 /// credentials in an Iceberg `uri` or `oauth2_server_uri`,
@@ -1701,6 +1763,16 @@ pub fn secret_fields(spec: &CatalogConfig) -> Vec<&'static str> {
     let mut found = Vec::new();
     if spec.password.is_some() {
         found.push("password");
+    }
+    if spec.schema_registry_password.is_some() {
+        found.push("schema_registry_password");
+    }
+    if spec
+        .schema_registry_url
+        .as_ref()
+        .is_some_and(|u| u.0.contains('@'))
+    {
+        found.push("schema_registry_url credentials");
     }
     if let Some(url) = &spec.connection_url {
         // A URL validation accepts splits as the driver splits it; a
@@ -1883,7 +1955,7 @@ fn at_in_query_value(rest: &str, at: usize) -> bool {
 /// Whether `a` and `b` send their secrets to the same places (Ruling R10):
 /// the same `connection_url` apart from its passwords (host, port,
 /// database, user, parameters) and TLS settings, `metastore_uri`, `uri`, the
-/// OAuth2 token endpoint, S3 `endpoint` and `region`, and Azure `storage_account`.
+/// OAuth2 token endpoint, the schema registry with its user and CA, S3 `endpoint` and `region`, and Azure `storage_account`.
 pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
     fn destinations(spec: &CatalogConfig) -> serde_json::Value {
         let redacted = redacted_spec(spec);
@@ -1896,6 +1968,9 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
             "ssl_root_cert": spec.ssl_root_cert,
             // PLAIN shows the server the password, SCRAM does not.
             "sasl_mechanism": spec.sasl_mechanism,
+            "schema_registry_url": spec.schema_registry_url,
+            "schema_registry_user": spec.schema_registry_user,
+            "schema_registry_ssl_root_cert": spec.schema_registry_ssl_root_cert,
             "metastore_uri": spec.metastore_uri,
             "uri": spec.uri,
             "oauth2_server_uri": spec.oauth2_server_uri,
@@ -1910,7 +1985,7 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 }
 
 /// Whether a catalog of `catalog_type` accepts `url` as its
-/// `connection_url`. A `mysql`, `clickhouse`, `sqlserver` or `kafka` URL that validates carries no
+/// `connection_url`. A `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` URL that validates carries no
 /// password (the connector refuses one); any other type is read as
 /// PostgreSQL's.
 fn url_validates(catalog_type: &str, url: &str) -> bool {
@@ -1920,6 +1995,9 @@ fn url_validates(catalog_type: &str, url: &str) -> bool {
             .validate_url()
             .is_ok(),
         "kafka" => arneb_kafka::KafkaConfig::new(url).validate_url().is_ok(),
+        "mongodb" => arneb_mongodb::MongodbConfig::new(url)
+            .validate_url()
+            .is_ok(),
         "sqlserver" => arneb_sqlserver::SqlServerConfig::new(url)
             .validate_url()
             .is_ok(),
@@ -1932,13 +2010,14 @@ fn url_validates(catalog_type: &str, url: &str) -> bool {
 /// The scheme prefix a refused URL of `catalog_type` keeps when redacted:
 /// `mysql://` (any case) for a `mysql` catalog, `http://` or `https://` for a
 /// `clickhouse` one, `sqlserver://` for a `sqlserver` one,
-/// `kafka://` for a `kafka` one, `postgresql://` or `postgres://` otherwise.
+/// `kafka://` for a `kafka` one, `mongodb://` or `mongodb+srv://` for a `mongodb` one, `postgresql://` or `postgres://` otherwise.
 fn scheme_len(catalog_type: &str, url: &str) -> Option<usize> {
     let schemes: &[&str] = match catalog_type {
         "mysql" => &["mysql://"],
         "clickhouse" => &["http://", "https://"],
         "sqlserver" => &["sqlserver://"],
         "kafka" => &["kafka://"],
+        "mongodb" => &["mongodb://", "mongodb+srv://"],
         _ => return pg_scheme_len(url),
     };
     schemes
@@ -3605,6 +3684,48 @@ mod tests {
             .contains("requires connection_url"));
     }
 
+    /// A `mongodb` spec: options in the URL, but no credentials.
+    #[test]
+    fn mongodb_specs_validate_and_redact() {
+        let with = |url: &str| {
+            spec(serde_json::json!({
+                "name": "app", "type": "mongodb", "connection_url": url,
+                "user": "app", "password": "hunter2"
+            }))
+        };
+        for url in [
+            "mongodb://a:27017,b:27017/?replicaSet=rs0&tls=true",
+            "mongodb+srv://cluster.example.net/?authMechanism=SCRAM-SHA-256",
+        ] {
+            let ok = with(url);
+            assert_eq!(validate_spec(&ok), Ok(()), "{url}");
+            let shown = redacted_spec(&ok);
+            assert_eq!(shown["connection_url"], url);
+            assert_eq!(shown["password"], REDACTED);
+            assert_eq!(secret_fields(&ok), vec!["password"]);
+            assert!(!same_destination(&ok, &with("mongodb://evil:27017")));
+        }
+        for (url, wanted) in [
+            (
+                "mongodb://app:hunter2@a:27017",
+                format!("mongodb://{REDACTED}"),
+            ),
+            (
+                "mongodb+srv://app:hunter2@a",
+                format!("mongodb+srv://{REDACTED}"),
+            ),
+            (
+                "mongodb://a/?tlsCertificateKeyFilePassword=hunter2",
+                format!("mongodb://{REDACTED}"),
+            ),
+        ] {
+            let s = with(url);
+            let e = validate_spec(&s).unwrap_err();
+            assert!(!e.contains("hunter2"), "{e}");
+            assert_eq!(redacted_spec(&s)["connection_url"], wanted);
+        }
+    }
+
     /// A `kafka` spec: several servers, and no credentials in the URL.
     #[test]
     fn kafka_specs_validate_and_redact() {
@@ -3644,6 +3765,38 @@ mod tests {
         assert!(validate_spec(&on_mysql)
             .unwrap_err()
             .contains("sasl_mechanism"));
+    }
+
+    /// The schema registry's password is a secret of its own, and where it
+    /// is sent to is part of the destination.
+    #[test]
+    fn kafka_schema_registry_passwords_are_secrets() {
+        let with = |url: &str, password: &str| {
+            spec(serde_json::json!({
+                "name": "events", "type": "kafka", "connection_url": "kafka://a:9092",
+                "schema_registry_url": url, "schema_registry_user": "reader",
+                "schema_registry_password": password
+            }))
+        };
+        let stored = with("https://registry", "hunter3");
+        assert_eq!(validate_spec(&stored), Ok(()));
+        assert_eq!(secret_fields(&stored), vec!["schema_registry_password"]);
+        let shown = redacted_spec(&stored);
+        assert_eq!(shown["schema_registry_password"], REDACTED);
+        assert_eq!(shown["schema_registry_url"], "https://registry");
+        let mut back = spec(shown);
+        assert_eq!(redacted_secrets(&back), vec!["schema_registry_password"]);
+        fill_redacted(&mut back, &stored);
+        assert_eq!(redacted_secrets(&back), Vec::<&str>::new());
+        assert_eq!(back.schema_registry_password.unwrap().0, "hunter3");
+        assert!(same_destination(&stored, &with("https://registry", "x")));
+        assert!(!same_destination(&stored, &with("https://evil", "x")));
+        assert!(!same_destination(&stored, &with("http://registry", "x")));
+
+        let refused = with("https://u:hunter3@registry", "p");
+        assert!(!validate_spec(&refused).unwrap_err().contains("hunter3"));
+        assert!(!redacted_spec(&refused).to_string().contains("hunter3"));
+        assert!(secret_fields(&refused).contains(&"schema_registry_url credentials"));
     }
 
     /// An `iceberg` spec: the OAuth2 secret (or token) is the `password`,

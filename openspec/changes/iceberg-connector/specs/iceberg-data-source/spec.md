@@ -97,3 +97,7 @@ table `t`, with the names, columns and contents of Trino's.
 #### Scenario: Denied table
 - **WHEN** the user may not read `t`
 - **THEN** its metadata tables cannot be read either
+
+#### Scenario: Creating a table of such a name
+- **WHEN** `CREATE TABLE` names `"t$refs"`, whether or not there is a table `t`
+- **THEN** it is refused

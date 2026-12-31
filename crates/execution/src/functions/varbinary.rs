@@ -3,14 +3,22 @@
 //! `substring`, `reverse`, `lpad` and `rpad`, as in Trino.
 //!
 //! Any other string function reads a `VARBINARY` argument as UTF-8 text.
+//!
+//! Also the conversions between the two: `to_hex`, `from_hex`, `to_base64`,
+//! `from_base64`, `to_utf8` and `from_utf8`.
 
 use std::sync::Arc;
 
-use arneb_common::error::ExecutionError;
-use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, Int64Array};
+use arneb_common::error::{DataErrorKind, ExecutionError};
+use arneb_common::types::DataType;
+use arrow::array::{Array, ArrayRef, AsArray, BinaryArray, BinaryBuilder, Int64Array, StringArray};
 use arrow::datatypes::DataType as ArrowDataType;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD};
+use base64::engine::DecodePaddingMode;
+use base64::{alphabet, Engine};
 
-use super::args::{cast_to, int64, invalid};
+use super::args::{cast_to, check_arity, int64, invalid};
+use super::registry::ScalarFunction;
 
 /// Whether `arg` is `VARBINARY`.
 pub(super) fn is_binary(arg: &ArrayRef) -> bool {
@@ -132,4 +140,149 @@ pub(super) fn pad(args: &[ArrayRef], left: bool, name: &str) -> Result<ArrayRef,
         out.append_value(padded);
     }
     Ok(Arc::new(out.finish()))
+}
+
+/// A conversion between `VARBINARY` and text.
+#[derive(Debug)]
+struct Conversion {
+    name: &'static str,
+    form: Form,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Form {
+    /// Gives a text.
+    Encode(fn(&[u8]) -> String),
+    /// Reads the bytes of a text; an error message when it is not one of its
+    /// form.
+    Decode(fn(&[u8]) -> Result<Vec<u8>, String>),
+}
+
+pub(super) fn conversions() -> Vec<Arc<dyn ScalarFunction>> {
+    [
+        ("TO_HEX", Form::Encode(to_hex)),
+        ("FROM_HEX", Form::Decode(from_hex)),
+        ("TO_BASE64", Form::Encode(|bytes| STANDARD.encode(bytes))),
+        ("FROM_BASE64", Form::Decode(from_base64)),
+        ("TO_UTF8", Form::Decode(|text| Ok(text.to_vec()))),
+        ("FROM_UTF8", Form::Encode(from_utf8)),
+    ]
+    .into_iter()
+    .map(|(name, form)| Arc::new(Conversion { name, form }) as _)
+    .collect()
+}
+
+impl ScalarFunction for Conversion {
+    fn name(&self) -> &str {
+        self.name
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(match self.form {
+            Form::Encode(_) => DataType::Utf8,
+            Form::Decode(_) => DataType::Binary,
+        })
+    }
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity(self.name, args, 1, 1)?;
+        match self.form {
+            Form::Encode(encode) => {
+                let values = binary(&args[0], self.name)?;
+                let texts: StringArray = values.iter().map(|v| v.map(encode)).collect();
+                Ok(Arc::new(texts))
+            }
+            Form::Decode(decode) => {
+                use ArrowDataType as T;
+                let from = args[0].data_type();
+                if !matches!(
+                    from,
+                    T::Utf8 | T::LargeUtf8 | T::Utf8View | T::Binary | T::Null
+                ) {
+                    return Err(invalid(format!("{} takes text, not {from}", self.name)));
+                }
+                let mut out = BinaryBuilder::new();
+                for value in binary(&args[0], self.name)?.iter() {
+                    let bytes =
+                        value
+                            .map(decode)
+                            .transpose()
+                            .map_err(|message| ExecutionError::Data {
+                                kind: DataErrorKind::InvalidFunctionArgument,
+                                message: format!("{}: {message}", self.name.to_lowercase()),
+                            })?;
+                    out.append_option(bytes);
+                }
+                Ok(Arc::new(out.finish()))
+            }
+        }
+    }
+}
+
+fn to_hex(bytes: &[u8]) -> String {
+    let digit = |d: u8| char::from(b"0123456789ABCDEF"[usize::from(d)]);
+    bytes
+        .iter()
+        .flat_map(|b| [digit(b >> 4), digit(b & 15)])
+        .collect()
+}
+
+fn from_hex(text: &[u8]) -> Result<Vec<u8>, String> {
+    if !text.len().is_multiple_of(2) {
+        return Err("an odd number of hexadecimal digits".to_string());
+    }
+    let digit = |b: u8| {
+        char::from(b)
+            .to_digit(16)
+            .map(|d| d as u8)
+            .ok_or_else(|| "a character that is no hexadecimal digit".to_string())
+    };
+    text.chunks(2)
+        .map(|pair| Ok(digit(pair[0])? << 4 | digit(pair[1])?))
+        .collect()
+}
+
+/// As Trino (Java) reads it: the padding may be left out.
+fn from_base64(text: &[u8]) -> Result<Vec<u8>, String> {
+    const LENIENT: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    if text.ends_with(b"=") && !text.len().is_multiple_of(4) {
+        return Err("the padding is not complete".to_string());
+    }
+    LENIENT.decode(text).map_err(|e| e.to_string())
+}
+
+/// The text of UTF-8 bytes, with U+FFFD for each sequence that is not valid.
+/// A sequence of the length its first byte announces counts as one, as in
+/// Trino; `String::from_utf8_lossy` counts an encoded surrogate as three.
+fn from_utf8(mut bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
+    loop {
+        let valid = match std::str::from_utf8(bytes) {
+            Ok(rest) => {
+                text.push_str(rest);
+                return text;
+            }
+            Err(e) => e.valid_up_to(),
+        };
+        text.push_str(std::str::from_utf8(&bytes[..valid]).expect("valid up to there"));
+        text.push(char::REPLACEMENT_CHARACTER);
+        bytes = &bytes[valid..];
+        let announced = match bytes[0] {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            0xF8..=0xFB => 5,
+            0xFC..=0xFD => 6,
+            _ => 1,
+        };
+        let continued = bytes[1..]
+            .iter()
+            .take(announced - 1)
+            .take_while(|b| **b & 0xC0 == 0x80)
+            .count();
+        bytes = &bytes[1 + continued..];
+    }
 }

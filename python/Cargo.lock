@@ -176,6 +176,7 @@ dependencies = [
  "arrow",
  "async-stream",
  "async-trait",
+ "base64",
  "chrono",
  "futures",
  "hashbrown",

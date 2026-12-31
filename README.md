@@ -12,7 +12,7 @@
 **Arneb is a SQL query engine written in Rust. It speaks Trino's SQL and
 runs the same engine at four sizes: inside your program, as a command on
 your laptop, as one server, or as a cluster that federates a data lake with
-PostgreSQL, MySQL, ClickHouse, SQL Server and Kafka.**
+PostgreSQL, MySQL, ClickHouse, SQL Server, Kafka and MongoDB.**
 
 It started as a single question: what would Trino look like without the JVM?
 It got its answer in three phases.
@@ -141,7 +141,7 @@ they are shuffled.
 **SQL completeness.** CTEs, `UNION`/`INTERSECT`/`EXCEPT`, window functions,
 `IN`/`EXISTS`/scalar subqueries (correlated included), `GROUP BY ROLLUP` with
 `GROUPING`, arrays, maps and structs with `UNNEST`, `CAST`/`TRY_CAST` with Trino's strictness, and
-[108 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
+[115 scalar functions](https://arneb.io/sql/functions) with Trino's semantics.
 Prepared statements over the extended query protocol and a queryable
 `pg_catalog` let BI tools introspect it.
 
@@ -219,6 +219,8 @@ database in one statement*.
   parallel key-range reads and, where the database allows it, snapshot isolation.
 - **A read-only Kafka connector**: each topic is a table, read up to where it
   ends when the query is planned.
+- **A read-only MongoDB connector**: columns come from a sample of the documents,
+  and a value that does not fit its column is an error, never a silent NULL.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection or in an Iceberg REST catalog, which also takes `INSERT`,
@@ -390,7 +392,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT count(*) FROM datalake.tpch.nation"
                                        arneb-engine  <---------------  arneb serve
                    parse → plan → optimize → execute (Arrow streams)       |
                                              |                     coordinator ⇄ workers
-                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse · SQL Server · Kafka   (Arrow Flight)
+                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse · SQL Server · Kafka · MongoDB   (Arrow Flight)
 ```
 
 ```
@@ -399,7 +401,7 @@ crates/
 ├── sql-parser/      SQL → AST via sqlparser-rs                            Phase 1
 ├── catalog/         Catalog / schema / table provider traits              Phase 1
 ├── planner/         AST → LogicalPlan, optimizer, plan fragmenter         Phase 1–2
-├── execution/       Physical operators, 108 scalar functions, spill        Phase 1–2
+├── execution/       Physical operators, 115 scalar functions, spill        Phase 1–2
 ├── connectors/      Memory + file connectors, object stores, read_* files Phase 1, 3
 ├── protocol/        pgwire, pg_catalog, Trino REST protocol, agent API    Phase 1–3
 ├── scheduler/       Query state machine, node registry, admission         Phase 2–3
@@ -414,6 +416,7 @@ crates/
 ├── clickhouse/      Read-only ClickHouse catalogs                         Phase 3
 ├── sqlserver/       Read-only SQL Server catalogs                         Phase 3
 ├── kafka/           Read-only Kafka catalogs (topics as tables)           Phase 3
+├── mongodb/         Read-only MongoDB catalogs (collections as tables)    Phase 3
 ├── state/           Query history, runtime catalogs and settings          Phase 3
 ├── engine/          The one query pipeline every entry point shares       Phase 3 (v0.3)
 ├── arneb/           The embedding crate: no network listeners             Phase 3 (v0.3)

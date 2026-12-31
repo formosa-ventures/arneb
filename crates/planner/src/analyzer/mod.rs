@@ -657,6 +657,8 @@ pub(crate) fn function_return_type(
         | "REGEXP_COUNT"
         | "LEVENSHTEIN_DISTANCE"
         | "HAMMING_DISTANCE" => Some(DataType::Int64),
+        "TO_HEX" | "TO_BASE64" | "FROM_UTF8" | "TYPEOF" => Some(DataType::Utf8),
+        "FROM_HEX" | "FROM_BASE64" | "TO_UTF8" => Some(DataType::Binary),
         "CODEPOINT" => Some(DataType::Int32),
         "STARTS_WITH" | "REGEXP_LIKE" => Some(DataType::Boolean),
         // PostgreSQL catalog functions (pg-catalog-tables).

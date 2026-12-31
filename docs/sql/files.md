@@ -61,6 +61,7 @@ object-store URI.
 | `read_parquet('path')` | Parquet |
 | `read_csv('path', ...)` | CSV, with the options below |
 | `read_json('path', ...)` | Newline-delimited JSON (one object per line) |
+| `read_delta('path')` | A [Delta Lake](/connectors/delta) table, by its directory |
 | `FROM 'path'` | From the extension: `.parquet` / `.parq` is Parquet, `.csv` / `.tsv` is CSV with the default options, `.json` / `.jsonl` / `.ndjson` is newline-delimited JSON |
 
 The columns are qualified with the alias, or without one, with the function
@@ -88,6 +89,17 @@ file that has any. Every file is read by key, so the key order may differ
 between files and a missing key is `NULL`. A key the sample did not see is
 not read, silently: when later files add keys, use `union_by_name => true`
 (below), which samples every file. Like CSV, each file is one stream.
+
+### Delta Lake tables
+
+`read_delta('s3://lake/events')` reads the latest version of the
+[Delta Lake](/connectors/delta) table in that directory, the one with
+`_delta_log` in it. The path has no wildcards and there are no options. Reading
+the same directory with `read_parquet` gives wrong results: it also has the
+files that the table's log has removed.
+
+It works on a server only. In a cluster, workers get the path and the version
+from the plan, and read the log and the files on their own.
 
 ### Files with different columns
 

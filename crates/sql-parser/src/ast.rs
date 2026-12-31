@@ -884,6 +884,8 @@ pub enum FileScanFormat {
     Csv,
     /// `read_json` (newline-delimited JSON).
     Json,
+    /// `read_delta` (the directory of a Delta Lake table).
+    Delta,
 }
 
 impl FileScanFormat {
@@ -893,6 +895,7 @@ impl FileScanFormat {
             "read_parquet" => Some(Self::Parquet),
             "read_csv" => Some(Self::Csv),
             "read_json" => Some(Self::Json),
+            "read_delta" => Some(Self::Delta),
             _ => None,
         }
     }
@@ -903,6 +906,7 @@ impl FileScanFormat {
             Self::Parquet => "read_parquet",
             Self::Csv => "read_csv",
             Self::Json => "read_json",
+            Self::Delta => "read_delta",
         }
     }
 }

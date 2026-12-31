@@ -323,7 +323,7 @@ Also MAX_BY, MIN_BY, ARBITRARY / ANY_VALUE (`max_by.rs`), APPROX_PERCENTILE (`ap
 Aggregates take `FILTER (WHERE ...)` (rewritten to CASE in the parser), also as window functions
 
 ### Reading files
-`read_parquet('glob')`, `read_csv('glob', header => true, delim => ',')` and `FROM 'path'` query Parquet and CSV files (local or object store) without registering a table; off on a server unless `[files] enabled = true` (`docs/sql/files.md`, v0.3 E3)
+`read_parquet('glob')`, `read_csv('glob', header => true, delim => ',')` and `FROM 'path'` query Parquet and CSV files (local or object store) without registering a table; off on a server unless `[files] enabled = true` (`docs/sql/files.md`, v0.3 E3). `read_delta('dir')` reads a Delta Lake table, on a server only (`crates/delta/src/files.rs`)
 
 ### Arrays
 `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with ORDER BY), UNNEST in FROM (`planner/unnest.rs`: a `ProjectSet` over what is left of it; also maps, arrays of structs, `WITH ORDINALITY`), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)

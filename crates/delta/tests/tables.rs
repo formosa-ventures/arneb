@@ -520,3 +520,34 @@ async fn timestamps_have_their_types() {
     let utc = ("ts".to_string(), Some("UTC".to_string()));
     assert_eq!(zones, [utc, ("ntz".to_string(), None)]);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn read_delta_takes_a_path_and_no_options() {
+    use arneb_catalog::{FileResolver, FileScanRequest};
+    use arneb_delta::{DeltaFilesResolver, DeltaTables};
+
+    let storage = Arc::new(StorageRegistry::new());
+    let files = arneb_connectors::files::FilesResolver::new(storage.clone());
+    let tables = Arc::new(DeltaTables::new(storage));
+    let resolver = DeltaFilesResolver::new(Arc::new(files), tables);
+    let request = |format: &str, options: &[(&str, &str)]| FileScanRequest {
+        path: data("spark/rewritten").to_str().unwrap().to_string(),
+        format: Some(format.to_string()),
+        options: options
+            .iter()
+            .map(|(o, v)| (o.to_string(), v.to_string()))
+            .collect(),
+    };
+    let (_, table) = resolver.resolve(&request("delta", &[])).await.unwrap();
+    assert_eq!(table.statistics().unwrap().row_count, Some(4));
+
+    let error = |request| {
+        let resolver = &resolver;
+        async move { resolver.resolve(&request).await.unwrap_err().to_string() }
+    };
+    let message = error(request("delta", &[("version", "1")])).await;
+    assert!(message.contains("unknown option version"), "{message}");
+    // Any other format is the other resolver's.
+    let message = error(request("csv", &[("nope", "1")])).await;
+    assert!(message.contains("read_csv"), "{message}");
+}

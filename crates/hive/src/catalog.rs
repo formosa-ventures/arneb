@@ -833,7 +833,7 @@ impl HiveSchemaProvider {
         }
         // Likewise for Delta tables, whose log says which files are live.
         if let Some(location) = &meta.delta_location {
-            let name = (meta.db_name.clone(), meta.table_name.clone());
+            let name = Some((meta.db_name.clone(), meta.table_name.clone()));
             return match self.delta.provider(location, name).await {
                 Ok(table) => Ok(TableLookup::Found(table)),
                 Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),

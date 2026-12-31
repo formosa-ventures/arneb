@@ -158,10 +158,12 @@ fn decode_partitions(encoded: &str) -> Result<Vec<HivePartition>, ConnectorError
         let bytes = STANDARD
             .decode(payload)
             .map_err(|e: base64::DecodeError| invalid(e.to_string()))?;
-        let reader = zstd::stream::read::Decoder::new(bytes.as_slice())
+
+        // Decode in bulk so the JSON parser can read a slice without per-byte I/O.
+        let json = zstd::stream::decode_all(bytes.as_slice())
             .map_err(|e: std::io::Error| invalid(e.to_string()))?;
 
-        return serde_json::from_reader(reader)
+        return serde_json::from_slice(&json)
             .map_err(|e: serde_json::Error| invalid(e.to_string()));
     }
 

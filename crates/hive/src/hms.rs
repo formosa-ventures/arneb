@@ -20,7 +20,7 @@ use arneb_catalog::ColumnStatistics;
 use arneb_common::error::ConnectorError;
 use arneb_common::types::ColumnInfo;
 
-use crate::datasource::HivePartition;
+use crate::datasource::{HiveFileFormat, HivePartition};
 use crate::metastore::{
     data_columns, delta_location, extract_table_stats, partition_column, HiveTableMeta, Metastore,
 };
@@ -347,22 +347,30 @@ impl HmsClient {
                 )));
             }
         };
-        Ok(partitions
+        partitions
             .into_iter()
-            .map(|p: hive_metastore::Partition| HivePartition {
-                values: p
-                    .values
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|v: FastStr| v.to_string())
-                    .collect(),
-                location: p
-                    .sd
-                    .and_then(|sd: hive_metastore::StorageDescriptor| sd.location)
-                    .map(|l: FastStr| l.to_string())
-                    .unwrap_or_default(),
+            .map(|partition: hive_metastore::Partition| {
+                let descriptor = partition.sd.unwrap_or_default();
+                let format =
+                    HiveFileFormat::partition_format(
+                        descriptor.input_format.as_deref(),
+                        descriptor.serde_info.as_ref().and_then(
+                            |info: &hive_metastore::SerDeInfo| info.serialization_lib.as_deref(),
+                        ),
+                    )?;
+
+                Ok(HivePartition {
+                    format,
+                    values: partition
+                        .values
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|v: FastStr| v.to_string())
+                        .collect(),
+                    location: descriptor.location.unwrap_or_default().to_string(),
+                })
             })
-            .collect())
+            .collect()
     }
 }
 

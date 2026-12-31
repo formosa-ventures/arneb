@@ -26,7 +26,7 @@ use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::BinaryOp;
 
 use crate::catalog::HiveTableProvider;
-use crate::datasource::{props, HiveConnectorFactory, HivePartition};
+use crate::datasource::{props, HiveConnectorFactory, HiveFileFormat, HivePartition};
 
 mod pruning;
 
@@ -171,6 +171,7 @@ async fn put(store: &Arc<dyn ObjectStore>, path: &str, bytes: Vec<u8>) {
 
 fn partition(values: &[&str], location: &str) -> HivePartition {
     HivePartition {
+        format: None,
         values: values.iter().map(|v| v.to_string()).collect(),
         location: location.to_string(),
     }
@@ -401,6 +402,46 @@ async fn orc_positional_hive_column_names_map_by_position() {
     );
     let ds = t.open("old", table).await;
     assert_eq!(scan_rows(&ds, ScanContext::default()).await, vec!["7|x"]);
+}
+
+#[tokio::test]
+async fn partition_format_overrides_the_table_format() {
+    let t = Table::new();
+    t.put("w/a/part", parquet_bytes(&ints(&[("id", &[11])])))
+        .await;
+    t.put("w/b/part", orc_bytes(&[ints(&[("id", &[22])])]))
+        .await;
+
+    let first = partition(&["1"], "s3://lake/w/a");
+    let mut second = partition(&["2"], "s3://lake/w/b");
+    second.format = HiveFileFormat::partition_format(None, Some(ORC_SERDE)).unwrap();
+    let table = HiveTableProvider::new(
+        vec![col("id", DataType::Int32)],
+        "s3://lake/w".into(),
+        PARQUET_INPUT.into(),
+    )
+    .with_partition_columns(vec![col("p", DataType::Int32)])
+    .with_partitions(vec![first, second]);
+
+    let ds = t.open("mixed", table).await;
+    assert_eq!(
+        scan_rows(&ds, ScanContext::default()).await,
+        ["11|1", "22|2"]
+    );
+}
+
+#[test]
+fn partition_format_can_be_inherited_but_not_guessed() {
+    assert_eq!(HiveFileFormat::partition_format(None, None).unwrap(), None);
+    assert_eq!(
+        HiveFileFormat::partition_format(Some(ORC_INPUT), None).unwrap(),
+        Some(HiveFileFormat::Orc)
+    );
+    assert!(HiveFileFormat::partition_format(Some("TextInputFormat"), None).is_err());
+
+    let legacy: HivePartition =
+        serde_json::from_str(r#"{"values":["a"],"location":"s3://lake/a"}"#).unwrap();
+    assert_eq!(legacy.format, None);
 }
 
 #[tokio::test]

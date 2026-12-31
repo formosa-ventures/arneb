@@ -153,6 +153,10 @@ registered in the metastore, each at its own location:
   or more as JSON) are compressed with Zstandard if this reduces their
   encoded size. Upgrade workers before the coordinator so that every worker
   can decode compressed lists.
+- A partition can override the table format through its input format or
+  SerDe. A table can contain both Parquet and ORC partitions. Partitions
+  without a format inherit the table format. Upgrade workers first so
+  they can read the per-partition format in the plan.
 - A partition registered at a custom location, even outside the table directory
   or in another bucket (`ALTER TABLE ... ADD PARTITION ... LOCATION`), is read.
 - Directories under the table location that are not registered partitions (files

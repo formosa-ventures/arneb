@@ -94,14 +94,17 @@ def seed() -> None:
 
     for p in (1, 2):
         prefix = f"external/{p}"
-        upload(prefix, 10 * p)
+        upload(prefix, 10 * p, use_orc=p == 2)
+        partition_sd = dict(descriptor, Location=f"{ROOT}/{prefix}/")
+        if p == 2:
+            partition_sd["InputFormat"] = "org.apache.hadoop.hive.ql.io.orc.OrcInputFormat"
 
         glue.create_partition(
             DatabaseName=DB,
             TableName="parts",
             PartitionInput={
                 "Values": [str(p)],
-                "StorageDescriptor": dict(descriptor, Location=f"{ROOT}/{prefix}/"),
+                "StorageDescriptor": partition_sd,
             },
         )
 
@@ -145,6 +148,7 @@ def check(conn: psycopg.Connection) -> None:
         (f"SELECT id FROM {schema}.pq", [(42,)]),
         (f"SELECT id FROM {schema}.orc_data", [(42,)]),
         (f"SELECT id, p FROM {schema}.parts ORDER BY p", [(10, 1), (20, 2)]),
+        (f"SELECT id FROM {schema}.parts WHERE p = 1", [(10,)]),
         (f"SELECT id FROM {schema}.parts WHERE p = 2", [(20,)]),
         (f"SELECT id FROM {schema}.ice ORDER BY id", [(17,), (23,)]),
     ]:

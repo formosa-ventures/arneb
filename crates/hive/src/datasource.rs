@@ -75,7 +75,8 @@ pub mod props {
 const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
 /// Data file format of a Hive table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum HiveFileFormat {
     /// Apache Parquet (`MapredParquetInputFormat` / `ParquetHiveSerDe`).
     Parquet,
@@ -84,6 +85,21 @@ pub enum HiveFileFormat {
 }
 
 impl HiveFileFormat {
+    /// No partition declaration means that the table format applies.
+    pub(crate) fn partition_format(
+        input_format: Option<&str>,
+        serde_lib: Option<&str>,
+    ) -> Result<Option<Self>, ConnectorError> {
+        let input = input_format.unwrap_or_default().trim();
+        let serde = serde_lib.unwrap_or_default().trim();
+
+        if input.is_empty() && serde.is_empty() {
+            return Ok(None);
+        }
+
+        Self::detect(input, serde).map(Some)
+    }
+
     /// Detect the format from the Hive input format and SerDe classes.
     /// Tables without either (e.g. registered by hand in tests) are read as
     /// Parquet; any other format (text, Avro, RCFile, ...) is rejected.
@@ -111,6 +127,9 @@ pub struct HivePartition {
     /// recorded none, in which case Hive's default layout under the table
     /// location applies.
     pub location: String,
+    /// Format declared by this partition. Older plans only carry a table format.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<HiveFileFormat>,
 }
 
 impl HivePartition {
@@ -175,6 +194,7 @@ fn decode_partitions(encoded: &str) -> Result<Vec<HivePartition>, ConnectorError
 /// One data file and the values of the table's partition columns for it.
 #[derive(Debug, Clone)]
 struct HiveFile {
+    format: HiveFileFormat,
     /// Store holding the file: a partition may live in another bucket than
     /// the table.
     store: Arc<dyn ObjectStore>,
@@ -203,8 +223,6 @@ pub struct HiveDataSource {
     data_ordinals: Vec<usize>,
     /// Number of trailing partition columns in `column_schema`.
     partition_column_count: usize,
-    /// Data file format.
-    format: HiveFileFormat,
     /// Pre-listed data files of the table.
     files: Vec<HiveFile>,
     /// Number of logical sub-partitions per file (1 = legacy
@@ -228,19 +246,19 @@ impl HiveDataSource {
     ) -> Self {
         let files = file_paths
             .into_iter()
-            .map(|path| HiveFile {
+            .map(|path: ObjectPath| HiveFile {
+                format: HiveFileFormat::Parquet,
                 store: store.clone(),
                 path,
                 partition_values: Vec::new(),
             })
             .collect();
-        Self::with_files(column_schema, 0, HiveFileFormat::Parquet, files)
+        Self::with_files(column_schema, 0, files)
     }
 
     fn with_files(
         column_schema: Vec<ColumnInfo>,
         partition_column_count: usize,
-        format: HiveFileFormat,
         files: Vec<HiveFile>,
     ) -> Self {
         let splits_per_file =
@@ -249,7 +267,6 @@ impl HiveDataSource {
             data_ordinals: (0..column_schema.len() - partition_column_count).collect(),
             column_schema,
             partition_column_count,
-            format,
             files,
             splits_per_file,
         }
@@ -299,6 +316,7 @@ impl HiveDataSource {
             };
             let partition_values = typed_partition_values(&raw, partition_columns, &path)?;
             files.push(HiveFile {
+                format,
                 store: store.clone(),
                 path,
                 partition_values,
@@ -307,7 +325,6 @@ impl HiveDataSource {
         Ok(Self::with_files(
             column_schema,
             partition_column_count,
-            format,
             files,
         ))
     }
@@ -352,7 +369,8 @@ impl HiveDataSource {
             let partition_values =
                 typed_partition_values(&partition.values, partition_columns, &location)
                     .map_err(|e| ConnectorError::ReadError(e.to_string()))?;
-            files.extend(paths.into_iter().map(|path| HiveFile {
+            files.extend(paths.into_iter().map(|path: ObjectPath| HiveFile {
+                format: partition.format.unwrap_or(format),
                 store: store.clone(),
                 path,
                 partition_values: partition_values.clone(),
@@ -361,7 +379,6 @@ impl HiveDataSource {
         Ok(Self::with_files(
             column_schema,
             partition_column_count,
-            format,
             files,
         ))
     }
@@ -483,7 +500,6 @@ impl HiveDataSource {
 impl fmt::Debug for HiveDataSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HiveDataSource")
-            .field("format", &self.format)
             .field("files", &self.files.len())
             .field("columns", &self.column_schema.len())
             .field("partition_columns", &self.partition_column_count)
@@ -564,7 +580,7 @@ impl DataSource for HiveDataSource {
             }
         }
 
-        match self.format {
+        match file.format {
             HiveFileFormat::Orc => {
                 let n_data = self.column_schema.len() - self.partition_column_count;
                 orc::scan(orc::OrcScan {
@@ -611,7 +627,7 @@ fn is_acid_dir(name: &str) -> bool {
 /// directory whose name starts with `.` or `_` is hidden (e.g. `_SUCCESS`,
 /// `_committed_*`, `.part-xxx.parquet.crc`, `.trino-staging/`). This
 /// matches Trino's `HiveFileIterator`. No extension-based filtering is
-/// applied — the table's storage format decides how to read the remaining
+/// applied. The partition or table format decides how to read the remaining
 /// files. Hive ACID layouts are rejected rather than misread.
 async fn list_data_files(
     store: &Arc<dyn ObjectStore>,
@@ -1100,6 +1116,7 @@ mod tests {
     fn large_partition_lists_round_trip_in_task_properties() {
         let partitions: Vec<_> = (0..100_000)
             .map(|index: usize| HivePartition {
+                format: None,
                 values: vec![index.to_string()],
                 location: format!("s3://warehouse/db/table/part={index}/"),
             })

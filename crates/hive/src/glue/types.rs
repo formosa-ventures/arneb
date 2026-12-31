@@ -6,7 +6,7 @@ use arneb_common::error::ConnectorError;
 use serde::Deserialize;
 
 use super::client::malformed;
-use crate::datasource::HivePartition;
+use crate::datasource::{HiveFileFormat, HivePartition};
 use crate::metastore::{
     data_columns, delta_location, extract_table_stats, partition_column, HiveTableMeta,
 };
@@ -127,15 +127,24 @@ impl Table {
 
 impl Partition {
     pub(super) fn into_hive(self) -> Result<HivePartition, ConnectorError> {
-        let location = self
-            .storage_descriptor
-            .and_then(|descriptor: StorageDescriptor| descriptor.location)
+        let descriptor = self.storage_descriptor.unwrap_or_default();
+        let location = descriptor
+            .location
             .filter(|s: &String| !s.is_empty())
             .ok_or_else(|| {
                 ConnectorError::ReadError("Glue partition lacks a storage location".into())
             })?;
 
+        let format = HiveFileFormat::partition_format(
+            descriptor.input_format.as_deref(),
+            descriptor
+                .serde_info
+                .as_ref()
+                .and_then(|info: &SerdeInfo| info.library.as_deref()),
+        )?;
+
         Ok(HivePartition {
+            format,
             values: self.values,
             location,
         })

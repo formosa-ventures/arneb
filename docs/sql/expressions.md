@@ -31,8 +31,8 @@ NaN is not equal to any value, itself included, and neither less nor greater:
 a comparison with it is false, except for `<>`, which is true. So
 `x > 1e0` and `x <= 1e0` both leave out a row where `x` is NaN, and
 `NOT (x > 1e0)` keeps it. A NaN join key matches nothing. Use `is_nan(x)` to
-find NaN. For `GROUP BY`, `DISTINCT` and `ORDER BY`, NaN is a value like any
-other.
+find NaN. For `GROUP BY`, `DISTINCT`, set operations, windows and `ORDER BY`, all
+NaNs are one value, and it sorts above every number.
 
 ## Regular Expression Match Operators
 

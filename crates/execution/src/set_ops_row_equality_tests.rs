@@ -308,11 +308,9 @@ async fn intersect_of_millions_of_rows_with_few_distinct_values() {
 }
 
 /// Float rows compare as `GROUP BY` and `DISTINCT` keys do elsewhere in
-/// arneb: `0.0` and `-0.0` are one row, and NaNs with different bits stay two.
-/// The latter pins the current behaviour; canonicalizing NaN would belong in
-/// `arneb_common::float_zero`.
+/// arneb: `0.0` and `-0.0` are one row, and so are all NaNs.
 #[tokio::test]
-async fn float_rows_compare_by_bits_except_for_zero() {
+async fn zeros_are_one_float_row_and_nans_another() {
     use arrow::array::Float64Array;
 
     let schema = vec![ColumnInfo {
@@ -346,14 +344,15 @@ async fn float_rows_compare_by_bits_except_for_zero() {
             .as_any()
             .downcast_ref::<Float64Array>()
             .unwrap();
-        bits.extend(col.values().iter().map(|v| v.to_bits()));
+        // The row that stays keeps its value: any of its group.
+        bits.extend(col.values().iter().map(|v| match v {
+            0.0 => 0,
+            v if v.is_nan() => f64::NAN.to_bits(),
+            v => v.to_bits(),
+        }));
     }
     bits.sort();
-    // `-0.0` is `0.0`; the first of the two stays.
-    let mut expected: Vec<u64> = [f64::NAN, -f64::NAN, 0.0, 1.0]
-        .iter()
-        .map(|v| v.to_bits())
-        .collect();
+    let mut expected: Vec<u64> = [f64::NAN, 0.0, 1.0].iter().map(|v| v.to_bits()).collect();
     expected.sort();
     assert_eq!(bits, expected);
 }

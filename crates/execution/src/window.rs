@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arneb_common::error::{ArnebError, ExecutionError};
+use arneb_common::float_zero::{positive_zero_f32, positive_zero_f64};
 use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, ScalarValue};
@@ -310,11 +311,21 @@ fn partition_ids(
 /// NaNs one representation each, including in children of nested keys.
 /// Only rebuild arrays on the path to a changed float.
 fn normalize_floats(data: &ArrayData) -> Result<Option<ArrayData>, ExecutionError> {
-    macro_rules! normalize {
-        ($ty:ty) => {{
-            type Float = <$ty as ArrowPrimitiveType>::Native;
-            let values = PrimitiveArray::<$ty>::from(data.clone());
-            let canonical = |v: Float| {
+    fn normalize<T: ArrowPrimitiveType>(
+        data: &ArrayData,
+        canonical: impl Fn(T::Native) -> T::Native,
+    ) -> Option<ArrayData> {
+        let values = PrimitiveArray::<T>::from(data.clone());
+        let changed = values
+            .values()
+            .iter()
+            .fold(false, |found, &v| found | v.is_ne(canonical(v)));
+        changed.then(|| values.unary::<_, T>(canonical).into_data())
+    }
+    match data.data_type() {
+        ArrowDataType::Float16 => {
+            type Float = <Float16Type as ArrowPrimitiveType>::Native;
+            Ok(normalize::<Float16Type>(data, |v| {
                 if v.is_nan() {
                     Float::NAN
                 } else if v.is_zero() {
@@ -322,18 +333,10 @@ fn normalize_floats(data: &ArrayData) -> Result<Option<ArrayData>, ExecutionErro
                 } else {
                     v
                 }
-            };
-            let changed = values
-                .values()
-                .iter()
-                .any(|&v| v.to_bits() != canonical(v).to_bits());
-            Ok(changed.then(|| values.unary::<_, $ty>(canonical).into_data()))
-        }};
-    }
-    match data.data_type() {
-        ArrowDataType::Float16 => normalize!(Float16Type),
-        ArrowDataType::Float32 => normalize!(Float32Type),
-        ArrowDataType::Float64 => normalize!(Float64Type),
+            }))
+        }
+        ArrowDataType::Float32 => Ok(normalize::<Float32Type>(data, positive_zero_f32)),
+        ArrowDataType::Float64 => Ok(normalize::<Float64Type>(data, positive_zero_f64)),
         _ => {
             let mut children = None;
             for (i, child) in data.child_data().iter().enumerate() {

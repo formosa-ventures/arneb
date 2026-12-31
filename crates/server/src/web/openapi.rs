@@ -212,7 +212,7 @@ fn schemas() -> Value {
             every answer; in a `PUT`, a field left as `\"<redacted>\"` keeps the stored secret.",
         "properties": {
             "name": doc(string(), "1-63 characters of `a-z 0-9 _`, starting with a letter (create)."),
-            "type": doc(string(), "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver` or `kafka` (need `connection_url`)."),
+            "type": doc(string(), "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` (need `connection_url`)."),
             "metastore_uri": string(),
             "uri": doc(string(), "`iceberg`: base URL of the REST catalog, without `/v1`."),
             "warehouse": string(),
@@ -231,6 +231,7 @@ fn schemas() -> Value {
             "topn_pushdown_enabled": boolean(),
             "ssl_mode": doc(string(), "`postgresql`, `mysql`, `sqlserver`, `kafka`: `disable` (default for `kafka`), `prefer` (default for the others, not for `kafka`), `require`, `verify-ca` (`postgresql` and `kafka` only) or `verify-full`."),
             "ssl_root_cert": doc(string(), "`postgresql`, `mysql`, `sqlserver`, `kafka`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's (`sqlserver`: besides them)."),
+            "schema_sample_size": doc(int(), "`mongodb`: documents read to find out a collection's columns (default 1000)."),
             "sasl_mechanism": doc(string(), "`kafka`: how `user` authenticates: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`."),
             "schema_registry_url": doc(string(), "`kafka`: base URLs of the schema registry, separated by commas; the fields of Avro messages become columns."),
             "schema_registry_user": doc(string(), "`kafka`: user for the schema registry."),

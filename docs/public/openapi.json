@@ -484,6 +484,11 @@
             "description": "`kafka`: user for the schema registry.",
             "type": "string"
           },
+          "schema_sample_size": {
+            "description": "`mongodb`: documents read to find out a collection's columns (default 1000).",
+            "minimum": 0,
+            "type": "integer"
+          },
           "snapshot_isolation_enabled": {
             "description": "`sqlserver`: read under `SNAPSHOT` isolation when the database allows it (default `true`).",
             "type": "boolean"
@@ -507,7 +512,7 @@
             "type": "boolean"
           },
           "type": {
-            "description": "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver` or `kafka` (need `connection_url`).",
+            "description": "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` (need `connection_url`).",
             "type": "string"
           },
           "uri": {

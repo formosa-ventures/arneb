@@ -34,6 +34,15 @@ pub(crate) enum Value<'a> {
     Struct(Vec<Value<'a>>),
 }
 
+/// Why a message could not be read.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Failure {
+    /// The bytes are not a message of the schema.
+    Corrupt,
+    /// They are, but the table's column has no place for a value.
+    Mismatch(String),
+}
+
 /// Collects the values of one column, or of a part of one.
 pub(crate) enum Builder {
     Bool(BooleanBuilder),

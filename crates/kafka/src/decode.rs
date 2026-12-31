@@ -3,15 +3,15 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arneb_common::types::ColumnInfo;
+use arneb_common::types::{ColumnInfo, DataType};
 use bytes::Bytes;
 use kafka_protocol::records::Record;
 use serde::{Deserialize, Serialize};
 
-use crate::avro;
 use crate::records::{columns, Source};
 use crate::registry::{Kind, Registered, Registry};
-use crate::value::Value;
+use crate::value::{Failure, Value};
+use crate::{avro, proto};
 
 /// The latest schemas of a topic's key and value when the query was planned.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,11 +52,84 @@ pub(crate) enum Format {
     Text,
     /// As text after the ID of its schema.
     Json,
-    Avro {
-        columns: Arc<avro::Columns>,
+    /// With a schema that has columns.
+    Decoded {
+        columns: Columns,
         /// Position of the first of them in the table.
         first: usize,
     },
+}
+
+/// The columns of a schema.
+#[derive(Debug, Clone)]
+pub(crate) enum Columns {
+    Avro(Arc<avro::Columns>),
+    Protobuf(Arc<proto::Columns>),
+}
+
+impl Columns {
+    /// `single` is the column's name if the schema has no fields.
+    fn new(schema: &Registered, single: &str) -> Result<Self, String> {
+        Ok(match schema.kind {
+            Kind::Protobuf => Self::Protobuf(Arc::new(proto::Columns::new(schema)?)),
+            _ => Self::Avro(Arc::new(avro::Columns::new(&avro_schema(schema)?, single)?)),
+        })
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Avro(c) => c.targets.len(),
+            Self::Protobuf(c) => c.targets.len(),
+        }
+    }
+
+    /// The names and types.
+    fn targets(&self) -> Vec<(&str, &DataType)> {
+        match self {
+            Self::Avro(c) => c.targets.iter().map(|t| (&*t.name, &t.data_type)).collect(),
+            Self::Protobuf(c) => c.targets.iter().map(|(n, t)| (&**n, t)).collect(),
+        }
+    }
+
+    fn left_out(&self) -> &[String] {
+        match self {
+            Self::Avro(c) => &c.left_out,
+            Self::Protobuf(c) => &c.left_out,
+        }
+    }
+
+    /// How to read messages written with `schema`.
+    fn plan(&self, schema: &Registered) -> Result<Plan, String> {
+        match (self, schema.kind) {
+            (Self::Avro(columns), Kind::Avro) => {
+                avro::Plan::new(Arc::new(avro_schema(schema)?), columns).map(Plan::Avro)
+            }
+            (Self::Protobuf(columns), Kind::Protobuf) => {
+                proto::Plan::new(schema, columns.clone()).map(Plan::Protobuf)
+            }
+            (_, kind) => Err(format!("it is a {} schema", kind.as_str())),
+        }
+    }
+}
+
+fn avro_schema(schema: &Registered) -> Result<avro::Schema, String> {
+    let texts: Vec<String> = schema.references.iter().map(|r| r.text.clone()).collect();
+    avro::Schema::parse(&schema.text, &texts)
+}
+
+/// How to read the messages of one schema.
+enum Plan {
+    Avro(avro::Plan),
+    Protobuf(proto::Plan),
+}
+
+impl Plan {
+    fn decode<'a>(&'a self, bytes: &'a [u8]) -> Result<Vec<Value<'a>>, Failure> {
+        match self {
+            Self::Avro(plan) => plan.decode(bytes),
+            Self::Protobuf(plan) => plan.decode(bytes),
+        }
+    }
 }
 
 impl Table {
@@ -77,30 +150,23 @@ impl Table {
             };
             formats.push(match schema.kind {
                 Kind::Json => Format::Json,
-                Kind::Protobuf => Format::Text,
-                Kind::Avro => {
-                    let texts: Vec<String> =
-                        schema.references.iter().map(|r| r.text.clone()).collect();
-                    let columns = avro::Schema::parse(&schema.text, &texts)
-                        .and_then(|s| avro::Columns::new(&s, &format!("{prefix}value")))
+                Kind::Avro | Kind::Protobuf => {
+                    let columns = Columns::new(schema, &format!("{prefix}value"))
                         .map_err(|e| format!("schema {}: {e}", schema.id))?;
-                    if !columns.left_out.is_empty() {
-                        left_out(schema, &columns.left_out);
+                    if !columns.left_out().is_empty() {
+                        left_out(schema, columns.left_out());
                     }
                     let first = all.len();
-                    for target in &columns.targets {
-                        let name = unused_name(&all, &target.name, prefix);
+                    for (name, data_type) in columns.targets() {
+                        let name = unused_name(&all, name, prefix);
                         all.push(ColumnInfo {
                             name,
-                            data_type: target.data_type.clone(),
+                            data_type: data_type.clone(),
                             // A tombstone has no fields at all.
                             nullable: true,
                         });
                     }
-                    Format::Avro {
-                        columns: Arc::new(columns),
-                        first,
-                    }
+                    Format::Decoded { columns, first }
                 }
             });
         }
@@ -126,9 +192,9 @@ impl Table {
         [Source::Message, Source::Key]
             .into_iter()
             .find_map(|source| match self.format(source) {
-                Format::Avro { columns, first } => column
+                Format::Decoded { columns, first } => column
                     .checked_sub(*first)
-                    .filter(|i| *i < columns.targets.len())
+                    .filter(|i| *i < columns.len())
                     .map(|i| (source, i)),
                 _ => None,
             })
@@ -165,18 +231,14 @@ pub(crate) fn json_text(bytes: &[u8]) -> &[u8] {
 /// Decodes the keys or the messages of one scan partition.
 pub(crate) struct Decoder {
     source: Source,
-    columns: Arc<avro::Columns>,
+    columns: Columns,
     registry: Arc<Registry>,
     /// By schema ID.
-    plans: HashMap<i32, avro::Plan>,
+    plans: HashMap<i32, Plan>,
 }
 
 impl Decoder {
-    pub(crate) fn new(
-        source: Source,
-        columns: Arc<avro::Columns>,
-        registry: Arc<Registry>,
-    ) -> Self {
+    pub(crate) fn new(source: Source, columns: Columns, registry: Arc<Registry>) -> Self {
         Self {
             source,
             columns,
@@ -209,17 +271,11 @@ impl Decoder {
         Ok(())
     }
 
-    async fn plan(&self, id: i32) -> Result<avro::Plan, String> {
+    async fn plan(&self, id: i32) -> Result<Plan, String> {
         let schema = self.registry.by_id(id).await?;
-        let cannot = |e: String| {
+        self.columns.plan(&schema).map_err(|e| {
             format!("messages with schema {id} cannot be read as the latest schema: {e}")
-        };
-        if schema.kind != Kind::Avro {
-            return Err(cannot(format!("it is a {} schema", schema.kind.as_str())));
-        }
-        let texts: Vec<String> = schema.references.iter().map(|r| r.text.clone()).collect();
-        let writer = avro::Schema::parse(&schema.text, &texts).map_err(cannot)?;
-        avro::Plan::new(Arc::new(writer), &self.columns).map_err(cannot)
+        })
     }
 
     /// The fields of a record that [`prepare`](Self::prepare) has seen;
@@ -238,8 +294,8 @@ impl Decoder {
         };
         match plan.decode(rest) {
             Ok(values) => Ok(Some(values)),
-            Err(avro::Failure::Corrupt) => Ok(None),
-            Err(avro::Failure::Mismatch(e)) => Err(format!(
+            Err(Failure::Corrupt) => Ok(None),
+            Err(Failure::Mismatch(e)) => Err(format!(
                 "{} at offset {} cannot be read as the latest schema: {e}",
                 self.source.as_str(),
                 record.offset

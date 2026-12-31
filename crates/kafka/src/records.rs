@@ -226,7 +226,7 @@ impl BatchBuilder {
             Column::Text(source, json, Default::default())
         };
         let corrupt = |source: Source| match table.format(source) {
-            Format::Avro { .. } => Column::NotDecoded(source, Default::default()),
+            Format::Decoded { .. } => Column::NotDecoded(source, Default::default()),
             format => {
                 let json = matches!(format, Format::Json);
                 Column::Corrupt(source, json, Default::default())
@@ -261,7 +261,7 @@ impl BatchBuilder {
                 Column::NotDecoded(s, _) | Column::Field(s, ..) => *s == source,
                 _ => false,
             });
-            if let (true, Format::Avro { columns, .. }) = (needed, table.format(source)) {
+            if let (true, Format::Decoded { columns, .. }) = (needed, table.format(source)) {
                 let registry = registry
                     .ok_or("this node has no schema_registry_url for the catalog")?
                     .clone();

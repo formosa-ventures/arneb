@@ -233,7 +233,7 @@ fn schemas() -> Value {
             "ssl_root_cert": doc(string(), "`postgresql`, `mysql`, `sqlserver`, `kafka`: PEM file, on every node, with the CA certificates that `verify-ca` and `verify-full` trust instead of the system's (`sqlserver`: besides them)."),
             "schema_sample_size": doc(int(), "`mongodb`: documents read to find out a collection's columns (default 1000)."),
             "sasl_mechanism": doc(string(), "`kafka`: how `user` authenticates: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`."),
-            "schema_registry_url": doc(string(), "`kafka`: base URLs of the schema registry, separated by commas; the fields of Avro messages become columns."),
+            "schema_registry_url": doc(string(), "`kafka`: base URLs of the schema registry, separated by commas; the fields of Avro and Protobuf messages become columns."),
             "schema_registry_user": doc(string(), "`kafka`: user for the schema registry."),
             "schema_registry_password": doc(string(), "`kafka`: password for the schema registry. Responses show `\"<redacted>\"`."),
             "schema_registry_ssl_root_cert": doc(string(), "`kafka`: PEM file, on every node, with the CA certificates trusted for the schema registry instead of the system's."),

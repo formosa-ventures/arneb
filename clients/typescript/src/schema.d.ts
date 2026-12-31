@@ -799,7 +799,7 @@ export interface components {
             schema_registry_password?: string;
             /** @description `kafka`: PEM file, on every node, with the CA certificates trusted for the schema registry instead of the system's. */
             schema_registry_ssl_root_cert?: string;
-            /** @description `kafka`: base URLs of the schema registry, separated by commas; the fields of Avro messages become columns. */
+            /** @description `kafka`: base URLs of the schema registry, separated by commas; the fields of Avro and Protobuf messages become columns. */
             schema_registry_url?: string;
             /** @description `kafka`: user for the schema registry. */
             schema_registry_user?: string;

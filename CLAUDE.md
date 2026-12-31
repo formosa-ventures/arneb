@@ -242,8 +242,9 @@ crates/
 │                  # Trino's `_message`, `_partition_offset`, ... columns. Own client over the
 │                  # message encodings of `kafka-protocol` (client.rs); offset ranges are fixed
 │                  # at planning and carried in the plan (split.rs); committed messages only
-│                  # (records.rs). With a schema registry (registry.rs), Avro fields are columns:
-│                  # own decoder (avro.rs), the latest schemas travel in the plan (decode.rs).
+│                  # (records.rs). With a schema registry (registry.rs), the fields of Avro
+│                  # (avro.rs, own decoder) and Protobuf (proto.rs, `protox` for the schema) messages
+│                  # are columns; the latest schemas travel in the plan (decode.rs).
 │                  # Live tests need ARNEB_TEST_KAFKA_URL and ARNEB_TEST_SCHEMA_REGISTRY_URL
 │                  # (docker compose up -d kafka schema-registry).
 ├── mongodb/       # Read-only MongoDB catalog (`type = "mongodb"`): columns from a sample of the

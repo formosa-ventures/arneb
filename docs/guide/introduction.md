@@ -101,7 +101,7 @@ an audit record
 | MariaDB, StarRocks, Apache Doris | Tables and views | Read-only, through the MySQL connector. See [MySQL](/connectors/mysql#mariadb-starrocks-and-doris) |
 | ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
 | SQL Server | Tables and views | Read-only, with filter pushdown and parallel key-range reads. See [SQL Server](/connectors/sqlserver) |
-| Kafka | Topics | Read-only; text, JSON and Avro messages (with a schema registry). See [Kafka](/connectors/kafka) |
+| Kafka | Topics | Read-only; text and JSON messages, and Avro and Protobuf with a schema registry. See [Kafka](/connectors/kafka) |
 | MongoDB | Collections and views | Read-only, with filter pushdown and parallel `_id`-range reads. See [MongoDB](/connectors/mongodb) |
 | Elasticsearch 7.10+, OpenSearch | Indices, aliases, data streams | Read-only, with filter pushdown and parallel slices. See [Elasticsearch and OpenSearch](/connectors/elasticsearch) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |

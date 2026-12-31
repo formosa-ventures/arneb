@@ -16,6 +16,7 @@ mod catalog;
 mod client;
 mod config;
 mod decode;
+mod proto;
 mod prune;
 mod records;
 mod registry;

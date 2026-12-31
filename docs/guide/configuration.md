@@ -669,7 +669,11 @@ allow_http = true
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
 | `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"` or `"clickhouse"` |
-| `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
+| `metastore` | string | no | Hive metadata provider, `"hms"` (default) or [`"glue"`](/connectors/hive#aws-glue-data-catalog) |
+| `metastore_uri` | string | HMS | `host:port` of the Hive Metastore (no scheme prefix) |
+| `region` | string | Glue | AWS region for the Glue Data Catalog |
+| `catalog_id` | string | no | Glue catalog ID (defaults to the caller's AWS account) |
+| `endpoint` | string | no | Glue API origin, independent of S3. HTTP allowed only on `localhost`, `127.0.0.1` and `[::1]` |
 | `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL) |
 
 An Iceberg REST catalog takes `uri` (required), `warehouse`,
@@ -1218,7 +1222,7 @@ the source of truth from the config file to the [state store](#state):
 - **Changing where a catalog sends its secret needs the secret again.** A
   `PUT /api/v2/catalog-configs/{name}` that changes the host, port,
   database, user or parameters of `connection_url`, `ssl_mode`,
-  `ssl_root_cert`, the `metastore_uri`,
+  `ssl_root_cert`, the `metastore`, `metastore_uri`, Glue region, endpoint or catalog ID,
   an Iceberg catalog's `uri` or `oauth2_server_uri`, or
   a storage endpoint, region or bucket, must send the password or key
   again instead of `"<redacted>"`.

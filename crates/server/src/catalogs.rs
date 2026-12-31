@@ -21,6 +21,8 @@ use std::time::Duration;
 
 use arneb_catalog::{CatalogManager, CatalogProvider};
 use arneb_connectors::{ConnectorFactory, ConnectorRegistry, StorageRegistry};
+use arneb_hive::catalog::{HiveCatalogProvider, HmsClient, Metastore};
+use arneb_hive::glue::{GlueClient, GlueConfig};
 
 use crate::config::{CatalogConfig, RedactedString, StorageConfig};
 
@@ -607,27 +609,30 @@ impl LiveCatalogs {
     /// Hive (Iceberg tables in the same metastore are redirected to the
     /// Iceberg reader by the Hive catalog).
     async fn build_hive(&self, spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
-        let metastore_uri = spec.metastore_uri.as_deref().ok_or_else(|| {
-            CatalogBuildError::Invalid("hive catalog requires metastore_uri".into())
-        })?;
-        // Per-catalog storage: merge the catalog override over [storage].
-        let merged_storage = self.storage_for(spec);
-        let storage = Arc::new(StorageRegistry::with_config(
-            merged_storage.to_cloud_config(),
-        ));
-        let hms_client = arneb_hive::catalog::HmsClient::new(metastore_uri)
-            .await
-            .map_err(|e| CatalogBuildError::Unreachable(format!("{metastore_uri}: {e}")))?;
-        let provider = Arc::new(arneb_hive::catalog::HiveCatalogProvider::new(
-            Arc::new(hms_client),
-            storage.clone(),
-        ));
+        let config = self.storage_for(spec).to_cloud_config();
+
+        let client: Arc<dyn Metastore> =
+            match hive_metastore(spec).map_err(CatalogBuildError::Invalid)? {
+                HiveMetastore::Hms(uri) => Arc::new(HmsClient::new(uri).await.map_err(
+                    |e: arneb_common::error::ConnectorError| {
+                        CatalogBuildError::Unreachable(format!("{uri}: {e}"))
+                    },
+                )?),
+                HiveMetastore::Glue(glue) => {
+                    Arc::new(GlueClient::new(glue, &config).map_err(CatalogBuildError::Invalid)?)
+                }
+            };
+
+        let storage = Arc::new(StorageRegistry::with_config(config));
+        let provider = Arc::new(HiveCatalogProvider::new(client, storage.clone()));
         let connector = Arc::new(arneb_hive::datasource::HiveConnectorFactory::new(storage));
+
         tracing::info!(
             catalog = %spec.name,
-            metastore = %metastore_uri,
-            "connected to hive metastore"
+            metastore = spec.metastore.as_deref().unwrap_or("hms"),
+            "configured hive metastore"
         );
+
         Ok(BuiltCatalog {
             provider,
             connector,
@@ -1318,7 +1323,7 @@ pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 
 /// Checks a runtime catalog spec (D6): the name is 1–63 characters of
 /// `[a-z0-9_]` starting with a letter and not reserved; the type is `hive`
-/// (with `metastore_uri`), `iceberg` (with a valid `uri`), `postgresql`, `mysql` or
+/// (HMS or Glue), `iceberg` (with a valid `uri`), `postgresql`, `mysql` or
 /// `clickhouse` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
 /// the name: an update or drop of an existing catalog uses
 /// [`validate_spec_fields`], since config-seeded catalogs (such as
@@ -1341,6 +1346,46 @@ pub fn validate_spec(spec: &CatalogConfig) -> Result<(), String> {
     validate_spec_fields(spec)
 }
 
+enum HiveMetastore<'a> {
+    Hms(&'a str),
+    Glue(GlueConfig),
+}
+
+fn hive_metastore(spec: &CatalogConfig) -> Result<HiveMetastore<'_>, String> {
+    let name = &spec.name;
+
+    match spec.metastore.as_deref().unwrap_or("hms") {
+        "hms" => {
+            if spec.region.is_some() || spec.catalog_id.is_some() || spec.endpoint.is_some() {
+                return Err(format!(
+                    "hive catalog '{name}' requires metastore = 'glue' for region, catalog_id or endpoint"
+                ));
+            }
+
+            spec.metastore_uri
+                .as_deref()
+                .filter(|uri: &&str| !uri.trim().is_empty())
+                .map(HiveMetastore::Hms)
+                .ok_or_else(|| format!("hive catalog '{name}' requires metastore_uri"))
+        }
+        "glue" => {
+            if spec.metastore_uri.is_some() {
+                return Err(format!("Glue catalog '{name}' cannot set metastore_uri"));
+            }
+
+            GlueConfig::new(
+                spec.region.as_deref().unwrap_or_default(),
+                spec.catalog_id.as_deref(),
+                spec.endpoint.as_deref(),
+            )
+            .map(HiveMetastore::Glue)
+        }
+        _ => Err(format!(
+            "hive catalog '{name}' requires metastore 'hms' or 'glue'"
+        )),
+    }
+}
+
 /// [`validate_spec`] without the name rule: the type and its settings, for
 /// an update of a catalog that already exists under its name.
 pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
@@ -1348,9 +1393,7 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
     spec.check_writes_enabled().map_err(|e| e.to_string())?;
     match spec.catalog_type.as_str() {
         "hive" => {
-            if spec.metastore_uri.as_deref().is_none_or(str::is_empty) {
-                return Err(format!("hive catalog '{name}' requires metastore_uri"));
-            }
+            hive_metastore(spec)?;
         }
         "iceberg" => {
             spec.iceberg_config().map_err(|e| e.to_string())?;
@@ -1803,7 +1846,7 @@ fn at_in_query_value(rest: &str, at: usize) -> bool {
 
 /// Whether `a` and `b` send their secrets to the same places (Ruling R10):
 /// the same `connection_url` apart from its passwords (host, port,
-/// database, user, parameters) and TLS settings, `metastore_uri`, `uri`, the
+/// database, user, parameters) and TLS settings, `metastore_uri`, Glue destination, `uri`, the
 /// OAuth2 token endpoint, S3 `endpoint` and `region`, and Azure `storage_account`.
 pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
     fn destinations(spec: &CatalogConfig) -> serde_json::Value {
@@ -1816,6 +1859,10 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
             "ssl_mode": spec.ssl_mode,
             "ssl_root_cert": spec.ssl_root_cert,
             "metastore_uri": spec.metastore_uri,
+            "metastore": spec.metastore,
+            "region": spec.region,
+            "catalog_id": spec.catalog_id,
+            "endpoint": spec.endpoint,
             "uri": spec.uri,
             "oauth2_server_uri": spec.oauth2_server_uri,
             "s3_endpoint": s3.and_then(|s| s.endpoint.as_deref()),
@@ -1949,6 +1996,50 @@ mod tests {
 
     fn spec(json: serde_json::Value) -> CatalogConfig {
         serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn hive_metastore_settings_must_agree() {
+        let mut lake = spec(serde_json::json!({
+            "name": "lake", "type": "hive", "metastore": "glue"
+        }));
+        assert!(validate_spec(&lake).unwrap_err().contains("region"));
+
+        lake.region = Some("us-east-1".into());
+        validate_spec(&lake).unwrap();
+
+        lake.metastore_uri = Some("localhost:9083".into());
+        assert!(validate_spec(&lake).unwrap_err().contains("metastore_uri"));
+
+        lake.metastore = Some("hms".into());
+        assert!(validate_spec(&lake).unwrap_err().contains("region"));
+
+        lake.region = None;
+        validate_spec(&lake).unwrap();
+
+        lake.metastore = Some("unknown".into());
+        assert!(validate_spec(&lake).is_err());
+    }
+
+    #[test]
+    fn changing_glue_destination_requires_fresh_credentials() {
+        let original = spec(serde_json::json!({
+            "name": "lake", "type": "hive", "metastore": "glue", "region": "us-east-1"
+        }));
+        assert!(same_destination(&original, &original));
+
+        for (key, value) in [
+            ("catalog_id", "123456789012"),
+            ("region", "us-west-1"),
+            ("endpoint", "http://127.0.0.1:5000"),
+        ] {
+            let mut changed = serde_json::to_value(&original).unwrap();
+            changed[key] = serde_json::json!(value);
+            let changed = spec(changed);
+
+            validate_spec(&changed).unwrap();
+            assert!(!same_destination(&original, &changed), "{key}");
+        }
     }
 
     fn hive(name: &str) -> CatalogConfig {

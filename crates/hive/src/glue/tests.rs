@@ -1,0 +1,305 @@
+use std::sync::{Arc, Mutex};
+
+use arneb_catalog::{CatalogProvider, TableLookup};
+use arneb_common::error::CatalogError;
+use arneb_connectors::storage::{CloudStorageConfig, S3StorageConfig, StorageRegistry};
+use object_store::client::{HttpError, HttpRequest, HttpResponse, HttpService};
+
+use super::*;
+use crate::catalog::HiveCatalogProvider;
+
+type Requests = Arc<Mutex<Vec<(String, Value)>>>;
+
+#[derive(Debug)]
+struct MockGlue {
+    replies: Vec<(u16, Value)>,
+    requests: Requests,
+}
+
+#[async_trait]
+impl HttpService for MockGlue {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let headers = request.headers();
+        let auth = headers["authorization"].to_str().unwrap();
+        assert!(auth.contains("Credential=local/"));
+        assert!(auth.contains("/us-east-1/glue/aws4_request"));
+        assert_eq!(headers["content-type"], "application/x-amz-json-1.1");
+
+        let target = headers["x-amz-target"].to_str().unwrap();
+        let body: Value = serde_json::from_slice(request.body().as_bytes().unwrap()).unwrap();
+        assert_eq!(body["CatalogId"], "123");
+
+        let mut requests = self.requests.lock().unwrap();
+        let (status, reply) = &self.replies[requests.len()];
+        requests.push((target.to_owned(), body));
+
+        Ok(http::Response::builder()
+            .status(*status)
+            .body(reply.to_string().into())
+            .unwrap())
+    }
+}
+
+fn mock(replies: Vec<(u16, Value)>) -> (GlueClient, Requests) {
+    let config = GlueConfig::new("us-east-1", Some("123"), Some("http://127.0.0.1:5000")).unwrap();
+    let storage = CloudStorageConfig {
+        s3: Some(S3StorageConfig {
+            access_key_id: Some("local".into()),
+            secret_access_key: Some("local-secret".into()),
+            ..Default::default()
+        }),
+    };
+
+    let requests = Requests::default();
+    let mut client = GlueClient::new(config, &storage).unwrap();
+    client.http = HttpClient::new(MockGlue {
+        replies,
+        requests: requests.clone(),
+    });
+
+    (client, requests)
+}
+
+#[test]
+fn validates_glue_origins_and_resolves_regional_endpoints() {
+    for origin in [
+        "",
+        "http://example.org",
+        "https://user@example.org",
+        "https://example.org/path",
+    ] {
+        assert!(GlueConfig::new("us-east-1", None, Some(origin)).is_err());
+    }
+
+    assert!(GlueConfig::new("us-east-1", Some(" "), None).is_err());
+    assert!(GlueConfig::new("bad/region", None, None).is_err());
+
+    let config = GlueConfig::new("cn-north-1", None, None).unwrap();
+    assert_eq!(config.endpoint, "https://glue.cn-north-1.amazonaws.com.cn/");
+}
+
+#[tokio::test]
+async fn rejects_incomplete_metadata_and_pagination_loops() {
+    let (client, _) = mock(vec![
+        (
+            200,
+            json!({"Table": {"Name": "t", "DatabaseName": "db", "StorageDescriptor": {}}}),
+        ),
+        (200, json!({"TableList": [], "NextToken": "same"})),
+        (200, json!({"TableList": [], "NextToken": "same"})),
+    ]);
+
+    assert!(client.get_table("db", "t").await.is_err());
+    assert!(client.get_all_tables("db").await.is_err());
+}
+
+#[tokio::test(start_paused = true)]
+async fn signs_retries_and_paginates() {
+    let (client, requests) = mock(vec![
+        (
+            400,
+            json!({"__type": "com.amazonaws.glue#ThrottlingException"}),
+        ),
+        (
+            200,
+            json!({"DatabaseList": [{"Name": "a"}], "NextToken": "more"}),
+        ),
+        (200, json!({"DatabaseList": [{"Name": "b"}]})),
+        (200, json!({"TableList": [{"Name": "t"}]})),
+        (
+            200,
+            json!({
+                "Partitions": [{"Values": ["1"], "StorageDescriptor": {"Location": "s3://b/p"}}],
+                "NextToken": "p2"
+            }),
+        ),
+        (
+            200,
+            json!({"Partitions": [{"Values": ["2"], "StorageDescriptor": {"Location": "s3://b/q"}}]}),
+        ),
+    ]);
+
+    assert_eq!(client.get_all_databases().await.unwrap(), ["a", "b"]);
+    assert_eq!(client.get_all_tables("a").await.unwrap(), ["t"]);
+
+    let parts = client.get_partitions("a", "t").await.unwrap();
+    assert_eq!(parts.len(), 2);
+    assert_eq!(parts[1].location, "s3://b/q");
+    assert_eq!(parts[1].values, ["2"]);
+
+    let calls = requests.lock().unwrap();
+    assert_eq!(calls[0].0, "AWSGlue.GetDatabases");
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[2].1["NextToken"], "more");
+    assert_eq!(calls[3].1["DatabaseName"], "a");
+    assert_eq!(calls[5].1["NextToken"], "p2");
+}
+
+#[tokio::test]
+async fn missing_denied_and_unavailable_are_distinct() {
+    let (client, _) = mock(vec![
+        (400, json!({"__type": "EntityNotFoundException"})),
+        (200, json!({"Database": {"Name": "db"}})),
+        (403, json!({"__type": "AccessDeniedException"})),
+        (400, json!({"__type": "AccessDeniedException"})),
+        (
+            200,
+            json!({"Table": {"Name": "t", "DatabaseName": "db", "StorageDescriptor": {"Location": "s3://b/t"}}}),
+        ),
+        (400, json!({"__type": "InternalServiceException"})),
+        (400, json!({"__type": "InternalServiceException"})),
+    ]);
+
+    let catalog = HiveCatalogProvider::new(Arc::new(client), Arc::new(StorageRegistry::new()));
+    assert!(catalog.try_schema("hidden").await.unwrap().is_none());
+
+    let schema = catalog.try_schema("DB").await.unwrap().unwrap();
+    assert_eq!(schema.canonical_name().as_deref(), Some("db"));
+    assert!(schema.try_table_names().await.unwrap().is_empty());
+
+    let allow = |_: &str, _: &str| true;
+    assert!(matches!(
+        schema.table_if_allowed("t", &allow).await.unwrap(),
+        TableLookup::Missing
+    ));
+
+    assert!(matches!(
+        schema
+            .table_if_allowed("T", &|db: &str, table: &str| {
+                assert_eq!((db, table), ("db", "t"));
+                false
+            })
+            .await
+            .unwrap(),
+        TableLookup::Denied
+    ));
+
+    assert!(matches!(
+        schema.table_if_allowed("t", &allow).await,
+        Err(CatalogError::Unavailable(_))
+    ));
+    assert!(matches!(
+        catalog.try_schema_names().await,
+        Err(CatalogError::Unavailable(_))
+    ));
+}
+
+#[tokio::test]
+async fn maps_hive_fields_and_statistics() {
+    let (client, requests) = mock(vec![
+        (
+            200,
+            json!({"Table": {
+                "Name": "t",
+                "DatabaseName": "db",
+                "StorageDescriptor": {
+                    "Columns": [{"Name": "id", "Type": "bigint"}],
+                    "Location": "s3://b/t",
+                    "SerdeInfo": {"SerializationLibrary": "OrcSerde"}
+                },
+                "PartitionKeys": [{"Name": "p", "Type": "int"}],
+                "Parameters": {"numRows": "20", "totalSize": "64"}
+            }}),
+        ),
+        (
+            200,
+            json!({"ColumnStatisticsList": [{
+                "ColumnName": "id",
+                "StatisticsData": {
+                    "Type": "LONG",
+                    "LongColumnStatisticsData": {"NumberOfDistinctValues": 8}
+                }
+            }]}),
+        ),
+    ]);
+
+    let meta = client.get_table("db", "t").await.unwrap();
+    assert_eq!(meta.columns[0].name, "id");
+    assert_eq!(meta.partition_columns[0].name, "p");
+    assert_eq!(meta.serde_lib, "OrcSerde");
+    assert_eq!((meta.row_count, meta.size_bytes), (Some(20), Some(64)));
+
+    let stats = client
+        .get_table_column_stats("db", "t", &meta.columns)
+        .await
+        .unwrap();
+    assert_eq!(stats["id"].ndv, Some(8));
+    assert_eq!(requests.lock().unwrap()[1].1["ColumnNames"], json!(["id"]));
+}
+
+#[tokio::test]
+async fn malformed_next_token_does_not_truncate_partitions() {
+    let (client, _) = mock(vec![(200, json!({"Partitions": [], "NextToken": 42}))]);
+
+    assert!(matches!(
+        client.get_partitions("db", "t").await,
+        Err(ConnectorError::ConnectionFailed(_))
+    ));
+}
+
+#[tokio::test]
+async fn malformed_success_is_an_outage() {
+    let (client, _) = mock(vec![(200, json!([]))]);
+
+    assert!(matches!(
+        client.get_table("db", "t").await,
+        Err(ConnectorError::ConnectionFailed(_))
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn retries_stop_after_four_requests() {
+    let (client, requests) = mock(vec![(429, json!({})); 4]);
+
+    assert!(matches!(
+        client.get_all_databases().await,
+        Err(ConnectorError::ConnectionFailed(_))
+    ));
+    assert_eq!(requests.lock().unwrap().len(), 4);
+}
+
+fn test_columns(count: usize) -> Vec<ColumnInfo> {
+    (0..count)
+        .map(|index: usize| ColumnInfo {
+            name: format!("col{index}"),
+            data_type: arneb_common::types::DataType::Int64,
+            nullable: true,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn statistics_are_requested_in_batches_of_at_most_100_columns() {
+    let (client, requests) = mock(vec![(200, json!({"ColumnStatisticsList": []})); 2]);
+    let columns = test_columns(101);
+
+    client
+        .get_table_column_stats("db", "t", &columns)
+        .await
+        .unwrap();
+
+    let calls = requests.lock().unwrap();
+    assert_eq!(calls[0].1["ColumnNames"].as_array().unwrap().len(), 100);
+    assert_eq!(calls[1].1["ColumnNames"], json!(["col100"]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn statistics_timeout_spans_all_batches() {
+    // Each batch alone would succeed after 700 ms of backoff.
+    let batch = [
+        (429, json!({})),
+        (429, json!({})),
+        (429, json!({})),
+        (200, json!({"ColumnStatisticsList": []})),
+    ];
+    let (client, _) = mock([batch.clone(), batch].concat());
+    let columns = test_columns(101);
+
+    let start = tokio::time::Instant::now();
+    let result = client.get_table_column_stats("db", "t", &columns).await;
+
+    assert!(
+        matches!(result, Err(ConnectorError::ConnectionFailed(message)) if message.contains("timed out"))
+    );
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+}

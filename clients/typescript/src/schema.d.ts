@@ -783,16 +783,22 @@ export interface components {
         /** @description A `[[catalogs]]` entry as JSON. A field that is not a `[[catalogs]]` field, at any depth, is `invalid_argument`. Secrets read `"<redacted>"` in every answer; in a `PUT`, a field left as `"<redacted>"` keeps the stored secret. */
         CatalogSpec: {
             aggregation_pushdown_enabled?: boolean;
+            catalog_id?: string;
             connection_url?: string;
             default_schema?: string;
+            /** @description Glue API endpoint override */
+            endpoint?: string;
             max_connections?: number;
             max_splits?: number;
+            /** @description hms (default, needs metastore_uri) or glue (needs region) */
+            metastore?: string;
             metastore_uri?: string;
             /** @description 1-63 characters of `a-z 0-9 _`, starting with a letter (create). */
             name: string;
             oauth2_scope?: string;
             oauth2_server_uri?: string;
             password?: string;
+            region?: string;
             split_min_rows?: number;
             /** @description `postgresql`, `mysql`: `disable`, `prefer` (default), `require`, `verify-ca` (`postgresql` only) or `verify-full`. */
             ssl_mode?: string;
@@ -800,7 +806,7 @@ export interface components {
             ssl_root_cert?: string;
             storage?: Record<string, never>;
             topn_pushdown_enabled?: boolean;
-            /** @description `hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql` or `clickhouse` (need `connection_url`). */
+            /** @description `hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql` or `clickhouse` (need `connection_url`). */
             type: string;
             /** @description `iceberg`: base URL of the REST catalog, without `/v1`. */
             uri?: string;

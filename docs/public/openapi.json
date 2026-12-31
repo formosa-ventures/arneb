@@ -434,10 +434,17 @@
           "aggregation_pushdown_enabled": {
             "type": "boolean"
           },
+          "catalog_id": {
+            "type": "string"
+          },
           "connection_url": {
             "type": "string"
           },
           "default_schema": {
+            "type": "string"
+          },
+          "endpoint": {
+            "description": "Glue API endpoint override",
             "type": "string"
           },
           "max_connections": {
@@ -447,6 +454,10 @@
           "max_splits": {
             "minimum": 0,
             "type": "integer"
+          },
+          "metastore": {
+            "description": "hms (default, needs metastore_uri) or glue (needs region)",
+            "type": "string"
           },
           "metastore_uri": {
             "type": "string"
@@ -462,6 +473,9 @@
             "type": "string"
           },
           "password": {
+            "type": "string"
+          },
+          "region": {
             "type": "string"
           },
           "split_min_rows": {
@@ -483,7 +497,7 @@
             "type": "boolean"
           },
           "type": {
-            "description": "`hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql` or `clickhouse` (need `connection_url`).",
+            "description": "`hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql` or `clickhouse` (need `connection_url`).",
             "type": "string"
           },
           "uri": {

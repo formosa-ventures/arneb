@@ -1,7 +1,7 @@
 //! Hive Metastore catalog provider.
 //!
 //! Implements the `CatalogProvider` / `SchemaProvider` / `TableProvider` traits
-//! for catalogs backed by a Hive metastore.
+//! for Apache Hive Metastore (Thrift) and AWS Glue.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

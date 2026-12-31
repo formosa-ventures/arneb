@@ -1,10 +1,12 @@
 //! Hive Metastore connector for Arneb.
 //!
-//! Provides catalog integration with Apache Hive Metastore via Thrift,
-//! reading Parquet and ORC data from cloud object stores based on HMS metadata.
+//! Discover tables through Apache Hive Metastore. Read Parquet,
+//! ORC and redirected Iceberg tables through the shared storage registry.
 
 pub mod catalog;
 pub mod datasource;
+pub mod hms;
+pub mod metastore;
 mod orc;
 mod types;
 

@@ -17,6 +17,9 @@ on:
       - crates/connectors/**
       - crates/engine/**
       - crates/server/Cargo.toml
+      # Its tests are in the `arneb` binary, which runs below, and depend on
+      # how the system reports a lost connection.
+      - crates/server/src/coordinator.rs
       - crates/server/src/main.rs
       - crates/server/src/mcp_cli.rs
       - crates/server/src/sql/**

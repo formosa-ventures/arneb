@@ -192,7 +192,8 @@ misread: tables with `transactional=true`, locations containing `base_N` /
 `delta_N_M` / `delete_delta_N_M` directories, and ACID-layout ORC files.
 A column of type `uniontype`, or with a `uniontype` inside, is skipped when the
 table is loaded.
-An unsupported partition key makes the table unreadable. Arneb never
+Glue data columns without a type are also skipped. A partition key with a
+missing or unsupported type makes the table unreadable. Arneb never
 falls back to scanning the table root by dropping a key.
 
 ## Nested Columns

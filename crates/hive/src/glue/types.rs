@@ -22,7 +22,7 @@ pub(super) struct Named {
 struct Column {
     name: String,
     #[serde(rename = "Type")]
-    ty: String,
+    ty: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -88,7 +88,12 @@ impl Table {
             .unwrap_or_default()
             .into_iter()
             .filter_map(|field: Column| {
-                hive_column(field.name, &field.ty, &self.database_name, &self.name)
+                hive_column(
+                    field.name,
+                    field.ty.as_deref().unwrap_or_default(),
+                    &self.database_name,
+                    &self.name,
+                )
             })
             .collect();
 
@@ -98,7 +103,9 @@ impl Table {
             self.partition_keys
                 .unwrap_or_default()
                 .into_iter()
-                .map(|field: Column| partition_column(field.name, &field.ty))
+                .map(|field: Column| {
+                    partition_column(field.name, field.ty.as_deref().unwrap_or_default())
+                })
                 .collect::<Result<Vec<_>, _>>()?
         };
 

@@ -307,6 +307,8 @@ async fn statistics_timeout_spans_all_batches() {
 #[tokio::test]
 async fn invalid_metadata_is_unreadable_and_never_falls_back_to_a_root_scan() {
     for keys in [
+        json!([{"Name": "p"}]),
+        json!([{"Name": "p", "Type": null}]),
         json!([{"Name": "p", "Type": "timestamp with local time zone"}]),
         json!([{"Name": "p", "Type": "int"}, {"Name": "q", "Type": "unknown"}]),
     ] {
@@ -525,4 +527,28 @@ async fn denied_database_listing_is_empty_but_invalid_credentials_are_an_outage(
     assert!(client.get_all_databases().await.unwrap().is_empty());
     assert!(matches!(client.get_all_databases().await,
         Err(ConnectorError::ConnectionFailed(message)) if message.contains("ExpiredTokenException")));
+}
+
+#[tokio::test]
+async fn missing_data_column_types_leave_typed_columns_readable() {
+    let (client, _) = mock(vec![(
+        200,
+        json!({"Table": {
+            "Name": "t",
+            "DatabaseName": "db",
+            "StorageDescriptor": {
+                "Location": "s3://b/t",
+                "Columns": [
+                    {"Name": "untyped"},
+                    {"Name": "id", "Type": "bigint"},
+                    {"Name": "unknown", "Type": null}
+                ]
+            }
+        }}),
+    )]);
+
+    let table = client.get_table("db", "t").await.unwrap();
+
+    assert_eq!(table.columns.len(), 1);
+    assert_eq!(table.columns[0].name, "id");
 }

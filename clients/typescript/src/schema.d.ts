@@ -801,6 +801,16 @@ export interface components {
             region?: string;
             /** @description `kafka`: how `user` authenticates: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`. */
             sasl_mechanism?: string;
+            /** @description `kafka`: password for the schema registry. Responses show `"<redacted>"`. */
+            schema_registry_password?: string;
+            /** @description `kafka`: PEM file, on every node, with the CA certificates trusted for the schema registry instead of the system's. */
+            schema_registry_ssl_root_cert?: string;
+            /** @description `kafka`: base URLs of the schema registry, separated by commas; the fields of Avro messages become columns. */
+            schema_registry_url?: string;
+            /** @description `kafka`: user for the schema registry. */
+            schema_registry_user?: string;
+            /** @description `mongodb`: documents read to find out a collection's columns (default 1000). */
+            schema_sample_size?: number;
             /** @description `sqlserver`: read under `SNAPSHOT` isolation when the database allows it (default `true`). */
             snapshot_isolation_enabled?: boolean;
             split_min_rows?: number;
@@ -810,7 +820,7 @@ export interface components {
             ssl_root_cert?: string;
             storage?: Record<string, never>;
             topn_pushdown_enabled?: boolean;
-            /** @description `hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver` or `kafka` (need `connection_url`). */
+            /** @description `hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` (need `connection_url`). */
             type: string;
             /** @description `iceberg`: base URL of the REST catalog, without `/v1`. */
             uri?: string;

@@ -353,7 +353,8 @@ and `$partitions`.
 - They read the table's metadata file only, so they are fast on tables of any
   size.
 - They are not listed by `SHOW TABLES` or `information_schema`, and cannot be
-  written to or read at a past version.
+  written to or read at a past version. `CREATE TABLE` refuses a name with one of
+  these suffixes.
 - With access rules, a user needs `SELECT` on the table and on the name with the
   suffix. A rule for `orders` alone does not cover `orders$snapshots`; one for
   `orders(\$.*)?` covers both.

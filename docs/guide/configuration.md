@@ -649,7 +649,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database or a Kafka cluster:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, a Kafka cluster or a MongoDB deployment:
 
 ```toml
 [[catalogs]]
@@ -668,7 +668,7 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"` or `"kafka"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"kafka"` or `"mongodb"` |
 | `metastore` | string | no | Hive metadata provider, `"hms"` (default) or [`"glue"`](/connectors/hive#aws-glue-data-catalog) |
 | `metastore_uri` | string | HMS | `host:port` of the Hive Metastore (no scheme prefix) |
 | `region` | string | Glue | AWS region for the Glue Data Catalog |
@@ -728,8 +728,18 @@ switches. See [SQL Server](/connectors/sqlserver).
 A Kafka catalog takes `connection_url` (`kafka://host:9092[,host:9092...]`,
 without credentials), `user`, `password` and `sasl_mechanism`, `ssl_mode`
 (`disable` unless set) and `ssl_root_cert`, `split_min_rows`, `max_splits`,
-`max_connections`, `connect_timeout_secs` and `pool_wait_timeout_secs`. See
+`max_connections`, `connect_timeout_secs` and `pool_wait_timeout_secs`. For a
+schema registry it takes `schema_registry_url`, `schema_registry_user`,
+`schema_registry_password` (overridden by
+`ARNEB_CATALOG_<NAME>_SCHEMA_REGISTRY_PASSWORD`) and
+`schema_registry_ssl_root_cert`. See
 [Kafka](/connectors/kafka).
+
+A MongoDB catalog takes `connection_url` (`mongodb://host:27017[,host...]` or
+`mongodb+srv://name`, with options but without credentials), `user` and
+`password`, `ssl_root_cert`, `schema_sample_size`, `split_min_rows`,
+`max_splits`, `max_connections`, `connect_timeout_secs` and
+`domain_compaction_threshold`. See [MongoDB](/connectors/mongodb).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on
@@ -1234,7 +1244,8 @@ the source of truth from the config file to the [state store](#state):
 - **Changing where a catalog sends its secret needs the secret again.** A
   `PUT /api/v2/catalog-configs/{name}` that changes the host, port,
   database, user or parameters of `connection_url`, `ssl_mode`,
-  `ssl_root_cert`, the `metastore`, `metastore_uri`, Glue region, endpoint or catalog ID,
+  `ssl_root_cert`, a Kafka catalog's `sasl_mechanism` or schema registry (URL,
+  user or CA), the `metastore` or `metastore_uri`, the Glue region, endpoint or catalog ID,
   an Iceberg catalog's `uri` or `oauth2_server_uri`, or
   a storage endpoint, region or bucket, must send the password or key
   again instead of `"<redacted>"`.

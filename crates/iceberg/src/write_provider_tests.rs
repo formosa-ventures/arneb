@@ -371,6 +371,25 @@ async fn a_new_table_keeps_not_null_and_has_a_column() {
     assert!(e.unwrap_err().to_string().contains("no columns"));
 }
 
+/// `t$refs` is read as the refs of `t`, so a table of that name could not be
+/// read as soon as there is a `t`.
+#[tokio::test]
+async fn a_new_table_does_not_take_the_name_of_a_metadata_table() {
+    let env = Env::without_table().await;
+    let provider = provider(&env).await;
+    let columns = [ColumnInfo {
+        name: "n".into(),
+        data_type: DataType::Int64,
+        nullable: true,
+    }];
+    for name in ["t$snapshots", "t$history", "t$refs"] {
+        let table = named("s", name);
+        let e = provider.begin_create(QueryId::new(), &table, &columns);
+        let e = e.await.unwrap_err().to_string();
+        assert!(e.contains("a metadata table of 't'"), "{e}");
+    }
+}
+
 #[tokio::test]
 async fn a_table_is_dropped_once() {
     let env = Env::new().await;

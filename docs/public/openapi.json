@@ -482,6 +482,27 @@
             "description": "`kafka`: how `user` authenticates: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`.",
             "type": "string"
           },
+          "schema_registry_password": {
+            "description": "`kafka`: password for the schema registry. Responses show `\"<redacted>\"`.",
+            "type": "string"
+          },
+          "schema_registry_ssl_root_cert": {
+            "description": "`kafka`: PEM file, on every node, with the CA certificates trusted for the schema registry instead of the system's.",
+            "type": "string"
+          },
+          "schema_registry_url": {
+            "description": "`kafka`: base URLs of the schema registry, separated by commas; the fields of Avro messages become columns.",
+            "type": "string"
+          },
+          "schema_registry_user": {
+            "description": "`kafka`: user for the schema registry.",
+            "type": "string"
+          },
+          "schema_sample_size": {
+            "description": "`mongodb`: documents read to find out a collection's columns (default 1000).",
+            "minimum": 0,
+            "type": "integer"
+          },
           "snapshot_isolation_enabled": {
             "description": "`sqlserver`: read under `SNAPSHOT` isolation when the database allows it (default `true`).",
             "type": "boolean"
@@ -505,7 +526,7 @@
             "type": "boolean"
           },
           "type": {
-            "description": "`hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver` or `kafka` (need `connection_url`).",
+            "description": "`hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` (need `connection_url`).",
             "type": "string"
           },
           "uri": {

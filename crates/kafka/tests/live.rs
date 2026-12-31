@@ -7,6 +7,9 @@
 //! ARNEB_TEST_KAFKA_URL=kafka://127.0.0.1:9094 cargo test -p arneb-kafka --test live
 //! ```
 //!
+//! The tests of schemas also need `docker compose up -d --wait schema-registry`
+//! and `ARNEB_TEST_SCHEMA_REGISTRY_URL=http://127.0.0.1:8085`.
+//!
 //! The SASL listeners are expected on the next two ports. Every test creates
 //! topics of its own.
 
@@ -626,4 +629,289 @@ async fn tls_levels() {
     plain.ssl_mode = SslMode::Require;
     assert!(KafkaCatalog::connect("k", plain).await.is_err());
     std::fs::remove_file(ca_file).unwrap();
+}
+
+/// The schema registry, as a producer uses it.
+struct Schemas {
+    url: String,
+    http: reqwest::Client,
+}
+
+impl Schemas {
+    /// Registers a schema and returns its ID.
+    async fn register(&self, subject: &str, body: serde_json::Value) -> i32 {
+        let answer = self
+            .http
+            .post(format!("{}/subjects/{subject}/versions", self.url))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = answer.status();
+        let answer: serde_json::Value = answer.json().await.unwrap();
+        assert!(status.is_success(), "{answer}");
+        answer["id"].as_i64().unwrap() as i32
+    }
+
+    async fn avro(&self, subject: &str, schema: &serde_json::Value) -> i32 {
+        let body = serde_json::json!({"schema": schema.to_string()});
+        self.register(subject, body).await
+    }
+}
+
+/// A message as a serializer writes it: the schema's ID, then the value.
+fn framed(id: i32, body: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0];
+    bytes.extend(id.to_be_bytes());
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn avro(id: i32, schema: &serde_json::Value, value: apache_avro::types::Value) -> Vec<u8> {
+    let schema = apache_avro::Schema::parse(schema.clone()).unwrap();
+    let body = apache_avro::writer::datum::GenericDatumWriter::builder(&schema)
+        .build()
+        .and_then(|w| w.write_value_to_vec(value))
+        .unwrap();
+    framed(id, &body)
+}
+
+macro_rules! require_registry {
+    () => {
+        match std::env::var("ARNEB_TEST_SCHEMA_REGISTRY_URL") {
+            Ok(url) => (
+                require_kafka!(),
+                Schemas {
+                    url,
+                    http: reqwest::Client::new(),
+                },
+            ),
+            Err(_) => {
+                eprintln!("ARNEB_TEST_SCHEMA_REGISTRY_URL not set; skipping");
+                return;
+            }
+        }
+    };
+}
+
+async fn with_registry(url: &str, schemas: &Schemas) -> Engine {
+    let mut config = KafkaConfig::new(url);
+    config.schema_registry_url = Some(schemas.url.clone());
+    Engine::with(config).await
+}
+
+#[tokio::test]
+async fn avro_fields_are_columns() {
+    use apache_avro::types::Value as V;
+    let (url, schemas) = require_registry!();
+    let mut p = Producer::connect(&url).await;
+    let topic = unique("avro");
+    p.create(&topic, 1, &[]).await;
+
+    let key = serde_json::json!({"type": "record", "name": "K", "fields": [
+        {"name": "id", "type": "long"}, {"name": "region", "type": "string"}]});
+    let v1 = serde_json::json!({"type": "record", "name": "Order", "fields": [
+        {"name": "id", "type": "int"},
+        {"name": "note", "type": "string"},
+        {"name": "price", "type":
+            {"type": "bytes", "logicalType": "decimal", "precision": 9, "scale": 2}},
+        {"name": "at", "type": {"type": "long", "logicalType": "timestamp-millis"}},
+        {"name": "tags", "type": {"type": "array", "items": "string"}},
+        {"name": "to", "type": ["null", {"type": "record", "name": "To", "fields": [
+            {"name": "city", "type": "string"}, {"name": "zip", "type": ["null", "int"]}]}]},
+        {"name": "counts", "type": {"type": "map", "values": "long"}}]});
+    let mut v2 = v1.clone();
+    // `id` is wider, `note` is gone and `paid` is new.
+    v2["fields"][0]["type"] = "long".into();
+    v2["fields"][1] = serde_json::json!({"name": "paid", "type": "boolean", "default": false});
+
+    let k = schemas.avro(&format!("{topic}-key"), &key).await;
+    let one = schemas.avro(&format!("{topic}-value"), &v1).await;
+    let two = schemas.avro(&format!("{topic}-value"), &v2).await;
+    assert_ne!(one, two);
+
+    let record = |fields: Vec<(&str, V)>| {
+        V::Record(fields.into_iter().map(|(n, v)| (n.into(), v)).collect())
+    };
+    let some = |v| V::Union(1, Box::new(v));
+    let rest = |city: Option<&str>| {
+        vec![
+            (
+                "price",
+                V::Decimal(apache_avro::Decimal::new([0x30, 0x39]).unwrap()),
+            ),
+            ("at", V::TimestampMillis(DAY)),
+            (
+                "tags",
+                V::Array(vec![V::String("a".into()), V::String("b".into())]),
+            ),
+            (
+                "to",
+                match city {
+                    Some(city) => some(record(vec![
+                        ("city", V::String(city.into())),
+                        ("zip", some(V::Int(100))),
+                    ])),
+                    None => V::Union(0, Box::new(V::Null)),
+                },
+            ),
+            ("counts", V::Map([("x".to_string(), V::Long(5))].into())),
+        ]
+    };
+    let mut old = vec![("id", V::Int(1)), ("note", V::String("hi".into()))];
+    old.extend(rest(Some("Taipei")));
+    let mut new = vec![("id", V::Long(1 << 40)), ("paid", V::Boolean(true))];
+    new.extend(rest(None));
+    let key_of = |id| {
+        avro(
+            k,
+            &key,
+            record(vec![
+                ("id", V::Long(id)),
+                ("region", V::String("tw".into())),
+            ]),
+        )
+    };
+    let send = |key: Vec<u8>, value: Option<Vec<u8>>| {
+        let mut m = message(DAY, None, value.as_deref());
+        m.key = Some(key.into());
+        m
+    };
+    p.send(
+        &topic,
+        0,
+        &[
+            send(key_of(10), Some(avro(one, &v1, record(old)))),
+            send(key_of(20), Some(avro(two, &v2, record(new)))),
+            // A tombstone, and a message that is no Avro.
+            send(key_of(30), None),
+            send(key_of(40), Some(b"plain text".to_vec())),
+        ],
+    )
+    .await;
+
+    let e = with_registry(&url, &schemas).await;
+    let columns: Vec<_> = e
+        .table(&topic)
+        .await
+        .schema()
+        .into_iter()
+        .skip(9)
+        .map(|c| c.name)
+        .collect();
+    assert_eq!(
+        columns,
+        ["id", "paid", "price", "at", "tags", "to", "counts", "_key_id", "region"]
+    );
+    assert_eq!(
+        e.run(&format!(
+            "SELECT id, paid, price, at, tags, \"to\", counts, _key_id, region, \
+                    _message_corrupt, _key_corrupt \
+             FROM \"{topic}\" ORDER BY _partition_offset"
+        ))
+        .await,
+        [
+            "1|false|123.45|2026-12-01T00:00:00Z|[a, b]|{city: Taipei, zip: 100}|{x: 5}|10|tw|false|false",
+            "1099511627776|true|123.45|2026-12-01T00:00:00Z|[a, b]|NULL|{x: 5}|20|tw|false|false",
+            "NULL|NULL|NULL|NULL|NULL|NULL|NULL|30|tw|false|false",
+            "NULL|NULL|NULL|NULL|NULL|NULL|NULL|40|tw|true|false",
+        ]
+    );
+    // Filters and aggregates on them, and access to what is nested.
+    assert_eq!(
+        e.run(&format!(
+            "SELECT t.\"to\".city, sum(t.price) FROM \"{topic}\" t \
+             WHERE t.id < 100 GROUP BY 1"
+        ))
+        .await,
+        ["Taipei|123.45"]
+    );
+    assert_eq!(
+        e.run(&format!(
+            "SELECT _message FROM \"{topic}\" WHERE _message_corrupt"
+        ))
+        .await,
+        ["plain text"]
+    );
+
+    // Without a registry the columns are those of any topic.
+    let plain = Engine::new(&url).await;
+    assert_eq!(plain.table(&topic).await.schema().len(), 9);
+
+    // A message with an ID that the registry does not know.
+    p.send(&topic, 0, &[send(key_of(50), Some(framed(i32::MAX, b"x")))])
+        .await;
+    let error = e
+        .try_run(&format!("SELECT id FROM \"{topic}\""))
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("offset 4") && error.contains("2147483647"),
+        "{error}"
+    );
+    assert_eq!(
+        e.run(&format!("SELECT count(*), max(_key_id) FROM \"{topic}\""))
+            .await,
+        ["5|50"]
+    );
+}
+
+#[tokio::test]
+async fn schemas_that_use_others_and_json() {
+    use apache_avro::types::Value as V;
+    let (url, schemas) = require_registry!();
+    let mut p = Producer::connect(&url).await;
+    let topic = unique("references");
+    p.create(&topic, 1, &[]).await;
+    let kind = serde_json::json!({"type": "enum", "name": "ns.Kind", "symbols": ["A", "B"]});
+    schemas.avro(&format!("{topic}-kind"), &kind).await;
+    let schema = serde_json::json!({"type": "record", "name": "ns.E", "fields": [
+        {"name": "kind", "type": "ns.Kind"}]});
+    let id = schemas
+        .register(
+            &format!("{topic}-value"),
+            serde_json::json!({"schema": schema.to_string(), "references": [
+                {"name": "ns.Kind", "subject": format!("{topic}-kind"), "version": 1}]}),
+        )
+        .await;
+    let key = schemas
+        .avro(&format!("{topic}-key"), &serde_json::json!("string"))
+        .await;
+    let mut m = message(DAY, None, Some(&framed(id, &[2])));
+    m.key = Some(avro(key, &serde_json::json!("string"), V::String("k".into())).into());
+    p.send(&topic, 0, &[m]).await;
+
+    let json = unique("json");
+    p.create(&json, 1, &[]).await;
+    let id = schemas
+        .register(
+            &format!("{json}-value"),
+            serde_json::json!({"schemaType": "JSON", "schema": "{\"type\": \"object\"}"}),
+        )
+        .await;
+    let body = br#"{"a": 1}"#;
+    p.send(
+        &json,
+        0,
+        &[
+            message(DAY, None, Some(&framed(id, body))),
+            message(DAY, None, Some(body)),
+        ],
+    )
+    .await;
+
+    let e = with_registry(&url, &schemas).await;
+    assert_eq!(
+        e.run(&format!("SELECT kind, _key_value FROM \"{topic}\""))
+            .await,
+        ["B|k"]
+    );
+    assert_eq!(
+        e.run(&format!(
+            "SELECT json_extract_scalar(_message, '$.a'), _message_corrupt, _message_length \
+             FROM \"{json}\" ORDER BY _partition_offset"
+        ))
+        .await,
+        ["1|false|13", "1|false|8"]
+    );
 }

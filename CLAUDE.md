@@ -66,6 +66,8 @@ docker compose up -d sqlserver                              # SQL Server 2022 (a
 docker compose run --rm sqlserver-tpch-seed                 # TPC-H dims into sqlserver.tpch_mixed
 cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-sqlserver.toml  # hive facts + sqlserver dims (queries-mixed-sqlserver/)
 docker compose up -d --wait kafka                           # Kafka 4.4 on :9094 (SASL :9095, SASL+TLS :9096) for the kafka connector
+docker compose up -d --wait schema-registry                 # Confluent schema registry on :8085 for its Avro topics
+docker compose up -d --wait mongodb                         # MongoDB 8.0 on :27018 (arneb / arneb-dev), empty, for the mongodb connector
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
 docker compose down                                         # tear down
 ```
@@ -238,7 +240,15 @@ crates/
 │                  # Trino's `_message`, `_partition_offset`, ... columns. Own client over the
 │                  # message encodings of `kafka-protocol` (client.rs); offset ranges are fixed
 │                  # at planning and carried in the plan (split.rs); committed messages only
-│                  # (records.rs). Live tests need ARNEB_TEST_KAFKA_URL (docker compose up -d kafka).
+│                  # (records.rs). With a schema registry (registry.rs), Avro fields are columns:
+│                  # own decoder (avro.rs), the latest schemas travel in the plan (decode.rs).
+│                  # Live tests need ARNEB_TEST_KAFKA_URL and ARNEB_TEST_SCHEMA_REGISTRY_URL
+│                  # (docker compose up -d kafka schema-registry).
+├── mongodb/       # Read-only MongoDB catalog (`type = "mongodb"`): columns from a sample of the
+│                  # documents or from Trino's `_schema` collection (schema.rs), a value that
+│                  # does not fit is an error (decode.rs), filters as query documents that may
+│                  # match too much but never too little (query.rs), `_id` ranges as partitions
+│                  # (catalog.rs). Live tests need ARNEB_TEST_MONGODB_URL.
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.

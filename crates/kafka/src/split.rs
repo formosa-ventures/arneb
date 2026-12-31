@@ -6,6 +6,8 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::decode::Schemas;
+
 /// `TableScan.properties` key holding the JSON-encoded [`ReadPlan`].
 const READ_PLAN_PROPERTY: &str = "kafka.read_plan";
 
@@ -31,6 +33,9 @@ pub(crate) struct ReadPlan {
     /// Tells a topic from one created later under the same name. Nil on
     /// brokers older than Kafka 2.8, which have no topic IDs.
     pub(crate) topic_id: Uuid,
+    /// The schemas its messages are read with, if there is a registry.
+    #[serde(default, skip_serializing_if = "Schemas::is_empty")]
+    pub(crate) schemas: Schemas,
     /// The ranges of each scan partition; at least one scan partition.
     pub(crate) splits: Vec<Vec<OffsetRange>>,
 }
@@ -140,6 +145,7 @@ mod tests {
         let plan = ReadPlan {
             topic: "a.b-c".into(),
             topic_id: Uuid::from_u128(7),
+            schemas: Schemas::default(),
             splits: vec![vec![range(0, 1, 2)], vec![]],
         };
         let mut props = HashMap::new();

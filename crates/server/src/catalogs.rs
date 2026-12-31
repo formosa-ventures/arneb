@@ -600,6 +600,7 @@ impl LiveCatalogs {
             "clickhouse" => build_clickhouse(spec).await,
             "sqlserver" => build_sqlserver(spec).await,
             "kafka" => build_kafka(spec).await,
+            "mongodb" => build_mongodb(spec).await,
             other => Err(CatalogBuildError::Invalid(format!(
                 "unsupported catalog type '{other}'"
             ))),
@@ -1310,6 +1311,35 @@ async fn build_clickhouse(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogB
     })
 }
 
+/// MongoDB. A bad config is `Invalid`; a failed connection `Unreachable`
+/// (the connector's errors never carry the password).
+async fn build_mongodb(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
+    let config = spec
+        .mongodb_config()
+        .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
+    let target = config.display_target();
+    let catalog = arneb_mongodb::MongodbCatalog::connect(&spec.name, config)
+        .await
+        .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+    let c = catalog.config();
+    tracing::info!(
+        catalog = %spec.name,
+        target = %target,
+        max_connections = c.max_connections,
+        connect_timeout_secs = c.connect_timeout_secs,
+        split_min_rows = c.split_min_rows,
+        max_splits = c.max_splits,
+        domain_compaction_threshold = c.domain_compaction_threshold,
+        schema_sample_size = c.schema_sample_size,
+        "connected to mongodb"
+    );
+    let connector = Arc::new(catalog.connector_factory());
+    Ok(BuiltCatalog {
+        provider: Arc::new(catalog),
+        connector,
+    })
+}
+
 /// Kafka. A bad config is `Invalid`; a failed connection `Unreachable`
 /// (the connector's errors never carry the password).
 async fn build_kafka(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
@@ -1384,7 +1414,7 @@ pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 /// Checks a runtime catalog spec (D6): the name is 1–63 characters of
 /// `[a-z0-9_]` starting with a letter and not reserved; the type is `hive`
 /// (with `metastore_uri`), `iceberg` (with a valid `uri`), `postgresql`, `mysql`,
-/// `clickhouse`, `sqlserver` or `kafka` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
+/// `clickhouse`, `sqlserver`, `kafka` or `mongodb` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
 /// the name: an update or drop of an existing catalog uses
 /// [`validate_spec_fields`], since config-seeded catalogs (such as
 /// `pg-prod`) were never held to the name rule.
@@ -1444,6 +1474,12 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
                 .validate_url()
                 .map_err(|e| format!("catalog '{name}': {e}"))?;
         }
+        "mongodb" => {
+            let mongo = spec.mongodb_config().map_err(|e| e.to_string())?;
+            mongo
+                .validate()
+                .map_err(|e| format!("catalog '{name}': {e}"))?;
+        }
         "sqlserver" => {
             let ms = spec.sqlserver_config().map_err(|e| e.to_string())?;
             ms.validate_url()
@@ -1452,7 +1488,7 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
         other => {
             return Err(format!(
                 "unsupported catalog type '{other}' (expected hive, iceberg, postgresql, mysql, \
-                 clickhouse, sqlserver or kafka)"
+                 clickhouse, sqlserver, kafka or mongodb)"
             ))
         }
     }
@@ -1907,7 +1943,7 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 }
 
 /// Whether a catalog of `catalog_type` accepts `url` as its
-/// `connection_url`. A `mysql`, `clickhouse`, `sqlserver` or `kafka` URL that validates carries no
+/// `connection_url`. A `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` URL that validates carries no
 /// password (the connector refuses one); any other type is read as
 /// PostgreSQL's.
 fn url_validates(catalog_type: &str, url: &str) -> bool {
@@ -1917,6 +1953,9 @@ fn url_validates(catalog_type: &str, url: &str) -> bool {
             .validate_url()
             .is_ok(),
         "kafka" => arneb_kafka::KafkaConfig::new(url).validate_url().is_ok(),
+        "mongodb" => arneb_mongodb::MongodbConfig::new(url)
+            .validate_url()
+            .is_ok(),
         "sqlserver" => arneb_sqlserver::SqlServerConfig::new(url)
             .validate_url()
             .is_ok(),
@@ -1929,13 +1968,14 @@ fn url_validates(catalog_type: &str, url: &str) -> bool {
 /// The scheme prefix a refused URL of `catalog_type` keeps when redacted:
 /// `mysql://` (any case) for a `mysql` catalog, `http://` or `https://` for a
 /// `clickhouse` one, `sqlserver://` for a `sqlserver` one,
-/// `kafka://` for a `kafka` one, `postgresql://` or `postgres://` otherwise.
+/// `kafka://` for a `kafka` one, `mongodb://` or `mongodb+srv://` for a `mongodb` one, `postgresql://` or `postgres://` otherwise.
 fn scheme_len(catalog_type: &str, url: &str) -> Option<usize> {
     let schemes: &[&str] = match catalog_type {
         "mysql" => &["mysql://"],
         "clickhouse" => &["http://", "https://"],
         "sqlserver" => &["sqlserver://"],
         "kafka" => &["kafka://"],
+        "mongodb" => &["mongodb://", "mongodb+srv://"],
         _ => return pg_scheme_len(url),
     };
     schemes
@@ -3600,6 +3640,48 @@ mod tests {
         assert!(validate_spec(&no_url)
             .unwrap_err()
             .contains("requires connection_url"));
+    }
+
+    /// A `mongodb` spec: options in the URL, but no credentials.
+    #[test]
+    fn mongodb_specs_validate_and_redact() {
+        let with = |url: &str| {
+            spec(serde_json::json!({
+                "name": "app", "type": "mongodb", "connection_url": url,
+                "user": "app", "password": "hunter2"
+            }))
+        };
+        for url in [
+            "mongodb://a:27017,b:27017/?replicaSet=rs0&tls=true",
+            "mongodb+srv://cluster.example.net/?authMechanism=SCRAM-SHA-256",
+        ] {
+            let ok = with(url);
+            assert_eq!(validate_spec(&ok), Ok(()), "{url}");
+            let shown = redacted_spec(&ok);
+            assert_eq!(shown["connection_url"], url);
+            assert_eq!(shown["password"], REDACTED);
+            assert_eq!(secret_fields(&ok), vec!["password"]);
+            assert!(!same_destination(&ok, &with("mongodb://evil:27017")));
+        }
+        for (url, wanted) in [
+            (
+                "mongodb://app:hunter2@a:27017",
+                format!("mongodb://{REDACTED}"),
+            ),
+            (
+                "mongodb+srv://app:hunter2@a",
+                format!("mongodb+srv://{REDACTED}"),
+            ),
+            (
+                "mongodb://a/?tlsCertificateKeyFilePassword=hunter2",
+                format!("mongodb://{REDACTED}"),
+            ),
+        ] {
+            let s = with(url);
+            let e = validate_spec(&s).unwrap_err();
+            assert!(!e.contains("hunter2"), "{e}");
+            assert_eq!(redacted_spec(&s)["connection_url"], wanted);
+        }
     }
 
     /// A `kafka` spec: several servers, and no credentials in the URL.

@@ -795,6 +795,8 @@ export interface components {
             password?: string;
             /** @description `kafka`: how `user` authenticates: `PLAIN`, `SCRAM-SHA-256` or `SCRAM-SHA-512`. */
             sasl_mechanism?: string;
+            /** @description `mongodb`: documents read to find out a collection's columns (default 1000). */
+            schema_sample_size?: number;
             /** @description `sqlserver`: read under `SNAPSHOT` isolation when the database allows it (default `true`). */
             snapshot_isolation_enabled?: boolean;
             split_min_rows?: number;
@@ -804,7 +806,7 @@ export interface components {
             ssl_root_cert?: string;
             storage?: Record<string, never>;
             topn_pushdown_enabled?: boolean;
-            /** @description `hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver` or `kafka` (need `connection_url`). */
+            /** @description `hive` (needs `metastore_uri`), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` (need `connection_url`). */
             type: string;
             /** @description `iceberg`: base URL of the REST catalog, without `/v1`. */
             uri?: string;

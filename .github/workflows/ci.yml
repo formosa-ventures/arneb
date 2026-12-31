@@ -126,6 +126,12 @@ jobs:
         run: |
           docker compose up -d --wait kafka
           echo "ARNEB_TEST_KAFKA_URL=kafka://127.0.0.1:9094" >> "$GITHUB_ENV"
+      # The same for the MongoDB connector, whose tests write their own
+      # collections.
+      - name: Start MongoDB
+        run: |
+          docker compose up -d --wait mongodb
+          echo "ARNEB_TEST_MONGODB_URL=mongodb://127.0.0.1:27018" >> "$GITHUB_ENV"
       - run: cargo nextest run
       - run: cargo test --doc
 

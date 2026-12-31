@@ -20,6 +20,7 @@
 #   docker compose up -d sqlserver          # SQL Server for the sqlserver connector
 #   docker compose run --rm sqlserver-tpch-seed # TPC-H dimensions into sqlserver.tpch_mixed
 #   docker compose up -d kafka              # Kafka for the kafka connector
+#   docker compose up -d mongodb            # MongoDB for the mongodb connector
 #   docker compose down                     # tear down (keeps seeded data)
 #   docker compose down -v                  # tear down AND delete seeded data
 #
@@ -541,6 +542,25 @@ services:
       interval: 3s
       timeout: 3s
       retries: 40
+      start_period: 30s
+
+  # MongoDB for Arneb's `mongodb` catalog (crates/mongodb). It starts empty and
+  # keeps nothing: the connector's live tests write the collections they read.
+  # DEV ONLY: the password is public.
+  mongodb:
+    image: mongo:8.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: arneb
+      MONGO_INITDB_ROOT_PASSWORD: arneb-dev
+    ports:
+      - "127.0.0.1:${MONGODB_HOST_PORT:-27018}:27017"
+    healthcheck:
+      # While the image creates the user, the server listens on localhost
+      # only: ask at the container's own address.
+      test: ["CMD-SHELL", "mongosh --quiet --host $$(hostname) -u arneb -p arneb-dev --eval 'db.runCommand({ping: 1}).ok' | grep -q 1"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
       start_period: 30s
 
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:

@@ -68,7 +68,8 @@ cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-sql
 docker compose up -d --wait kafka                           # Kafka 4.4 on :9094 (SASL :9095, SASL+TLS :9096) for the kafka connector
 docker compose up -d --wait schema-registry                 # Confluent schema registry on :8085 for its Avro topics
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
-docker compose down                                         # tear down
+docker compose --profile '*' down                           # tear down (a plain `down` leaves servers with a profile, such as mysql, running)
+./scripts/test-connector.sh mysql                           # a connector's live tests: starts its server, runs them, removes it (--keep to leave it up)
 ```
 
 ### Build artifact housekeeping

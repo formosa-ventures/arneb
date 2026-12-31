@@ -21,7 +21,9 @@ use arneb_common::error::ConnectorError;
 use arneb_common::types::ColumnInfo;
 
 use crate::datasource::HivePartition;
-use crate::metastore::{extract_table_stats, hive_column, HiveTableMeta, Metastore};
+use crate::metastore::{
+    extract_table_stats, hive_column, partition_column, HiveTableMeta, Metastore,
+};
 
 /// Thin wrapper around the Volo-based `hive_metastore` Thrift client.
 ///
@@ -255,8 +257,11 @@ impl HmsClient {
             .map(|(key, value): (FastStr, FastStr)| (key.to_string(), value.to_string()))
             .collect();
         let (row_count, size_bytes) = extract_table_stats(&parameters);
-        let partition_columns =
-            convert_field_schemas(&hms_table.partition_keys.unwrap_or_default(), db, table);
+        let partition_columns = if arneb_iceberg::is_iceberg_table(&parameters) {
+            Vec::new()
+        } else {
+            partition_keys(&hms_table.partition_keys.unwrap_or_default())?
+        };
 
         Ok(HiveTableMeta {
             db_name,
@@ -438,46 +443,41 @@ impl Metastore for HmsClient {
     }
 }
 
-/// Convert HMS-typed column stats into Arneb's connector-neutral
-/// [`ColumnStatistics`]. Only NDV (`num_d_vs`) and null count are
-/// extracted; min/max are deferred (would require ScalarValue
-/// construction for each Hive type).
+/// HMS reports a null count but no row count in the column statistics.
+/// Only a count of zero determines the fraction without a denominator.
 fn convert_column_stats(data: &ColumnStatisticsData) -> ColumnStatistics {
+    use ColumnStatisticsData::*;
+
     let (ndv, null_count) = match data {
-        ColumnStatisticsData::BooleanStats(s) => (Some(2u64), Some(s.num_nulls as u64)),
-        ColumnStatisticsData::LongStats(s) => {
-            (Some(s.num_d_vs.max(0) as u64), Some(s.num_nulls as u64))
-        }
-        ColumnStatisticsData::DoubleStats(s) => {
-            (Some(s.num_d_vs.max(0) as u64), Some(s.num_nulls as u64))
-        }
-        ColumnStatisticsData::StringStats(s) => {
-            (Some(s.num_d_vs.max(0) as u64), Some(s.num_nulls as u64))
-        }
-        ColumnStatisticsData::BinaryStats(s) => (None, Some(s.num_nulls as u64)),
-        ColumnStatisticsData::DecimalStats(s) => {
-            (Some(s.num_d_vs.max(0) as u64), Some(s.num_nulls as u64))
-        }
-        ColumnStatisticsData::DateStats(s) => {
-            (Some(s.num_d_vs.max(0) as u64), Some(s.num_nulls as u64))
-        }
-        ColumnStatisticsData::TimestampStats(s) => {
-            (Some(s.num_d_vs.max(0) as u64), Some(s.num_nulls as u64))
-        }
+        BooleanStats(s) => (Some(2), s.num_nulls),
+        BinaryStats(s) => (None, s.num_nulls),
+        LongStats(s) => (Some(s.num_d_vs), s.num_nulls),
+        DoubleStats(s) => (Some(s.num_d_vs), s.num_nulls),
+        StringStats(s) => (Some(s.num_d_vs), s.num_nulls),
+        DecimalStats(s) => (Some(s.num_d_vs), s.num_nulls),
+        DateStats(s) => (Some(s.num_d_vs), s.num_nulls),
+        TimestampStats(s) => (Some(s.num_d_vs), s.num_nulls),
     };
+
     ColumnStatistics {
-        ndv,
-        null_fraction: null_count.map(|n: u64| {
-            // We don't know total row count here; the cost model can
-            // recompute null_fraction from null_count if needed. Store
-            // raw null_count via `null_fraction` is wrong; leave None
-            // for now (cost model defaults to 0.05).
-            let _ = n;
-            0.0
-        }),
-        min_value: None,
-        max_value: None,
+        ndv: ndv.map(|count: i64| count.max(0) as u64),
+        null_fraction: (null_count == 0).then_some(0.0),
+        ..Default::default()
     }
+}
+
+fn partition_keys(
+    fields: &[hive_metastore::FieldSchema],
+) -> Result<Vec<ColumnInfo>, ConnectorError> {
+    fields
+        .iter()
+        .map(|field: &hive_metastore::FieldSchema| {
+            partition_column(
+                field.name.as_deref().unwrap_or_default().to_owned(),
+                field.r#type.as_deref().unwrap_or_default(),
+            )
+        })
+        .collect()
 }
 
 /// Convert a list of HMS `FieldSchema` to Arneb `ColumnInfo`.
@@ -591,6 +591,39 @@ mod tests {
     use arneb_common::types::DataType;
     use arneb_connectors::storage::StorageRegistry;
     use std::sync::Arc;
+
+    #[test]
+    fn null_count_without_row_count_does_not_imply_zero_fraction() {
+        for (num_nulls, expected) in [(0, Some(0.0)), (7, None)] {
+            let data = ColumnStatisticsData::LongStats(hive_metastore::LongColumnStatsData {
+                num_nulls,
+                num_d_vs: 12,
+                ..Default::default()
+            });
+
+            let stats = convert_column_stats(&data);
+            assert_eq!(stats.ndv, Some(12));
+            assert_eq!(stats.null_fraction, expected);
+        }
+    }
+
+    #[test]
+    fn partition_keys_preserve_every_position() {
+        let key = |name: &str, ty: &str| hive_metastore::FieldSchema {
+            name: Some(name.to_owned().into()),
+            r#type: Some(ty.to_owned().into()),
+            comment: None,
+        };
+
+        assert!(partition_keys(&[key("p", "unknown")]).is_err());
+        assert!(partition_keys(&[key("p", "int"), key("day", "unknown")]).is_err());
+        assert_eq!(
+            partition_keys(&[key("p", "int"), key("day", "date")])
+                .unwrap()
+                .len(),
+            2
+        );
+    }
 
     /// However HMS normalized the requested name (`HR`, `"hr "`,
     /// `@hive#hr`), the schema is served and checked under the name HMS

@@ -1,16 +1,16 @@
 //! Hive data source and connector factory.
 //!
 //! [`HiveDataSource`] reads the Parquet or ORC data files of a Hive table
-//! from an object store location (as discovered from Hive Metastore
-//! metadata) and implements the [`DataSource`] trait for the execution
-//! engine. The file format is taken from the table's HMS storage
+//! from an object store location (as discovered through HMS or AWS
+//! Glue) and implements the [`DataSource`] trait for the execution
+//! engine. The file format is taken from the table's storage
 //! descriptor (see [`HiveFileFormat`]); everything else — file listing,
 //! partition values, splits, projection — is shared by both formats.
 //!
 //! [`HiveConnectorFactory`] creates [`HiveDataSource`] instances from the
 //! scan's properties: an unpartitioned table lists the files at its
 //! location; a partitioned table lists the files of each partition
-//! registered in HMS, at that partition's own location.
+//! registered in the metastore, at that partition's own location.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -46,17 +46,15 @@ use crate::orc;
 pub mod props {
     /// Object-store URI of the table's data directory.
     pub const LOCATION: &str = "location";
-    /// HMS storage descriptor input format class.
+    /// Hive storage descriptor input format class.
     pub const INPUT_FORMAT: &str = "input_format";
-    /// HMS storage descriptor SerDe class.
+    /// Hive storage descriptor SerDe class.
     pub const SERDE_LIB: &str = "serde_lib";
     /// Number of partition key columns; they are the last columns of the
     /// table schema.
     pub const PARTITION_COLUMNS: &str = "partition_columns";
-    /// The partitions registered in HMS, as a JSON array of
-    /// [`HivePartition`](super::HivePartition). Absent on a partitioned
-    /// table built without HMS, whose scan then discovers partitions from
-    /// `key=value` directories under the table location.
+    /// Registered partitions encoded by [`super::encode_partitions`].
+    /// Absence permits directory discovery. An empty array means no partitions.
     pub const PARTITIONS: &str = "partitions";
     /// `"true"` for Hive ACID (transactional) tables.
     pub const TRANSACTIONAL: &str = "transactional";
@@ -75,7 +73,7 @@ pub enum HiveFileFormat {
 }
 
 impl HiveFileFormat {
-    /// Detect the format from the HMS input format and SerDe classes.
+    /// Detect the format from the Hive input format and SerDe classes.
     /// Tables without either (e.g. registered by hand in tests) are read as
     /// Parquet; any other format (text, Avro, RCFile, ...) is rejected.
     pub fn detect(input_format: &str, serde_lib: &str) -> Result<Self, ConnectorError> {
@@ -102,6 +100,20 @@ pub struct HivePartition {
     /// recorded none, in which case Hive's default layout under the table
     /// location applies.
     pub location: String,
+}
+
+impl HivePartition {
+    /// Check positional keys both at catalog lookup and when reading a worker plan.
+    pub(crate) fn validate_key_count(&self, expected: usize) -> Result<(), ConnectorError> {
+        if self.values.len() != expected {
+            return Err(ConnectorError::ReadError(format!(
+                "Hive partition has {} values but the table has {expected} partition columns",
+                self.values.len()
+            )));
+        }
+
+        Ok(())
+    }
 }
 
 /// Encode partitions for the [`props::PARTITIONS`] scan property.
@@ -137,10 +149,10 @@ struct HiveFile {
 /// partition `i` reads one split of one file.
 ///
 /// The schema is the table's data columns followed by its partition
-/// columns, whose values come from each file's HMS partition (or, without
-/// HMS partitions, from the `key=value` directories it lives under).
+/// columns, whose values come from each file's registered partition or,
+/// without registered partitions, from the `key=value` directories it lives under.
 pub struct HiveDataSource {
-    /// Column schema from HMS metadata: data columns, then partition columns.
+    /// Column schema from the metastore: data columns, then partition columns.
     column_schema: Vec<ColumnInfo>,
     /// Number of trailing partition columns in `column_schema`.
     partition_column_count: usize,
@@ -160,7 +172,7 @@ impl HiveDataSource {
     /// Create an unpartitioned Parquet data source with a pre-listed file set.
     ///
     /// - `store`: the object store for the table location.
-    /// - `column_schema`: column metadata from HMS.
+    /// - `column_schema`: column metadata from the metastore.
     /// - `file_paths`: pre-listed Parquet files.
     pub fn new(
         store: Arc<dyn ObjectStore>,
@@ -221,7 +233,7 @@ impl HiveDataSource {
     /// `partition_column_count` partition columns. Fails on Hive ACID
     /// directory layouts (`base_N` / `delta_N_M`). For a partitioned table,
     /// files not under a directory for every partition column are skipped,
-    /// as Trino ignores them. Partitioned tables from HMS use
+    /// as Trino ignores them. Tables with registered partitions use
     /// [`open_partitions`](Self::open_partitions) instead.
     pub async fn open(
         store: Arc<dyn ObjectStore>,
@@ -271,14 +283,8 @@ impl HiveDataSource {
             .map_err(|e| ConnectorError::ReadError(e.to_string()))?;
         let mut files = Vec::new();
         for partition in partitions {
-            if partition.values.len() != partition_columns.len() {
-                return Err(ConnectorError::ReadError(format!(
-                    "Hive partition {:?} has {} values but the table has {} partition columns",
-                    partition.values,
-                    partition.values.len(),
-                    partition_columns.len()
-                )));
-            }
+            partition.validate_key_count(partition_columns.len())?;
+
             let location = if partition.location.is_empty() {
                 default_partition_location(table_location, partition_columns, &partition.values)
             } else {
@@ -765,7 +771,7 @@ fn column_info_to_arrow_schema(columns: &[ColumnInfo]) -> Arc<arrow::datatypes::
 
 /// Connector factory for Hive tables.
 ///
-/// Creates [`HiveDataSource`] instances from the HMS `location` that
+/// Creates [`HiveDataSource`] instances from the metastore `location` that
 /// `HiveTableProvider::properties()` attaches to each `TableScan` (and that
 /// travels to workers with the serialized plan), listing the data files at
 /// that location. The storage format, partitioning and ACID flag come from
@@ -838,7 +844,7 @@ impl ConnectorFactory for HiveConnectorFactory {
         let store = self.storage_registry.get_store(&uri)?;
         let prefix = uri.object_path();
 
-        // A partitioned table from HMS reads its registered partitions.
+        // Use registered partitions when supplied, including an empty list.
         if partition_column_count > 0 {
             if let Some(json) = properties.get(props::PARTITIONS) {
                 let partitions = decode_partitions(json)?;

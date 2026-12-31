@@ -16,9 +16,10 @@ use crate::value::Value;
 /// The largest schema read, counting a type again wherever it is used: types
 /// that use each other twice grow without limit.
 const MAX_NODES: usize = 20_000;
-/// The deepest nesting of types, and of what is skipped in a message.
+/// The deepest nesting of types that have a column.
 const MAX_DEPTH: usize = 100;
-/// Most items without any bytes that one array may have.
+/// Most items without any bytes that one array may have, and most steps
+/// without any when passing over a value.
 const MAX_EMPTY_ITEMS: u64 = 1 << 20;
 
 /// A type in a schema. Named types are in [`Schema::names`].
@@ -299,6 +300,8 @@ enum Shape {
     Plain,
     /// Time of day as text, written in this unit.
     Time(TimeUnit),
+    /// Text that is 16 bytes in Avro.
+    Uuid,
     List(Box<Shape>),
     Map(Box<Shape>),
     Struct(Vec<Target>),
@@ -395,7 +398,7 @@ impl<'a> Mapper<'a> {
                 Logical::Decimal { precision, scale } => {
                     plain(DataType::Decimal128 { precision, scale })
                 }
-                Logical::Uuid => plain(DataType::Utf8),
+                Logical::Uuid => Ok(Some((DataType::Utf8, Shape::Uuid))),
                 Logical::Date => plain(DataType::Date32),
                 Logical::Time(unit) => Ok(Some((DataType::Utf8, Shape::Time(unit)))),
                 Logical::Timestamp { unit, instant } => plain(DataType::Timestamp {
@@ -608,7 +611,6 @@ impl Plan {
         let mut reader = Reader {
             bytes,
             schema: &self.writer,
-            depth: 0,
         };
         let value = reader.read(&self.step)?;
         if !reader.bytes.is_empty() {
@@ -712,6 +714,7 @@ fn step(
             _ => return mismatch(),
         })
     };
+    let is_text = matches!(shape, Shape::Plain | Shape::Uuid);
     match (plain, logical, target) {
         (Type::Null, ..) => Ok(Step::Null),
         (Type::Union(branches), ..) => Ok(Step::Union(
@@ -755,9 +758,9 @@ fn step(
         (Type::Float, _, T::Float32) => Ok(Step::Float { double: false }),
         (Type::Float, _, T::Float64) => Ok(Step::Float { double: true }),
         (Type::Double, _, T::Float64) => Ok(Step::Double),
-        (Type::String, _, T::Utf8) if *shape == Shape::Plain => Ok(Step::Text),
-        (Type::Bytes, None, T::Utf8) if *shape == Shape::Plain => bytes(Bytes::Text),
-        (_, Some(Logical::Uuid), T::Utf8) if *shape == Shape::Plain => bytes(Bytes::Uuid),
+        (Type::String, _, T::Utf8) if is_text => Ok(Step::Text),
+        (Type::Bytes, None, T::Utf8) if is_text => bytes(Bytes::Text),
+        (_, Some(Logical::Uuid), T::Utf8) if is_text => bytes(Bytes::Uuid),
         (
             _,
             Some(Logical::Decimal { precision, scale }),
@@ -845,6 +848,9 @@ fn default_value(json: &Json, target: &DataType, shape: &Shape) -> Option<Value<
         (T::Float64, _) => Value::Double(json.as_f64()?),
         (T::Decimal128 { precision, .. }, _) => Value::Decimal(decimal(&bytes()?, *precision)?),
         (T::Utf8, Shape::Time(unit)) => Value::Text(time_of_day(json.as_i64()?, *unit)?.into()),
+        (T::Utf8, Shape::Uuid) => {
+            Value::Text(uuid::Uuid::from_slice(&bytes()?).ok()?.to_string().into())
+        }
         (T::Utf8, _) => Value::Text(Cow::Owned(json.as_str()?.to_string())),
         (T::Binary, _) => Value::Bytes(Cow::Owned(bytes()?)),
         (T::List(item), Shape::List(shape)) => Value::List(
@@ -910,7 +916,6 @@ struct Reader<'a> {
     /// What is left of the message.
     bytes: &'a [u8],
     schema: &'a Schema,
-    depth: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -953,6 +958,16 @@ impl<'a> Reader<'a> {
         of.get(index).ok_or(Failure::Corrupt)
     }
 
+    /// How many items the next block has; the last one has none.
+    fn block(&mut self) -> Result<u64, Failure> {
+        let count = self.long()?;
+        if count < 0 {
+            // The size of the block in bytes, for those who skip it.
+            self.long()?;
+        }
+        Ok(count.unsigned_abs())
+    }
+
     /// Runs `item` for each item of an array or map.
     fn blocks(
         &mut self,
@@ -960,15 +975,11 @@ impl<'a> Reader<'a> {
     ) -> Result<(), Failure> {
         let mut empty = 0;
         loop {
-            let count = self.long()?;
+            let count = self.block()?;
             if count == 0 {
                 return Ok(());
             }
-            if count < 0 {
-                // The size of the block in bytes, for those who skip it.
-                self.long()?;
-            }
-            for _ in 0..count.unsigned_abs() {
+            for _ in 0..count {
                 let before = self.bytes.len();
                 item(self)?;
                 if self.bytes.len() == before {
@@ -1066,39 +1077,73 @@ impl<'a> Reader<'a> {
         self.take(N)?.try_into().map_err(|_| Failure::Corrupt)
     }
 
+    /// Passes over a value. A type that contains itself can be nested as
+    /// deep as the message is long, so this does not call itself.
     fn skip(&mut self, data_type: &'a Type) -> Result<(), Failure> {
-        self.depth += 1;
-        if self.depth > MAX_DEPTH {
-            return Err(Failure::Corrupt);
+        /// What is left to pass over.
+        enum Left<'a> {
+            One(&'a Type),
+            Fields(std::slice::Iter<'a, Field>),
+            /// This many items of a block, then more blocks.
+            Items(u64, &'a Type, bool),
         }
-        match data_type {
-            Type::Null => {}
-            Type::Boolean => drop(self.take(1)?),
-            Type::Int | Type::Long => drop(self.long()?),
-            Type::Float => drop(self.take(4)?),
-            Type::Double => drop(self.take(8)?),
-            Type::Bytes | Type::String => drop(self.counted()?),
-            Type::Array(item) => self.blocks(|r| r.skip(item))?,
-            Type::Map(value) => self.blocks(|r| {
-                r.counted()?;
-                r.skip(value)
-            })?,
-            Type::Union(branches) => {
-                let branch = self.index(branches)?;
-                self.skip(branch)?;
-            }
-            Type::Named(name) => match self.schema.named(name) {
-                Named::Enum(_) => drop(self.int()?),
-                Named::Fixed(size) => drop(self.take(*size)?),
-                Named::Record { fields, .. } => {
-                    for field in fields {
-                        self.skip(&field.data_type)?;
+        let mut stack = vec![Left::One(data_type)];
+        // Steps since the last byte. A record of itself, which no message can
+        // hold, has no end.
+        let mut idle = 0;
+        while let Some(left) = stack.pop() {
+            let before = self.bytes.len();
+            let data_type = match left {
+                Left::One(data_type) => data_type,
+                Left::Fields(mut fields) => match fields.next() {
+                    Some(field) => {
+                        stack.push(Left::Fields(fields));
+                        &field.data_type
                     }
+                    None => continue,
+                },
+                Left::Items(0, item, map) => {
+                    match self.block()? {
+                        0 => {}
+                        count => stack.push(Left::Items(count, item, map)),
+                    }
+                    idle = 0;
+                    continue;
                 }
-            },
-            Type::Logical(_, plain) => self.skip(plain)?,
+                Left::Items(count, item, map) => {
+                    stack.push(Left::Items(count - 1, item, map));
+                    if map {
+                        self.counted()?;
+                    }
+                    item
+                }
+            };
+            match data_type {
+                Type::Null => {}
+                Type::Boolean => drop(self.take(1)?),
+                Type::Int | Type::Long => drop(self.long()?),
+                Type::Float => drop(self.take(4)?),
+                Type::Double => drop(self.take(8)?),
+                Type::Bytes | Type::String => drop(self.counted()?),
+                Type::Array(item) => stack.push(Left::Items(0, item, false)),
+                Type::Map(value) => stack.push(Left::Items(0, value, true)),
+                Type::Union(branches) => stack.push(Left::One(self.index(branches)?)),
+                Type::Named(name) => match self.schema.named(name) {
+                    Named::Enum(_) => drop(self.int()?),
+                    Named::Fixed(size) => drop(self.take(*size)?),
+                    Named::Record { fields, .. } => stack.push(Left::Fields(fields.iter())),
+                },
+                Type::Logical(_, plain) => stack.push(Left::One(plain)),
+            }
+            idle = if self.bytes.len() == before {
+                idle + 1
+            } else {
+                0
+            };
+            if idle > MAX_EMPTY_ITEMS {
+                return Err(Failure::Corrupt);
+            }
         }
-        self.depth -= 1;
         Ok(())
     }
 }
@@ -1397,6 +1442,38 @@ mod tests {
         );
     }
 
+    /// Bytes are text with one character for each in a default, also those of
+    /// a UUID or a decimal.
+    #[test]
+    fn defaults_of_logical_types() {
+        let old = record_of(r#"{"name": "a", "type": "int"}"#);
+        let new = |size: usize| {
+            record_of(&format!(
+                r#"{{"name": "id", "default": "K\u00ad763\u00fd\u00ffNN\u009f\u000f\u00b5\u00c0m\u00b9\u0086",
+                    "type": {{"type": "fixed", "name": "U", "size": {size}, "logicalType": "uuid"}}}},
+                   {{"name": "text", "default": "4bad3736-33fd-ff4e-4e9f-0fb5c06db986",
+                    "type": {{"type": "string", "logicalType": "uuid"}}}},
+                   {{"name": "n", "default": "\u00ff\u0085", "type":
+                    {{"type": "bytes", "logicalType": "decimal", "precision": 5, "scale": 2}}}},
+                   {{"name": "at", "default": 1000,
+                    "type": {{"type": "int", "logicalType": "time-millis"}}}}"#
+            ))
+        };
+        let id = text("4bad3736-33fd-ff4e-4e9f-0fb5c06db986");
+        assert_eq!(
+            plan(&old, &new(16)).unwrap().decode(&[2]),
+            Ok(vec![
+                id.clone(),
+                id,
+                Value::Decimal(-123),
+                text("00:00:01.000")
+            ])
+        );
+        // Not a UUID with another size, so its bytes.
+        let plan = plan(&old, &new(15)).unwrap();
+        assert!(matches!(plan.decode(&[2]).unwrap()[0], Value::Bytes(_)));
+    }
+
     #[test]
     fn schemas_that_do_not_fit_are_refused() {
         let a = record_of(r#"{"name": "a", "type": "int"}"#);
@@ -1462,8 +1539,64 @@ mod tests {
         let bytes = encode_value(&schema, node(inner, 2));
         let plan = plan(&schema, &schema).unwrap();
         assert_eq!(plan.decode(&bytes), Ok(vec![Value::Int(2)]));
-        // Nested without end.
+        // As deep as the message is long.
+        let nested = |depth: usize| {
+            let mut bytes = vec![2; depth];
+            bytes.push(0);
+            bytes.extend(vec![6; depth + 1]);
+            bytes
+        };
+        for depth in [50, 51, 100_000] {
+            assert_eq!(plan.decode(&nested(depth)), Ok(vec![Value::Int(3)]));
+        }
         assert_eq!(plan.decode(&[2; 10_000]), Err(Failure::Corrupt));
+        // Nothing can hold itself without a way to end.
+        let endless = record_of(r#"{"name": "x", "type": "a.R"}, {"name": "v", "type": "int"}"#);
+        let plan = super::tests::plan(&endless, &endless).unwrap();
+        assert_eq!(plan.decode(&[6]), Err(Failure::Corrupt));
+    }
+
+    /// Everything that is written but has no column.
+    #[test]
+    fn values_without_a_column_are_passed_over() {
+        let fields = r#"{"name": "l", "type": {"type": "array", "items": {"type": "map", "values": "string"}}},
+            {"name": "n", "type": {"type": "array", "items": "null"}},
+            {"name": "u", "type": ["null", {"type": "record", "name": "S", "fields": [
+                {"name": "e", "type": {"type": "enum", "name": "E", "symbols": ["A"]}},
+                {"name": "f", "type": {"type": "fixed", "name": "F", "size": 3}},
+                {"name": "d", "type": {"type": "int", "logicalType": "date"}},
+                {"name": "x", "type": "double"}, {"name": "y", "type": "float"},
+                {"name": "b", "type": "boolean"}]}]}"#;
+        let last = r#"{"name": "v", "type": "int"}"#;
+        let writer = record_of(&format!("{fields}, {last}"));
+        let text = || Written::String("t".into());
+        let map =
+            |keys: &[&str]| Written::Map(keys.iter().map(|k| (k.to_string(), text())).collect());
+        let inner = Written::Record(vec![
+            ("e".into(), Written::Enum(0, "A".into())),
+            ("f".into(), Written::Fixed(3, vec![1, 2, 3])),
+            ("d".into(), Written::Date(5)),
+            ("x".into(), Written::Double(1.0)),
+            ("y".into(), Written::Float(1.0)),
+            ("b".into(), Written::Boolean(true)),
+        ]);
+        let bytes = encode(
+            &writer,
+            vec![
+                (
+                    "l",
+                    Written::Array(vec![map(&["a", "b"]), map(&[]), map(&["c"])]),
+                ),
+                ("n", Written::Array(vec![Written::Null; 1000])),
+                ("u", Written::Union(1, Box::new(inner))),
+                ("v", Written::Int(9)),
+            ],
+        );
+        let plan = plan(&writer, &record_of(last)).unwrap();
+        assert_eq!(plan.decode(&bytes), Ok(vec![Value::Int(9)]));
+        for end in 0..bytes.len() {
+            assert_eq!(plan.decode(&bytes[..end]), Err(Failure::Corrupt), "{end}");
+        }
     }
 
     #[test]

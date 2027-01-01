@@ -1,0 +1,67 @@
+{
+  "partitionToWriteStats" : {
+    "region=c" : [ {
+      "fileId" : "a9dca733-e4d6-4bb7-b62f-01be4727d1bf-0",
+      "path" : "region=c/a9dca733-e4d6-4bb7-b62f-01be4727d1bf-0_0-97-202_20270101033914855.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 3161,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "region=c",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3161,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 99
+      }
+    } ],
+    "region=a/b é" : [ {
+      "fileId" : "668e7a20-24c7-4a0e-84ab-df77df156006-0",
+      "path" : "region=a/b é/668e7a20-24c7-4a0e-84ab-df77df156006-0_1-97-203_20270101033914855.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 3235,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "region=a/b é",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3235,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 99
+      }
+    } ]
+  },
+  "compacted" : false,
+  "extraMetadata" : {
+    "schema" : "{\"type\":\"record\",\"name\":\"t_slashes_record\",\"namespace\":\"hoodie.t_slashes\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"region\",\"type\":[\"null\",\"string\"],\"default\":null}]}"
+  },
+  "operationType" : "INSERT"
+}

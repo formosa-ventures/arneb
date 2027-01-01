@@ -13,8 +13,10 @@
 //! A join's equi-key produces a DF id when:
 //! - `join_type == Inner` (LEFT/RIGHT/FULL OUTER and AntiJoin produce
 //!   incompatible build-side semantics)
-//! - the equi-key is `Column(L) = Column(R)` (no expressions on either
-//!   side)
+//! - the equi-key is `Column(L) = Column(R)`, where either side may be cast
+//!   to another integer or decimal type that holds all its values
+//!   ([`join_key_column`]); no other expressions. The join writes the keys in
+//!   the probe column's type before it publishes them
 //! - the LEFT (probe) child's column at index `L` traces back through
 //!   pass-through operators (Filter / Sort / Limit / no-op Projection)
 //!   to a `TableScan` — required because the consumer annotation lives
@@ -38,11 +40,12 @@
 //!   fragmenter / column-pruning pass when it preserves annotations.
 
 use arneb_common::error::PlanError;
+use arneb_common::types::ColumnInfo;
 use arneb_sql_parser::ast::BinaryOp;
 use std::sync::OnceLock;
 
 use crate::analyzer::{AnalysisPass, AnalyzerContext};
-use crate::dynamic_filter::DynamicFilterIdAllocator;
+use crate::dynamic_filter::{join_key_column, DynamicFilterIdAllocator};
 use crate::plan::{
     DynamicFilterConsumer, DynamicFilterProducer, JoinCondition, LogicalPlan, PlanExpr,
 };
@@ -333,9 +336,9 @@ pub(crate) fn assign_for_join(
     condition: JoinCondition,
     alloc: &DynamicFilterIdAllocator,
 ) -> LogicalPlan {
-    let equi_pairs = extract_pure_column_equi_pairs(&condition, left.schema().len());
     let left_schema = left.schema();
     let right_schema = right.schema();
+    let equi_pairs = extract_key_column_pairs(&condition, &left_schema, &right_schema);
 
     let mut producers = Vec::new();
     let mut new_left = left;
@@ -366,7 +369,6 @@ pub(crate) fn assign_for_join(
         }
     }
 
-    let _ = left_schema; // suppress unused if no equi_pairs
     LogicalPlan::Join {
         left: Box::new(new_left),
         right: Box::new(right),
@@ -383,17 +385,11 @@ fn assign_for_semi_join(
     right_key: PlanExpr,
     alloc: &DynamicFilterIdAllocator,
 ) -> LogicalPlan {
-    let (
-        PlanExpr::Column {
-            index: left_idx, ..
-        },
-        PlanExpr::Column {
-            index: right_idx,
-            name,
-            ..
-        },
-    ) = (&left_key, &right_key)
-    else {
+    let right_schema = right.schema();
+    let (Some(left_idx), Some(right_idx)) = (
+        join_key_column(&left_key, &left.schema()),
+        join_key_column(&right_key, &right_schema),
+    ) else {
         return LogicalPlan::SemiJoin {
             left: Box::new(left),
             right: Box::new(right),
@@ -404,7 +400,10 @@ fn assign_for_semi_join(
             probe_side_filter_ids: Vec::new(),
         };
     };
-    let (left_idx, right_idx, name) = (*left_idx, *right_idx, name.clone());
+    let name = right_schema
+        .get(right_idx)
+        .map(|c| c.name.clone())
+        .unwrap_or_else(|| format!("col_{right_idx}"));
 
     let id = alloc.allocate();
     let (new_left, producers) = match tag_consumer(left, left_idx, id, name.clone()) {
@@ -683,24 +682,32 @@ fn mark_probe_side(plan: &mut LogicalPlan, id: arneb_common::DynamicFilterId) {
 }
 
 // ---------------------------------------------------------------------------
-// Equi-key extraction (Column = Column only)
+// Equi-key extraction
 // ---------------------------------------------------------------------------
 
 /// Returns `(left_idx, right_idx_in_right_schema)` pairs for every
-/// `Column(L) = Column(R)` conjunct in the join condition.
-fn extract_pure_column_equi_pairs(
+/// conjunct of the join condition that compares two columns, each possibly
+/// behind a cast that keeps its values ([`join_key_column`]).
+fn extract_key_column_pairs(
     condition: &JoinCondition,
-    left_col_count: usize,
+    left_schema: &[ColumnInfo],
+    right_schema: &[ColumnInfo],
 ) -> Vec<(usize, usize)> {
     let JoinCondition::On(expr) = condition else {
         return Vec::new();
     };
+    let joined = [left_schema, right_schema].concat();
     let mut out = Vec::new();
-    collect(expr, left_col_count, &mut out);
+    collect(expr, &joined, left_schema.len(), &mut out);
     out
 }
 
-fn collect(expr: &PlanExpr, left_col_count: usize, out: &mut Vec<(usize, usize)>) {
+fn collect(
+    expr: &PlanExpr,
+    joined: &[ColumnInfo],
+    left_col_count: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
     match expr {
         PlanExpr::BinaryOp {
             left,
@@ -708,8 +715,8 @@ fn collect(expr: &PlanExpr, left_col_count: usize, out: &mut Vec<(usize, usize)>
             right,
             ..
         } => {
-            collect(left, left_col_count, out);
-            collect(right, left_col_count, out);
+            collect(left, joined, left_col_count, out);
+            collect(right, joined, left_col_count, out);
         }
         PlanExpr::BinaryOp {
             left,
@@ -717,13 +724,14 @@ fn collect(expr: &PlanExpr, left_col_count: usize, out: &mut Vec<(usize, usize)>
             right,
             ..
         } => {
-            if let (PlanExpr::Column { index: l, .. }, PlanExpr::Column { index: r, .. }) =
-                (left.as_ref(), right.as_ref())
-            {
-                if *l < left_col_count && *r >= left_col_count {
-                    out.push((*l, *r - left_col_count));
-                } else if *r < left_col_count && *l >= left_col_count {
-                    out.push((*r, *l - left_col_count));
+            if let (Some(l), Some(r)) = (
+                join_key_column(left, joined),
+                join_key_column(right, joined),
+            ) {
+                if l < left_col_count && r >= left_col_count {
+                    out.push((l, r - left_col_count));
+                } else if r < left_col_count && l >= left_col_count {
+                    out.push((r, l - left_col_count));
                 }
             }
         }
@@ -738,7 +746,7 @@ fn collect(expr: &PlanExpr, left_col_count: usize, out: &mut Vec<(usize, usize)>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arneb_common::types::{ColumnInfo, DataType, TableReference};
+    use arneb_common::types::{DataType, TableReference};
     use arneb_sql_parser::ast;
 
     fn col(name: &str) -> ColumnInfo {
@@ -811,6 +819,69 @@ mod tests {
                 consumers
             }
             other => panic!("unexpected plan in scan_consumers: {other:?}"),
+        }
+    }
+
+    /// Keys cast to a common type still filter the scan of the column under
+    /// the cast, unless the cast can change a value.
+    #[test]
+    fn keys_cast_to_a_type_that_holds_them_get_a_filter() {
+        let cast = |index, name: &str, data_type| PlanExpr::Cast {
+            expr: Box::new(col_expr(index, name)),
+            data_type,
+            span: None,
+        };
+        let decimal = DataType::Decimal128 {
+            precision: 21,
+            scale: 2,
+        };
+        for (data_type, filters) in [(decimal, 1), (DataType::Float64, 0)] {
+            let on = PlanExpr::BinaryOp {
+                left: Box::new(cast(3, "id", data_type.clone())),
+                op: BinaryOp::Eq,
+                right: Box::new(cast(1, "fk", data_type.clone())),
+                span: None,
+            };
+            let plan = rewrite(
+                join(
+                    scan("fact", vec!["a", "fk"]),
+                    scan("dim", vec!["x", "id"]),
+                    ast::JoinType::Inner,
+                    JoinCondition::On(on),
+                ),
+                &DynamicFilterIdAllocator::new(),
+            );
+            assert_eq!(producers(&plan).len(), filters, "{data_type}");
+            assert_eq!(scan_consumers(&plan, "dim").len(), 0);
+            let consumers = scan_consumers(&plan, "fact");
+            assert_eq!(consumers.len(), filters, "{data_type}");
+            for (producer, consumer) in producers(&plan).iter().zip(consumers) {
+                assert_eq!((producer.build_index, producer.probe_index), (1, 1));
+                assert_eq!((consumer.id, consumer.column_index), (producer.id, 1));
+            }
+
+            let semi = rewrite(
+                LogicalPlan::SemiJoin {
+                    left: Box::new(scan("fact", vec!["a", "fk"])),
+                    right: Box::new(scan("dim", vec!["id"])),
+                    left_key: cast(1, "fk", data_type.clone()),
+                    right_key: cast(0, "id", data_type),
+                    residual: None,
+                    dynamic_filter_ids: Vec::new(),
+                    probe_side_filter_ids: Vec::new(),
+                },
+                &DynamicFilterIdAllocator::new(),
+            );
+            let LogicalPlan::SemiJoin {
+                left,
+                dynamic_filter_ids,
+                ..
+            } = semi
+            else {
+                panic!("still a semi join");
+            };
+            assert_eq!(dynamic_filter_ids.len(), filters);
+            assert_eq!(scan_consumers(&left, "fact").len(), filters);
         }
     }
 

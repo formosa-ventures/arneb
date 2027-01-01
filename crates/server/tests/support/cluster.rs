@@ -138,6 +138,15 @@ impl Cluster {
         NODES[1..].iter().map(|name| self.log(name).len()).collect()
     }
 
+    /// What the workers logged since `mark`.
+    #[allow(dead_code)] // not every test binary reads the logs
+    pub fn worker_logs_since(&self, mark: &[usize]) -> String {
+        let workers = NODES[1..].iter().zip(mark);
+        let logs = workers.map(|(worker, from)| super::strip_ansi(&self.log(worker)[*from..]));
+        logs.collect()
+    }
+
+    #[allow(dead_code)]
     /// The numbers of the stages that the workers were given since `mark`.
     pub fn stages_since(&self, mark: &[usize]) -> BTreeSet<u32> {
         let mut stages = BTreeSet::new();

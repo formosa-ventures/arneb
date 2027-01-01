@@ -16,6 +16,7 @@
 
 use std::sync::Arc;
 
+use arneb_common::types::ColumnInfo;
 use arneb_common::{bloom_dynamic_filter_enabled, BloomFilter, Domain, DynamicFilterId};
 use async_trait::async_trait;
 use std::fmt::Debug;
@@ -138,6 +139,20 @@ pub fn build_partition_domain_for_column(arr: &arrow::array::ArrayRef) -> Domain
     }
 }
 
+/// `domain` of a build-side key as a filter on the probe-side column the
+/// join compares with it. Each side is a schema and a column of it. The two
+/// columns can differ in type when the join casts its keys.
+pub(crate) fn domain_for_probe_column(
+    domain: Domain,
+    (build_schema, build_index): (&[ColumnInfo], usize),
+    (probe_schema, probe_index): (&[ColumnInfo], usize),
+) -> Domain {
+    match (build_schema.get(build_index), probe_schema.get(probe_index)) {
+        (Some(build), Some(probe)) => domain.for_column(&build.data_type, &probe.data_type),
+        _ => Domain::All,
+    }
+}
+
 /// Build a [`Domain`] for a probe-side (reverse-direction) filter from one
 /// partition's probe keys.
 ///
@@ -189,6 +204,19 @@ fn build_bloom_domain_for_column(arr: &arrow::array::ArrayRef) -> Domain {
                 if !a.is_null(i) {
                     bloom.insert(&ScalarValue::Date32(a.value(i)));
                 }
+            }
+        }
+        ArrowDataType::Decimal128(precision, scale) => {
+            for value in arr
+                .as_primitive::<arrow::datatypes::Decimal128Type>()
+                .iter()
+                .flatten()
+            {
+                bloom.insert(&ScalarValue::Decimal128 {
+                    value,
+                    precision: *precision,
+                    scale: *scale,
+                });
             }
         }
         _ => return Domain::All,

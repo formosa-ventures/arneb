@@ -203,6 +203,9 @@ build keys to the scan, and they become part of the remote `WHERE`:
 - more values are compacted to `"col" BETWEEN min AND max`, which keeps the
   SQL small (it is repeated once per split) at the cost of returning extra
   rows;
+- keys are integers, decimals or dates. The two sides may differ in type, such as
+  `bigint` and `numeric(12,2)`, if the type they are compared in holds every value
+  of both. Decimal keys make a filter up to 20,000 different values;
 - a filter that cannot be translated, or one that arrives too late, is not
   sent.
 

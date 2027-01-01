@@ -1188,74 +1188,44 @@ impl ExecutionPlan for SemiJoinExec {
         // `distinct_scalar_values` bailed at cap=1M. Allow a 1.5× margin
         // for duplicate-key collapsing (real distinct count usually
         // smaller than row count).
-        let right_key_type = if let PlanExpr::Column { index, .. } = &self.right_key {
-            self.right
-                .schema()
-                .get(*index)
-                .map(|c| arrow::datatypes::DataType::from(c.data_type.clone()))
-        } else {
-            None
-        };
+        let right_schema = self.right.schema();
+        let right_key_type = arneb_planner::join_key_column(&self.right_key, &right_schema)
+            .and_then(|_| arneb_planner::analyzer::plan_expr_type(&self.right_key, &right_schema))
+            .map(arrow::datatypes::DataType::from);
         let df_eligible_by_rows = right_key_type
             .as_ref()
             .and_then(crate::hash_join::dynamic_filter_cap)
             .is_some_and(|cap| total_right_rows <= cap.saturating_mul(3) / 2);
-        if !self.anti && !right_batches.is_empty() && df_eligible_by_rows {
-            if let (PlanExpr::Column { .. }, PlanExpr::Column { .. }) =
-                (&self.left_key, &self.right_key)
-            {
-                let arrays: Result<Vec<_>, _> = right_batches
-                    .iter()
-                    .map(|b| expression::evaluate(&self.right_key, b, None))
-                    .collect();
-                if let Ok(arrays) = arrays {
-                    let refs: Vec<&dyn arrow::array::Array> =
-                        arrays.iter().map(|a| a.as_ref()).collect();
-                    if let Ok(concat) = arrow::compute::concat(&refs) {
-                        if let Some(cap) = crate::hash_join::dynamic_filter_cap(concat.data_type())
-                        {
-                            if let Some(values) =
-                                crate::hash_join::distinct_scalar_values(&concat, cap)
-                            {
-                                if !values.is_empty() {
-                                    let literals: Vec<PlanExpr> = values
-                                        .into_iter()
-                                        .map(|v| PlanExpr::Literal {
-                                            value: v,
-                                            span: None,
-                                        })
-                                        .collect();
-                                    // Provenance-targeted injection: push the
-                                    // build-key `IN (...)` at every probe-side
-                                    // column join-equal to `left_key`
-                                    // (`df_targets`), by index descent, never
-                                    // by name. Replaces the prior direct-key +
-                                    // right-key "dual" name injections.
-                                    let left_schema = self.left.schema();
-                                    for &target_idx in &self.df_targets {
-                                        let name = left_schema
-                                            .get(target_idx)
-                                            .map(|c| c.name.clone())
-                                            .unwrap_or_default();
-                                        self.left.inject_dynamic_filter(
-                                            PlanExpr::InList {
-                                                expr: Box::new(PlanExpr::Column {
-                                                    index: target_idx,
-                                                    name,
-                                                    span: None,
-                                                }),
-                                                list: literals.clone(),
-                                                negated: false,
-                                                span: None,
-                                            },
-                                            target_idx,
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+        if !self.anti
+            && !right_batches.is_empty()
+            && !self.df_targets.is_empty()
+            && df_eligible_by_rows
+        {
+            let arrays: Result<Vec<_>, _> = right_batches
+                .iter()
+                .map(|b| expression::evaluate(&self.right_key, b, None))
+                .collect();
+            let concat = arrays.ok().and_then(|arrays| {
+                let refs: Vec<&dyn arrow::array::Array> =
+                    arrays.iter().map(|a| a.as_ref()).collect();
+                arrow::compute::concat(&refs).ok()
+            });
+            let values = concat.and_then(|keys| {
+                let cap = crate::hash_join::dynamic_filter_cap(keys.data_type())?;
+                crate::hash_join::distinct_scalar_values(&keys, cap)
+            });
+            if let Some(values) = values.filter(|values| !values.is_empty()) {
+                // Provenance-targeted injection: push the build-key
+                // `IN (...)` at every probe-side column join-equal to
+                // `left_key` (`df_targets`), by index descent, never by name.
+                // Replaces the prior direct-key + right-key "dual" name
+                // injections.
+                crate::hash_join::inject_key_values(
+                    self.left.as_ref(),
+                    &self.left.schema(),
+                    &self.df_targets,
+                    values,
+                );
             }
         }
 
@@ -1286,11 +1256,13 @@ impl ExecutionPlan for SemiJoinExec {
                         let refs: Vec<&dyn arrow::array::Array> =
                             col_arrays.iter().map(|a| a.as_ref()).collect();
                         match arrow::compute::concat(&refs) {
-                            Ok(concat) => {
+                            Ok(concat) => crate::dynamic_filter_publisher::domain_for_probe_column(
                                 crate::dynamic_filter_publisher::build_partition_domain_for_column(
                                     &concat,
-                                )
-                            }
+                                ),
+                                (&right_schema, producer.build_index),
+                                (&self.left.schema(), producer.probe_index),
+                            ),
                             // Concat failure (mismatched types — should
                             // not happen for valid plans): fall back to
                             // no-filter `All` to preserve correctness.

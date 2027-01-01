@@ -841,7 +841,7 @@ fn local_filter_matches(local: &[PlanExpr], df: &DynamicFilterDomain) -> bool {
     })
 }
 
-/// Order-independent fingerprint of an integer or date key set: the count
+/// Order-independent fingerprint of an integer, decimal or date key set: the count
 /// and the wrapping sum of a 64-bit mix of each key. `None` for any other
 /// value type.
 fn key_set_fingerprint<'a>(values: impl Iterator<Item = &'a ScalarValue>) -> Option<(usize, u64)> {
@@ -852,6 +852,10 @@ fn key_set_fingerprint<'a>(values: impl Iterator<Item = &'a ScalarValue>) -> Opt
             ScalarValue::Int32(v) => (1u64, *v as i64),
             ScalarValue::Int64(v) => (2, *v),
             ScalarValue::Date32(v) => (3, *v as i64),
+            // Keys of one column share their scale, so it need not count.
+            ScalarValue::Decimal128 { value, .. } => {
+                (4, (*value as i64) ^ ((*value >> 64) as i64).rotate_left(32))
+            }
             _ => return None,
         };
         // splitmix64 finaliser, so sums of different sets rarely collide.
@@ -1011,6 +1015,11 @@ fn domain_mask(
                 .as_primitive::<arrow::datatypes::Date32Type>()
                 .iter()
                 .map(|v| Some(v.is_some_and(|x| bloom.contains_date32(x))))
+                .collect(),
+            A::Decimal128(p, s) => column
+                .as_primitive::<arrow::datatypes::Decimal128Type>()
+                .iter()
+                .map(|v| Some(v.is_some_and(|x| bloom.contains_decimal128(x, *p, *s))))
                 .collect(),
             _ => return None,
         };

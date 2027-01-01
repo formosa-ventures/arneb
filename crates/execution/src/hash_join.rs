@@ -959,6 +959,10 @@ fn int_value(col: &TypedCol<'_>, row: usize) -> Option<i64> {
 ///   handles `orders` (1.5M raw → ~650K post-filter on Q03) and
 ///   `lineitem` keys.
 /// - `Int32`/`Date32` (smaller dimensions, dates): 200K is plenty.
+/// - `Decimal128`: 20K, the limit at which the coordinator stops merging
+///   values. With 200K, q05, q07 and q18 over Oracle dimensions at SF1 took
+///   longer: looking up each row in a large set of 128-bit keys cost more
+///   than the rows it dropped.
 ///
 /// `Utf8` is intentionally absent — string equality through HashSet
 /// is fine at eval time, but collecting distinct strings has higher
@@ -967,6 +971,7 @@ pub(crate) fn dynamic_filter_cap(dt: &ArrowDataType) -> Option<usize> {
     match dt {
         ArrowDataType::Int64 => Some(1_000_000),
         ArrowDataType::Int32 | ArrowDataType::Date32 => Some(200_000),
+        ArrowDataType::Decimal128(_, _) => Some(arneb_common::DEFAULT_MAX_DISTINCT_VALUES),
         _ => None,
     }
 }
@@ -1012,14 +1017,6 @@ fn inject_inlist_dynamic_filters(
             // right via `handle_empty_right_partition`. Skip.
             continue;
         }
-        let literals: Vec<PlanExpr> = values
-            .into_iter()
-            .map(|v| PlanExpr::Literal {
-                value: v,
-                span: None,
-            })
-            .collect();
-
         // Inject the build-key `IN (...)` filter at every probe-side column
         // join-EQUAL to this key — its equivalence class within the probe
         // subtree (`HashJoinExec::df_targets[i]`, computed at plan time via
@@ -1032,25 +1029,49 @@ fn inject_inlist_dynamic_filters(
         // still collapses the probe build. This replaces the prior two
         // name-based injections (direct key + right-key "dual" sibling).
         let targets = df_targets.get(i).map(Vec::as_slice).unwrap_or(&[]);
-        for &target_idx in targets {
-            let name = left_schema
-                .get(target_idx)
-                .map(|c| c.name.clone())
-                .unwrap_or_default();
-            left.inject_dynamic_filter(
-                PlanExpr::InList {
-                    expr: Box::new(PlanExpr::Column {
-                        index: target_idx,
-                        name,
-                        span: None,
-                    }),
-                    list: literals.clone(),
-                    negated: false,
-                    span: None,
-                },
-                target_idx,
-            );
+        inject_key_values(left, left_schema, targets, values);
+    }
+}
+
+/// Injects `column IN (values)` into `left` at each of `targets`, columns of
+/// `left` that the join compares with the keys `values` by value. The keys
+/// are written in each column's own type, which can differ from theirs; a
+/// column whose type cannot express them gets no filter.
+pub(crate) fn inject_key_values(
+    left: &dyn ExecutionPlan,
+    left_schema: &[ColumnInfo],
+    targets: &[usize],
+    values: Vec<arneb_common::types::ScalarValue>,
+) {
+    for &target_idx in targets {
+        let Some(column) = left_schema.get(target_idx) else {
+            continue;
+        };
+        let Some(values) = arneb_common::key_values_for_column(values.clone(), &column.data_type)
+        else {
+            continue;
+        };
+        if values.is_empty() {
+            // No key fits the column, so no row matches; as for an empty
+            // build side, the scan is left alone.
+            continue;
         }
+        left.inject_dynamic_filter(
+            PlanExpr::InList {
+                expr: Box::new(PlanExpr::Column {
+                    index: target_idx,
+                    name: column.name.clone(),
+                    span: None,
+                }),
+                list: values
+                    .into_iter()
+                    .map(|value| PlanExpr::Literal { value, span: None })
+                    .collect(),
+                negated: false,
+                span: None,
+            },
+            target_idx,
+        );
     }
 }
 
@@ -1105,6 +1126,13 @@ pub(crate) enum DfDistinctCollector {
         cap: usize,
         bloom: Option<arneb_common::BloomFilter>,
     },
+    Decimal128 {
+        set: crate::fast_hash::FastHashSet<i128>,
+        precision: u8,
+        scale: i8,
+        cap: usize,
+        bloom: Option<arneb_common::BloomFilter>,
+    },
     /// Set grew past `cap` and bloom DF is enabled.
     Bloom(arneb_common::BloomFilter),
     /// Set grew past `cap` — DF gives up for this column.
@@ -1134,6 +1162,13 @@ impl DfDistinctCollector {
             ArrowDataType::Date32 => DfDistinctCollector::Date32 {
                 set: crate::fast_hash::FastHashSet::default(),
                 cap,
+                bloom,
+            },
+            ArrowDataType::Decimal128(precision, scale) => DfDistinctCollector::Decimal128 {
+                set: crate::fast_hash::FastHashSet::default(),
+                precision: *precision,
+                scale: *scale,
+                cap: cap.min(dynamic_filter_cap(dt).unwrap_or(cap)),
                 bloom,
             },
             _ => DfDistinctCollector::Unsupported,
@@ -1208,7 +1243,47 @@ impl DfDistinctCollector {
                     }
                 }
             }
+            DfDistinctCollector::Decimal128 {
+                set,
+                precision,
+                scale,
+                cap,
+                bloom,
+            } => {
+                let a = arr.as_primitive::<datatypes::Decimal128Type>();
+                for value in a.iter().flatten() {
+                    if let Some(bloom) = bloom.as_mut() {
+                        bloom.insert(&arneb_common::types::ScalarValue::Decimal128 {
+                            value,
+                            precision: *precision,
+                            scale: *scale,
+                        });
+                    }
+                    set.insert(value);
+                    if set.len() > *cap {
+                        *self = bloom
+                            .take()
+                            .map(DfDistinctCollector::Bloom)
+                            .unwrap_or(DfDistinctCollector::OverCap);
+                        self.accumulate(arr);
+                        return;
+                    }
+                }
+            }
             DfDistinctCollector::Bloom(bloom) => match arr.data_type() {
+                ArrowDataType::Decimal128(precision, scale) => {
+                    for value in arr
+                        .as_primitive::<datatypes::Decimal128Type>()
+                        .iter()
+                        .flatten()
+                    {
+                        bloom.insert(&arneb_common::types::ScalarValue::Decimal128 {
+                            value,
+                            precision: *precision,
+                            scale: *scale,
+                        });
+                    }
+                }
                 ArrowDataType::Int32 => {
                     let a = arr.as_primitive::<datatypes::Int32Type>();
                     for i in 0..a.len() {
@@ -1254,6 +1329,20 @@ impl DfDistinctCollector {
             ),
             DfDistinctCollector::Date32 { set, .. } => arneb_common::Domain::DistinctValues(
                 set.into_iter().map(ScalarValue::Date32).collect(),
+            ),
+            DfDistinctCollector::Decimal128 {
+                set,
+                precision,
+                scale,
+                ..
+            } => arneb_common::Domain::DistinctValues(
+                set.into_iter()
+                    .map(|value| ScalarValue::Decimal128 {
+                        value,
+                        precision,
+                        scale,
+                    })
+                    .collect(),
             ),
             DfDistinctCollector::Bloom(bloom) => arneb_common::Domain::Bloom(bloom),
             DfDistinctCollector::OverCap | DfDistinctCollector::Unsupported => {
@@ -1314,6 +1403,28 @@ pub(crate) fn distinct_scalar_values(
                 }
             }
             Some(set.into_iter().map(ScalarValue::Date32).collect())
+        }
+        ArrowDataType::Decimal128(precision, scale) => {
+            let mut set: FastHashSet<i128> = FastHashSet::default();
+            for value in arr
+                .as_primitive::<datatypes::Decimal128Type>()
+                .iter()
+                .flatten()
+            {
+                set.insert(value);
+                if set.len() > max {
+                    return None;
+                }
+            }
+            Some(
+                set.into_iter()
+                    .map(|value| ScalarValue::Decimal128 {
+                        value,
+                        precision: *precision,
+                        scale: *scale,
+                    })
+                    .collect(),
+            )
         }
         _ => None,
     }
@@ -3845,6 +3956,22 @@ impl HashJoinExec {
         self.dynamic_filter_publisher.as_ref()
     }
 
+    /// The domain `producer` publishes for the build rows `right`, in the
+    /// type of the probe column it filters.
+    fn producer_domain(
+        &self,
+        producer: &arneb_planner::DynamicFilterProducer,
+        right: &RecordBatch,
+    ) -> arneb_common::Domain {
+        crate::dynamic_filter_publisher::domain_for_probe_column(
+            crate::dynamic_filter_publisher::build_partition_domain_for_column(
+                right.column(producer.build_index),
+            ),
+            (&self.right.schema(), producer.build_index),
+            (&self.left.schema(), producer.probe_index),
+        )
+    }
+
     fn emit_cross_fragment_dfs(&self, right_combined: Option<&RecordBatch>) {
         if !self.publishes_cross_fragment_dfs() {
             return;
@@ -3861,13 +3988,7 @@ impl HashJoinExec {
                 Some(b) if b.num_rows() > 0 => self
                     .dynamic_filter_producers
                     .iter()
-                    .map(|p| {
-                        let arr = b.column(p.build_index);
-                        (
-                            p.id,
-                            crate::dynamic_filter_publisher::build_partition_domain_for_column(arr),
-                        )
-                    })
+                    .map(|p| (p.id, self.producer_domain(p, b)))
                     .collect(),
                 _ => self
                     .dynamic_filter_producers
@@ -4366,21 +4487,34 @@ impl HashJoinExec {
     /// `DynamicFilterProducer` from the Grace HJ build phase, using
     /// the same per-partition collected distinct values that the in-
     /// fragment InList path uses. Each producer's `build_index` is
-    /// looked up in `right_keys` to find the matching collector slot.
+    /// looked up in `right_keys` to find the matching collector slot. A key
+    /// that is cast has a column of its own there; its slot is the one whose
+    /// key is equal to the producer's probe column.
     fn publish_grace_cross_fragment_dfs(&self, domains_per_slot: &[arneb_common::Domain]) {
         let Some(publisher) = self.df_publisher() else {
             return;
         };
         let mut domains: Vec<(arneb_common::DynamicFilterId, arneb_common::Domain)> =
             Vec::with_capacity(self.dynamic_filter_producers.len());
+        let (left_schema, right_schema) = (self.left.schema(), self.right.schema());
         for producer in &self.dynamic_filter_producers {
-            let domain = match self
+            let slot = self
                 .right_keys
                 .iter()
                 .position(|c| *c == producer.build_index)
-                .and_then(|slot| domains_per_slot.get(slot))
+                .or_else(|| {
+                    self.df_targets
+                        .iter()
+                        .position(|targets| targets.contains(&producer.probe_index))
+                });
+            let domain = match slot
+                .and_then(|slot| Some((self.right_keys.get(slot)?, domains_per_slot.get(slot)?)))
             {
-                Some(domain) => domain.clone(),
+                Some((&key, domain)) => crate::dynamic_filter_publisher::domain_for_probe_column(
+                    domain.clone(),
+                    (&right_schema, key),
+                    (&left_schema, producer.probe_index),
+                ),
                 // Do not silently skip a producer. Publishing `All` keeps the
                 // coordinator rendezvous moving without risking false negatives.
                 None => arneb_common::Domain::All,
@@ -4466,16 +4600,14 @@ impl HashJoinExec {
             return;
         }
         for producer in &self.dynamic_filter_producers {
-            let col = right_combined.column(producer.build_index).clone();
-            let domain = crate::dynamic_filter_publisher::build_partition_domain_for_column(&col);
+            let domain = self.producer_domain(producer, right_combined);
             tracing::debug!(
                 target: arneb_common::DYNAMIC_FILTER_LOG_TARGET,
-                "broadcast publish df_id={:?} build_index={} right_cols={} build_rows={} col_len={} domain={}",
+                "broadcast publish df_id={:?} build_index={} right_cols={} build_rows={} domain={}",
                 producer.id,
                 producer.build_index,
                 right_combined.num_columns(),
                 right_combined.num_rows(),
-                col.len(),
                 domain.summary()
             );
             let id = producer.id;
@@ -4505,38 +4637,12 @@ impl HashJoinExec {
             if values.is_empty() {
                 continue;
             }
-            let literals: Vec<PlanExpr> = values
-                .into_iter()
-                .map(|v| PlanExpr::Literal {
-                    value: v,
-                    span: None,
-                })
-                .collect();
-
             // Provenance-targeted, same as `inject_inlist_dynamic_filters`:
             // inject at every probe-side column join-equal to this key
             // (`df_targets[i]`), by index descent, never by name. Subsumes the
             // prior direct-key + right-key "dual" injections.
             let targets = self.df_targets.get(i).map(Vec::as_slice).unwrap_or(&[]);
-            for &target_idx in targets {
-                let name = left_schema
-                    .get(target_idx)
-                    .map(|c| c.name.clone())
-                    .unwrap_or_default();
-                self.left.inject_dynamic_filter(
-                    PlanExpr::InList {
-                        expr: Box::new(PlanExpr::Column {
-                            index: target_idx,
-                            name,
-                            span: None,
-                        }),
-                        list: literals.clone(),
-                        negated: false,
-                        span: None,
-                    },
-                    target_idx,
-                );
-            }
+            inject_key_values(self.left.as_ref(), &left_schema, targets, values);
         }
     }
 
@@ -9103,9 +9209,23 @@ mod tests {
         let publisher = Arc::new(CapturingDynamicFilterPublisher {
             calls: Arc::clone(&calls),
         });
+        // Three columns, so that `build_index` 2 is one of them.
+        let wide_right = crate::operator::ProjectionExec {
+            input: right_source(),
+            exprs: [0, 1, 0]
+                .map(|index| PlanExpr::Column {
+                    index,
+                    name: "c".into(),
+                    span: None,
+                })
+                .to_vec(),
+            output_schema: [0, 1, 0]
+                .map(|i| right_source().schema()[i].clone())
+                .to_vec(),
+        };
         let join = HashJoinExec {
             left: left_source(),
-            right: right_source(),
+            right: Arc::new(wide_right),
             join_type: ast::JoinType::Inner,
             left_keys: vec![0, 1],
             right_keys: vec![0, 2],

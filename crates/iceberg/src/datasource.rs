@@ -34,9 +34,10 @@ use arneb_execution::{DataSource, ScanContext};
 use arneb_planner::PlanExpr;
 
 use crate::catalog::{METADATA_LOCATION_PARAM, SCHEMA_ID_PROP, SNAPSHOT_ID_PROP};
+use crate::defaults::{find_part, initial_default};
 use crate::deletes::{drop_deleted, DeleteReader};
 use crate::manifest::ManifestFile;
-use crate::metadata::{field_id, with_field_id, MappedField, TableMetadata};
+use crate::metadata::{field_id, with_field_id, IcebergField, MappedField, TableMetadata};
 use crate::metadata_tables::{MetadataTable, METADATA_TABLE_PROP};
 use crate::planning::SnapshotFiles;
 use crate::prune::manifest_ruled_out;
@@ -302,14 +303,26 @@ impl FileColumnMap {
         })
     }
 
-    /// How to read the column at `root` as the nested type `table`, whose
-    /// parts are matched by field ID.
-    fn nested(&self, root: usize, table: &ArrowDataType) -> Result<ValueSource, String> {
+    /// How to read the column at `root` as `column` of the table, whose type
+    /// is `table`. The parts are matched by field ID.
+    fn nested(
+        &self,
+        root: usize,
+        table: &ArrowDataType,
+        column: Option<&IcebergField>,
+    ) -> Result<ValueSource, String> {
         let find = |file: &Fields, wanted: &Field| {
             let id = field_id(wanted)?;
             file.iter().position(|f| field_id(f) == Some(id))
         };
-        ValueSource::new(self.fields[root].data_type(), table, &find)
+        let missing = |wanted: &Field| {
+            let part = column
+                .zip(field_id(wanted))
+                .and_then(|(column, id)| find_part(&column.field_type, id));
+            part.map_or(Ok(None), initial_default)
+        };
+        ValueSource::new(self.fields[root].data_type(), table, &find)?
+            .with_defaults(table, &missing)
     }
 }
 
@@ -425,29 +438,40 @@ impl DataSource for IcebergDataSource {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        let source_of = |root: Option<usize>| match root {
-            Some(root) => ColumnSource::File(roots.binary_search(&root).unwrap_or_default()),
-            None => ColumnSource::Null,
+        let source_of = |id: i32| -> Result<ColumnSource, ExecutionError> {
+            if let Some(root) = fmap.root_by_field.get(&id) {
+                let at = roots.binary_search(root).unwrap_or_default();
+                return Ok(ColumnSource::File(at));
+            }
+            let field = self.metadata.all_fields.get(&id);
+            let default = field.map_or(Ok(None), initial_default);
+            let default = default.map_err(ExecutionError::InvalidOperation)?;
+            Ok(default.map_or(ColumnSource::Null, ColumnSource::Constant))
         };
         let sources: Vec<ColumnSource> = projection
             .iter()
-            .map(|&i| match (source_of(file_root_of(i)), &self.nested[i]) {
-                (ColumnSource::File(at), Some(table)) => {
-                    let source = fmap.nested(roots[at], table).map_err(|e| {
-                        let name = &self.columns[i].name;
-                        ExecutionError::InvalidOperation(format!("column '{name}' in '{uri}': {e}"))
-                    })?;
-                    Ok(ColumnSource::Nested(at, source))
-                }
-                (source, _) => Ok(source),
-            })
+            .map(
+                |&i| match (source_of(self.field_ids[i])?, &self.nested[i]) {
+                    (ColumnSource::File(at), Some(table)) => {
+                        let column = self.metadata.all_fields.get(&self.field_ids[i]);
+                        let source = fmap.nested(roots[at], table, column).map_err(|e| {
+                            let name = &self.columns[i].name;
+                            ExecutionError::InvalidOperation(format!(
+                                "column '{name}' in '{uri}': {e}"
+                            ))
+                        })?;
+                        Ok(ColumnSource::Nested(at, source))
+                    }
+                    (source, _) => Ok(source),
+                },
+            )
             .collect::<Result<_, ExecutionError>>()?;
         for f in &mut equality {
             f.sources = f
                 .field_ids
                 .iter()
-                .map(|id| source_of(fmap.root_by_field.get(id).copied()))
-                .collect();
+                .map(|id| source_of(*id))
+                .collect::<Result<_, _>>()?;
         }
 
         // Filter pushdown: only for columns whose physical type equals the

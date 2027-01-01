@@ -11,7 +11,8 @@ Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
      while it writes, before its commit and after it. Trino then checks that
      the table has all rows of a statement or none, and never twice;
   5. the two workers of a cluster write, and one of them is killed;
-  6. Arneb and Trino read the same rows of earlier snapshots;
+  6. Arneb and Trino read the same rows of earlier snapshots, and of a table
+     with default values of columns (format v3);
   7. Arneb and Trino write tables of a Hive Metastore at the same time, with
      and without its locks, also when its answers get lost.
 
@@ -607,6 +608,35 @@ def taking_turns(arneb):
     check("the table can be compacted", trino(rows), ['8","4","22'])
 
 
+def column_defaults(arneb):
+    added = [
+        ("b", "boolean", "true"), ("i", "integer", "42"), ("l", "bigint", "9000000000"),
+        ("r", "real", "REAL '1.1'"), ("d", "double", "2.5E0"), ("n", "decimal(9,2)", "-14.20"),
+        ("day", "date", "DATE '2017-11-16'"),
+        ("ts", "timestamp(6)", "TIMESTAMP '2017-11-16 22:31:08.123456'"), ("s", "varchar", "'it''s'"),
+    ]
+    trino(
+        "DROP TABLE IF EXISTS defaults; CREATE TABLE defaults WITH (format_version = 3) "
+        "AS SELECT * FROM (VALUES 1, 2, 3) t(a);"
+        + "".join(f"ALTER TABLE defaults ADD COLUMN {n} {t} DEFAULT {v};" for n, t, v in added)
+        + "INSERT INTO defaults (a, i) VALUES (4, 7), (5, NULL)"
+    )
+    # Casts of both engines print the same for these types.
+    columns = ", ".join(f"cast({n} AS varchar)" for n in ["i", "l", "n", "day", "s"])
+    others = "count_if(b), count_if(r = REAL '1.1'), count_if(d = 2.5E0), " \
+        "count_if(ts = TIMESTAMP '2017-11-16 22:31:08.123456')"
+    for what, sql in [
+        ("rows", f"SELECT a, {columns} FROM {{}}defaults WHERE i IS NOT NULL ORDER BY a"),
+        ("the other types", f"SELECT {others} FROM {{}}defaults"),
+        ("a filter", "SELECT count(*), sum(a) FROM {}defaults WHERE i = 42 AND s = 'it''s'"),
+        ("a filter for NULL", "SELECT count(*), sum(a) FROM {}defaults WHERE i IS NULL"),
+        ("groups", "SELECT i, count(*) FROM {}defaults WHERE i > 0 GROUP BY i ORDER BY i"),
+        ("a join", "SELECT count(*) FROM {0}defaults x JOIN {0}defaults y ON x.i = y.i"),
+    ]:
+        ours = [row.split("|") for row in arneb.sql(sql.format("lake.smoke.")).splitlines()]
+        check(f"column defaults: {what}", ours, [r.split('","') for r in trino(sql.format(""))])
+
+
 def time_travel(arneb):
     trino(
         "DROP TABLE IF EXISTS travel; CREATE TABLE travel (id bigint, name varchar);"
@@ -863,7 +893,7 @@ def main():
     # time.
     with concurrent.futures.ThreadPoolExecutor() as pool:
         groups = [
-            pool.submit(on_server, REST, same_values, creating, bare, partitioning),
+            pool.submit(on_server, REST, same_values, creating, bare, partitioning, column_defaults),
             pool.submit(on_server, REST, taking_turns, time_travel, refusals),
             pool.submit(on_server, REST, on_workers, server=Cluster),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),

@@ -410,6 +410,7 @@ filters on a field do not skip files. See
 | Current-snapshot reads, pinned per query (consistent across workers) | ✅ |
 | Parquet data files | ✅ |
 | Schema evolution resolved by field ID | ✅ |
+| Default values of columns (format v3, `initial-default`) | ✅ Rows written before the column was added have the default. Not for `list` and `map` columns, where the query fails with an error |
 | Row-group pruning and predicate pushdown inside files | ✅ (same Parquet scan as Hive tables) |
 | Table statistics for the planner (`total-records`, `total-files-size`) | ✅ |
 | File pruning from manifest column bounds / partition values, and manifest pruning from partition summaries | ✅ See [below](#file-pruning) |

@@ -1,6 +1,6 @@
 //! Worker-side TaskManager: receives, executes, and serves task output.
 
-use std::collections::HashMap;
+use std::collections::{hash_map::Entry, HashMap};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use arneb_catalog::CatalogManager;
@@ -664,13 +664,15 @@ impl TaskManager {
             );
             return;
         }
-        let manager = self.clone();
-
-        // Mark as running
+        // A lost acknowledgement can cause a retry even after the task ended.
         {
-            let mut statuses = manager.task_statuses.write().unwrap();
-            statuses.insert(task_id_str.clone(), TaskStatus::Running);
+            let mut statuses = self.task_statuses.write().unwrap();
+            let Entry::Vacant(entry) = statuses.entry(task_id_str.clone()) else {
+                return;
+            };
+            entry.insert(TaskStatus::Running);
         }
+        let manager = self.clone();
 
         // A1.3 (2026-05-27): register a per-task `DynamicFilterCollector`
         // seeded with the DFs that already resolved on coord before
@@ -3428,6 +3430,29 @@ mod tests {
             tm.task_status(&format!("{other}.1.0")),
             Some(TaskStatus::Failed(_))
         ));
+    }
+
+    /// A submission sent again because its answer was lost does not start the
+    /// task a second time, whether the first is still running or has ended.
+    #[tokio::test]
+    async fn a_task_submitted_twice_runs_once() {
+        use arneb_execution::memory_pool::UnboundedMemoryPool;
+        let tm = manager_with_limit(Arc::new(UnboundedMemoryPool::new()), None);
+        let q = QueryId::new();
+        let started = |tm: &TaskManager| {
+            let tasks = tm.query_tasks.lock().unwrap();
+            tasks.running[&q].values().map(Vec::len).sum::<usize>()
+        };
+        tm.handle_task(descriptor(q));
+        tm.handle_task(descriptor(q));
+        assert_eq!(started(&tm), 1);
+
+        let key = format!("{q}.1.0");
+        let failed = || matches!(tm.task_status(&key), Some(TaskStatus::Failed(_)));
+        assert!(eventually(std::time::Duration::from_secs(10), failed).await);
+        tm.handle_task(descriptor(q));
+        assert_eq!(started(&tm), 1);
+        assert!(failed());
     }
 
     /// Tombstones expire, and their number is bounded.

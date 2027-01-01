@@ -1,8 +1,13 @@
 //! Exchange client for fetching RecordBatches from remote Flight servers.
+//!
+//! Each read owns its connection until clean EOF. An unread join input
+//! can fill the h2 connection window and block every other stream on it.
 
+use std::collections::{HashMap, VecDeque};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::task::{Context, Poll};
+use std::time::{Duration, Instant};
 
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::memory_profile::{record_live_alloc, record_live_free, LiveBytesGuard};
@@ -15,10 +20,18 @@ use arrow_flight::Ticket;
 use futures::stream::Stream;
 use futures::TryStreamExt;
 
-use crate::security::{cluster_security, ClusterSecurity, FlightPeer};
+use crate::security::{
+    cluster_security, connection_runtime, ClusterSecurity, FlightClient, FlightPeer,
+};
 
-/// Decoded batches of one `do_get` response.
+/// Decoded batches of an exchange read, including any resumes.
 type FlightBatchStream = Pin<Box<dyn Stream<Item = Result<RecordBatch, FlightError>> + Send>>;
+
+/// Dropping a response before EOF also drops its only channel handle.
+struct ExchangeRead {
+    client: FlightClient,
+    stream: FlightRecordBatchStream,
+}
 
 /// How many times a stream that broke on a transport error is reopened
 /// before the error is surfaced (#139).
@@ -33,13 +46,98 @@ const FIRST_FETCH_BACKOFF: std::time::Duration = std::time::Duration::from_milli
 pub struct ExchangeClient {
     /// Address of the remote Flight server (e.g., "http://host:9090").
     address: String,
-    /// Explicit cluster credentials; `None` uses the process-wide
-    /// installed ones. Shared, so cloning the client per stream copies no
-    /// TLS material.
+    /// The process pool is selected on first use.
+    pool: Option<Arc<ExchangePool>>,
+    /// Explicit credentials override the pool's and disable reuse.
     security: Option<Arc<ClusterSecurity>>,
     /// h2 keep-alive `(interval, timeout)` overriding the Flight default,
     /// so a test can detect a dead connection in milliseconds.
     keep_alive: Option<(std::time::Duration, std::time::Duration)>,
+}
+
+/// Idle connections to other nodes, for exchange reads.
+#[derive(Debug)]
+pub struct ExchangePool {
+    security: ClusterSecurity,
+    idle_limit: Duration,
+    idle: Mutex<HashMap<String, IdleConnections>>,
+}
+
+#[derive(Debug)]
+struct IdleConnections {
+    // Oldest first, so one timer per node can expire them in order.
+    clients: VecDeque<(Instant, FlightClient)>,
+    timer: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for IdleConnections {
+    fn drop(&mut self) {
+        self.timer.abort();
+    }
+}
+
+impl ExchangePool {
+    /// An empty pool whose connections use `security` and are closed after
+    /// being idle for `idle_limit`.
+    pub fn new(security: ClusterSecurity, idle_limit: Duration) -> Self {
+        Self {
+            security,
+            idle_limit,
+            idle: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn take(&self, address: &str) -> Option<FlightClient> {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let node = idle.get_mut(address)?;
+        let (deadline, client) = node.clients.pop_back()?;
+        // If the newest has expired, so have all the others.
+        let fresh = deadline > Instant::now();
+        if !fresh || node.clients.is_empty() {
+            idle.remove(address);
+        }
+        fresh.then_some(client)
+    }
+
+    fn put(self: &Arc<Self>, address: String, client: FlightClient) {
+        let mut idle = self.idle.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = Instant::now() + self.idle_limit;
+        let node = idle.entry(address).or_insert_with_key(|address| {
+            // Both the timer and the socket must outlive the caller's runtime.
+            let runtime = connection_runtime()
+                .cloned()
+                .unwrap_or_else(tokio::runtime::Handle::current);
+            IdleConnections {
+                clients: VecDeque::new(),
+                timer: runtime.spawn(Self::expire(
+                    Arc::downgrade(self),
+                    address.clone(),
+                    deadline,
+                )),
+            }
+        });
+        node.clients.push_back((deadline, client));
+    }
+
+    async fn expire(pool: Weak<Self>, address: String, mut deadline: Instant) {
+        loop {
+            tokio::time::sleep_until(deadline.into()).await;
+            let Some(pool) = pool.upgrade() else { return };
+            let mut idle = pool.idle.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(node) = idle.get_mut(&address) else {
+                return;
+            };
+            let now = Instant::now();
+            while node.clients.front().is_some_and(|(at, _)| *at <= now) {
+                node.clients.pop_front();
+            }
+            let Some((next, _)) = node.clients.front() else {
+                idle.remove(&address);
+                return;
+            };
+            deadline = *next;
+        }
+    }
 }
 
 impl ExchangeClient {
@@ -47,15 +145,39 @@ impl ExchangeClient {
     pub fn new(address: impl Into<String>) -> Self {
         Self {
             address: address.into(),
+            pool: None,
             security: None,
             keep_alive: None,
         }
     }
 
-    /// Use explicit cluster security instead of the installed one.
+    /// Use explicit cluster security and a fresh connection for each read.
     pub fn with_security(mut self, security: ClusterSecurity) -> Self {
         self.security = Some(Arc::new(security));
         self
+    }
+
+    /// Take connections from `pool` instead of the process's.
+    pub fn with_pool(mut self, pool: Arc<ExchangePool>) -> Self {
+        self.pool = Some(pool);
+        self
+    }
+
+    fn pool(&self) -> &Arc<ExchangePool> {
+        if let Some(pool) = &self.pool {
+            return pool;
+        }
+        static POOL: OnceLock<Arc<ExchangePool>> = OnceLock::new();
+        POOL.get_or_init(|| {
+            Arc::new(ExchangePool::new(
+                cluster_security().clone(),
+                Duration::from_secs(60),
+            ))
+        })
+    }
+
+    fn reusable_pool(&self) -> Option<&Arc<ExchangePool>> {
+        (self.security.is_none() && self.keep_alive.is_none()).then(|| self.pool())
     }
 
     /// Use this h2 keep-alive instead of the Flight default (10 s ping,
@@ -72,7 +194,7 @@ impl ExchangeClient {
 
     /// Fetch a partition from a remote task as a stream of RecordBatches.
     ///
-    /// Retries with exponential backoff (50 ms → 2 s cap). The worker's
+    /// Retries with exponential backoff (5 ms → 2 s cap). The worker's
     /// `do_get` returns one of three statuses when the OutputBuffer is
     /// not yet registered:
     ///
@@ -119,8 +241,14 @@ impl ExchangeClient {
         let safety_deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs(safety_secs);
 
-        let peer = self.peer()?;
-        let mut client = connect(&peer).await?;
+        let idle = self
+            .reusable_pool()
+            .and_then(|pool| pool.take(&self.address));
+        let mut reused = idle.is_some();
+        let mut client = match idle {
+            Some(client) => client,
+            None => self.connect().await?,
+        };
         let mut transport_attempts = 0usize;
         let mut transport_error: Option<tonic::Status> = None;
 
@@ -129,11 +257,27 @@ impl ExchangeClient {
 
             let status = match client.do_get(ticket).await {
                 Ok(response) => {
-                    return self.collect_response(peer, response, ticket_text).await;
+                    return self
+                        .collect_response(decode(client, response), ticket_text)
+                        .await;
                 }
                 Err(status) => status,
             };
-            match classify(&status) {
+            let class = classify(&status);
+            // Only the first request can discover a stale idle connection.
+            // A worker's Unavailable has no local transport error attached.
+            let stale = reused
+                && (class == StatusClass::Transport
+                    || (class == StatusClass::Wait
+                        && std::error::Error::source(&status).is_some()));
+            reused = false;
+            if stale {
+                drop(client);
+                client = self.connect().await?;
+                transport_error = Some(status);
+                continue;
+            }
+            match class {
                 StatusClass::Wait => {
                     if tokio::time::Instant::now() >= safety_deadline {
                         return Err(ExecutionError::InvalidOperation(format!(
@@ -176,7 +320,7 @@ impl ExchangeClient {
                         "exchange do_get broke before the response, reconnecting"
                     );
                     tokio::time::sleep(resume_backoff(transport_attempts)).await;
-                    if let Ok(reconnected) = connect(&peer).await {
+                    if let Ok(reconnected) = self.connect().await {
                         client = reconnected;
                     }
                     transport_error.get_or_insert(status);
@@ -191,20 +335,21 @@ impl ExchangeClient {
         }
     }
 
-    /// This client's peer with its cluster security (bearer secret, TLS),
-    /// prepared once per `fetch_partition` for the first `do_get` and
-    /// every reconnect.
-    fn peer(&self) -> Result<FlightPeer, ExecutionError> {
+    /// Prepare TLS only when opening a new connection.
+    async fn connect(&self) -> Result<FlightClient, ExecutionError> {
         let security = self
             .security
             .as_deref()
-            .unwrap_or_else(|| cluster_security());
+            .unwrap_or_else(|| &self.pool().security);
         let peer = FlightPeer::new(&self.address, security)
             .map_err(|e| ExecutionError::InvalidOperation(format!("Flight server: {e}")))?;
-        Ok(match self.keep_alive {
+        let peer = match self.keep_alive {
             Some((interval, timeout)) => peer.with_keep_alive(interval, timeout),
             None => peer,
-        })
+        };
+        peer.connect()
+            .await
+            .map_err(|e| ExecutionError::InvalidOperation(format!("Flight server: {e}")))
     }
 
     /// Open `ticket` from row `delivered` after its stream broke with
@@ -214,12 +359,11 @@ impl ExchangeClient {
     /// output is gone).
     async fn reopen(
         &self,
-        peer: &FlightPeer,
         ticket: &str,
         delivered: usize,
         attempts: &mut usize,
         err: &FlightError,
-    ) -> Option<FlightBatchStream> {
+    ) -> Option<ExchangeRead> {
         let resume_ticket = format!("{ticket}:{delivered}");
         while *attempts < MAX_RESUME_ATTEMPTS {
             *attempts += 1;
@@ -233,11 +377,11 @@ impl ExchangeClient {
                 "exchange stream broke, reopening"
             );
             tokio::time::sleep(resume_backoff(*attempts)).await;
-            let Ok(mut client) = connect(peer).await else {
+            let Ok(mut client) = self.connect().await else {
                 continue;
             };
             match client.do_get(Ticket::new(resume_ticket.clone())).await {
-                Ok(response) => return Some(decode(response)),
+                Ok(response) => return Some(decode(client, response)),
                 Err(status) if classify(&status).resumes() => continue,
                 Err(_) => return None,
             }
@@ -260,47 +404,43 @@ impl ExchangeClient {
     ///
     /// The ticket of an output with one reader refuses the reopen, and the
     /// original error is surfaced as before.
-    fn resumable(
-        self,
-        peer: FlightPeer,
-        ticket: String,
-        first: FlightBatchStream,
-    ) -> FlightBatchStream {
+    fn resumable(self, ticket: String, first: ExchangeRead) -> FlightBatchStream {
         Box::pin(async_stream::stream! {
             use futures::StreamExt;
-            let mut stream = first;
+            let mut read = first;
             let mut delivered = 0usize;
             let mut attempts = 0usize;
-            while let Some(item) = stream.next().await {
+            while let Some(item) = read.stream.next().await {
                 match item {
                     Ok(batch) => {
                         delivered += batch.num_rows();
                         yield Ok(batch);
                     }
-                    Err(err) if is_transport_error(&err) => {
-                        let reopened = self.reopen(&peer, &ticket, delivered, &mut attempts, &err).await;
-                        arneb_common::metrics::exchange_stream_broke(reopened.is_some());
-                        match reopened {
-                            Some(reopened) => stream = reopened,
-                            None => {
-                                yield Err(err);
-                                return;
+                    Err(err) => {
+                        drop(read);
+                        if is_transport_error(&err) {
+                            let reopened = self.reopen(&ticket, delivered, &mut attempts, &err).await;
+                            arneb_common::metrics::exchange_stream_broke(reopened.is_some());
+                            if let Some(reopened) = reopened {
+                                read = reopened;
+                                continue;
                             }
                         }
-                    }
-                    Err(err) => {
                         yield Err(err);
                         return;
                     }
                 }
+            }
+            // The first poll reaches here too for an empty partition.
+            if let Some(pool) = self.reusable_pool().cloned() {
+                pool.put(self.address, read.client);
             }
         })
     }
 
     async fn collect_response(
         &self,
-        peer: FlightPeer,
-        response: tonic::Response<tonic::Streaming<arrow_flight::FlightData>>,
+        read: ExchangeRead,
         ticket_text: String,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         // [EXCHTRACE] (2026-06-12): consumer-side RECV counterpart to
@@ -310,9 +450,7 @@ impl ExchangeClient {
         let traced = std::env::var("ARNEB_TRACE_FRAGMENTS")
             .map(|v| v != "0" && !v.is_empty())
             .unwrap_or(false);
-        let mut flight_stream = self
-            .clone()
-            .resumable(peer, ticket_text.clone(), decode(response));
+        let mut flight_stream = self.clone().resumable(ticket_text.clone(), read);
 
         // Phase 3b.7a (2026-05-21): true streaming. Peek the first batch
         // only (so we have a schema before returning a typed stream), then
@@ -434,19 +572,15 @@ impl Stream for FlightPassthroughStream {
 }
 
 fn decode(
+    client: FlightClient,
     response: tonic::Response<tonic::Streaming<arrow_flight::FlightData>>,
-) -> FlightBatchStream {
-    Box::pin(FlightRecordBatchStream::new_from_flight_data(
+) -> ExchangeRead {
+    let stream = FlightRecordBatchStream::new_from_flight_data(
         response
             .into_inner()
             .map_err(|e| FlightError::Tonic(Box::new(e))),
-    ))
-}
-
-async fn connect(peer: &FlightPeer) -> Result<crate::security::FlightClient, ExecutionError> {
-    peer.connect()
-        .await
-        .map_err(|e| ExecutionError::InvalidOperation(format!("Flight server: {e}")))
+    );
+    ExchangeRead { client, stream }
 }
 
 /// Backoff before resume attempt `attempt` (1-based): 100, 200, 400 ms.

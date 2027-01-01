@@ -3,13 +3,14 @@
 //!
 //! ```text
 //! analytics.arneb/
-//!   manifest.json             the committed state: tables, columns, files, views
+//!   manifest.json             the committed state: tables, columns, files, views,
+//!                             registered files
 //!   lock                      held while a connection has the database open
 //!   data/<table>-<id>/<n>.parquet
 //! ```
 //!
 //! **Commits.** Every write (`CREATE TABLE`, CTAS, `INSERT`, `DELETE`,
-//! `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`) first writes its new Parquet
+//! `DROP TABLE`, `CREATE VIEW`, `DROP VIEW`, registering a file) first writes its new Parquet
 //! file, if any, and syncs it; then writes the next manifest to `manifest.json.tmp`, syncs it, and
 //! renames it over `manifest.json`. The rename is the commit: until it, the
 //! previous manifest is the database, so a crash leaves either the old
@@ -73,11 +74,14 @@ const LOCK: &str = "lock";
 const DATA: &str = "data";
 /// What [`Manifest::format`] says.
 const FORMAT: &str = "arneb-database";
-/// The newest manifest layout this build reads and writes: 2 added views.
-const FORMAT_VERSION: u32 = 2;
-/// The layout of a database without views. Builds that only know this one
-/// would drop the views at their next write, so they must refuse a database
-/// that has some; one that has none stays open to them.
+/// The newest manifest layout this build reads and writes: 2 added views, 3
+/// registered files.
+const FORMAT_VERSION: u32 = 3;
+/// The layout of a database with views and without registered files.
+const FORMAT_VERSION_WITHOUT_FILES: u32 = 2;
+/// The layout of a database with neither. Builds that only know an older
+/// layout would drop what it lacks at their next write, so they must refuse
+/// a database that has some; one that has none stays open to them.
 const FORMAT_VERSION_WITHOUT_VIEWS: u32 = 1;
 /// [`DbTable`]'s property listing the files it was read from (a JSON
 /// array of their paths relative to the database): what `DELETE ... WHERE`
@@ -105,6 +109,26 @@ struct Manifest {
     /// No name is both here and in `tables`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     views: BTreeMap<String, ViewDefinition>,
+    /// Files outside the database registered as tables. No name is both
+    /// here and in `tables` or `views`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    files: BTreeMap<String, RegisteredFile>,
+}
+
+/// A file registered as a table: where it is, never its rows nor any
+/// credentials. Its columns are read from it again in each session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct RegisteredFile {
+    /// An absolute path, or an object-store URI.
+    pub(crate) path: String,
+    pub(crate) format: RegisteredFormat,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum RegisteredFormat {
+    Parquet,
+    Csv,
 }
 
 impl Manifest {
@@ -116,6 +140,7 @@ impl Manifest {
             next_id: 1,
             tables: BTreeMap::new(),
             views: BTreeMap::new(),
+            files: BTreeMap::new(),
         }
     }
 
@@ -130,13 +155,28 @@ impl Manifest {
         })
     }
 
-    /// Fails when a table or a view has the name of `new`.
+    /// The layout that holds what this has.
+    fn needed_format_version(&self) -> u32 {
+        if !self.files.is_empty() {
+            FORMAT_VERSION
+        } else if !self.views.is_empty() {
+            FORMAT_VERSION_WITHOUT_FILES
+        } else {
+            FORMAT_VERSION_WITHOUT_VIEWS
+        }
+    }
+
+    /// Fails when a table, a view or a registered file has the name of
+    /// `new`.
     fn check_free(&self, new: &TableReference) -> Result<(), ConnectorError> {
         if self.tables.contains_key(&new.table) {
             return Err(exists(new));
         }
         if self.views.contains_key(&new.table) {
             return Err(view_exists(new));
+        }
+        if self.files.contains_key(&new.table) {
+            return Err(exists(new));
         }
         Ok(())
     }
@@ -400,15 +440,53 @@ impl Database {
         self.state().version
     }
 
-    /// The names of its tables and views.
+    /// The names of its tables, views and registered files.
     pub(crate) fn table_names(&self) -> Vec<String> {
         let state = self.state();
         state
             .tables
             .keys()
             .chain(state.views.keys())
+            .chain(state.files.keys())
             .cloned()
             .collect()
+    }
+
+    pub(crate) fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    /// The file registered as `name`, as last committed.
+    pub(crate) fn file(&self, name: &str) -> Option<RegisteredFile> {
+        self.state().files.get(name).cloned()
+    }
+
+    /// Keeps `file` registered as `name`, in place of any file that was.
+    pub(crate) fn register_file(
+        &self,
+        name: &str,
+        file: RegisteredFile,
+    ) -> Result<(), ConnectorError> {
+        self.write_if_changed(|_, manifest| {
+            if manifest.files.get(name) == Some(&file) {
+                return Ok(((), false));
+            }
+            manifest.files.remove(name);
+            manifest.check_free(&TableReference::table(name))?;
+            manifest.files.insert(name.to_string(), file);
+            Ok(((), true))
+        })
+    }
+
+    /// Forgets the file registered as `name`; the file itself stays.
+    pub(crate) fn unregister_file(&self, name: &TableReference) -> Result<(), ConnectorError> {
+        self.write(|_, manifest| {
+            manifest
+                .files
+                .remove(&name.table)
+                .map(|_| ())
+                .ok_or_else(|| not_found(name))
+        })
     }
 
     pub(crate) fn has_view(&self, name: &str) -> bool {
@@ -516,11 +594,7 @@ impl Database {
             return Ok(out);
         }
         next.version += 1;
-        next.format_version = if next.views.is_empty() {
-            FORMAT_VERSION_WITHOUT_VIEWS
-        } else {
-            FORMAT_VERSION
-        };
+        next.format_version = next.needed_format_version();
         #[cfg(test)]
         let fail = self
             .fail_next_commit
@@ -1128,6 +1202,57 @@ mod tests {
         }
     }
 
+    /// A database takes the oldest format version that holds what it has,
+    /// so that builds which would drop something refuse it and others do
+    /// not. The path kept is absolute, and registering it again is no write.
+    #[tokio::test]
+    async fn the_format_version_follows_what_the_database_has() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = Connection::open(tmp.path().join("db")).unwrap();
+        let on_disk = || -> Manifest {
+            let path = tmp.path().join("db").join(super::MANIFEST);
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+        };
+        assert_eq!(on_disk().format_version, 1);
+        conn.sql("CREATE VIEW v AS SELECT 1 AS x").await.unwrap();
+        assert_eq!(on_disk().format_version, 2);
+        // Relative to this crate, where tests run.
+        conn.sql("COPY (SELECT 1 AS x) TO 'target-registered.csv'")
+            .await
+            .unwrap();
+        let registered = conn.register_csv("t", "target-registered.csv").await;
+        let committed = version(&conn);
+        let again = conn.register_csv("t", "target-registered.csv").await;
+        std::fs::remove_file("target-registered.csv").unwrap();
+        registered.unwrap();
+        again.unwrap();
+        assert_eq!(version(&conn), committed);
+        let manifest = on_disk();
+        assert_eq!(manifest.format_version, 3);
+        let path = std::path::Path::new(&manifest.files["t"].path);
+        assert!(path.is_absolute(), "{}", path.display());
+        conn.sql("DROP TABLE t").await.unwrap();
+        assert_eq!(on_disk().format_version, 2);
+    }
+
+    /// A registration that does not reach the disk is not in the session
+    /// either.
+    #[tokio::test]
+    async fn a_registration_that_fails_to_commit_is_undone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let csv = tmp.path().join("t.csv");
+        std::fs::write(&csv, "x\n1\n").unwrap();
+        let conn = Connection::open(tmp.path().join("db")).unwrap();
+        fail_next_commit(&conn);
+        let csv = csv.to_str().unwrap();
+        assert!(conn.register_csv("t", csv).await.is_err());
+        assert!(conn.tables().await.is_empty());
+        conn.register_csv("t", csv).await.unwrap();
+        fail_next_commit(&conn);
+        assert!(conn.sql("DROP TABLE t").await.is_err());
+        assert_eq!(count(&conn, "t").await, Some(1));
+    }
+
     fn file(rows: u64, bytes: u64) -> DataFile {
         DataFile {
             path: String::new(),
@@ -1403,9 +1528,9 @@ mod tests {
                 &format!("\"format_version\": {format_version},"),
             )
         };
-        let err = open_with_manifest(with(3).as_bytes());
+        let err = open_with_manifest(with(super::FORMAT_VERSION + 1).as_bytes());
         assert!(err.contains("written by a newer Arneb"), "{err}");
-        assert!(err.contains("database format 3"), "{err}");
+        assert!(err.contains("database format 4"), "{err}");
         let err = open_with_manifest(with(0).as_bytes());
         assert!(err.contains("unknown database format 0"), "{err}");
     }

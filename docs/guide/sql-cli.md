@@ -54,9 +54,9 @@ $ arneb sql --db analytics.arneb -c "CREATE TABLE trips AS SELECT * FROM 'data/t
 $ arneb sql --db analytics.arneb -c "SELECT count(*) FROM trips"
 ```
 
-Data files named on the command line still open as tables for the run, but
-are not kept in the database. Without `--db`, tables live in memory and are
-gone when `arneb sql` exits.
+Parquet and CSV files named on the command line stay registered in the
+database: the next run has them as tables without naming them again. Without
+`--db`, tables live in memory and are gone when `arneb sql` exits.
 
 A database is a directory of Parquet files, one directory per table under
 `data/`, plus `manifest.json`, which lists each table's columns and files.
@@ -77,8 +77,13 @@ manifest lists.
   that a failed statement wrote, are deleted when the database is next
   opened or closed. `DELETE` rewrites the rows it keeps as a new file, and
   many small `INSERT`s are merged into one file as they come.
-- **Not kept yet.** Registered files and settings. Views are kept, but one
-  over a registered file needs that file registered again.
+- **Registered files stay where they are.** The database keeps their
+  absolute paths, not their rows, so a query reads the file as it is then. A
+  file that is gone fails only the queries that read it. `DROP TABLE` on
+  such a table forgets the file and does not delete it.
+- **Not kept.** Settings, and tables of JSON files (`.json`, `.ndjson`,
+  `.jsonl`), which are loaded into memory. To keep a JSON file as a table,
+  use `CREATE TABLE ... AS SELECT * FROM read_json('...')`.
 
 ## Running statements
 

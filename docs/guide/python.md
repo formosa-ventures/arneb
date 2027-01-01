@@ -129,7 +129,10 @@ conn.tables()                                         # ['cities', 'events', ...
 
 `register(name, data)` takes a pyarrow Table or RecordBatchReader, a pandas
 or polars DataFrame, or any object with `__arrow_c_stream__`, and replaces
-an in-memory table of that name. The data is read once through the Arrow C
+an in-memory table of that name. With `database=`, the files of
+`register_csv` and `register_parquet` stay registered for the next
+connection, and `DROP TABLE` forgets them; `register`'s tables last as long as
+the connection. The data is read once through the Arrow C
 stream interface. Columns the engine has no type for are converted:
 unsigned integers to the next wider signed type, string and binary views and
 dictionary-encoded columns to plain strings and binaries, `time` to text. A

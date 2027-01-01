@@ -416,6 +416,12 @@ impl FileConnectorFactory {
             .map(|e| e.path.to_string())
     }
 
+    /// Removes the table `name`, if a file is registered as it. The file
+    /// itself stays.
+    pub fn unregister_table(&self, name: &str) {
+        self.tables.write().unwrap().remove(name);
+    }
+
     /// Registers a file as a named table.
     ///
     /// The `path` can be a local path or a remote URI (s3://, gs://, etc.).

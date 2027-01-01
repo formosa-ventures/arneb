@@ -104,7 +104,11 @@ claude mcp add arneb -- arneb mcp --db analytics.arneb
   statements change is on disk when they finish. The process is then the
   only one that can have the database open.
 - `--db` does not widen the files queries may read: without paths, that is
-  still the current directory.
+  still the current directory. That goes for the files registered in the
+  database too: a table of a file elsewhere is listed, and reading it fails
+  with `Access Denied`.
+- With `--allow-write`, the Parquet and CSV files you name stay registered
+  in the database.
 
 The tools run as `$USER`. With no cluster around it, the worker and
 admission tools report an empty cluster and the configuration tools have

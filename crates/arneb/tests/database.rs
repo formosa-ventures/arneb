@@ -385,3 +385,128 @@ async fn small_inserts_are_merged_into_few_files() {
         "+----+\n| n  |\n+----+\n| 10 |\n+----+"
     );
 }
+
+/// Files registered on a database stay registered, with views over them;
+/// the table reads the file as it is now, and `DROP TABLE` forgets it
+/// without deleting it.
+#[tokio::test]
+async fn registered_files_survive_a_reopen() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("db");
+    let csv = tmp.path().join("zones.csv");
+    std::fs::write(&csv, "id,zip\n1,01234\n").unwrap();
+    let parquet = tmp.path().join("trips.parquet");
+    let conn = open(&path);
+    run(
+        &conn,
+        &format!("COPY (SELECT 7 AS n) TO '{}'", parquet.display()),
+    )
+    .await;
+    conn.register_csv("zones", csv.to_str().unwrap())
+        .await
+        .unwrap();
+    conn.register_parquet("trips", parquet.to_str().unwrap())
+        .await
+        .unwrap();
+    run(&conn, "CREATE VIEW zips AS SELECT zip FROM zones").await;
+    drop(conn);
+
+    std::fs::write(&csv, "id,zip\n1,01234\n2,00501\n").unwrap();
+    let conn = open(&path);
+    assert_eq!(conn.tables().await, vec!["trips", "zips", "zones"]);
+    // The name is taken before the file is read in this session.
+    for statement in [
+        "CREATE TABLE zones (x INTEGER)",
+        "CREATE VIEW zones AS SELECT 1 AS x",
+    ] {
+        let err = conn.sql(statement).await.unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{statement}: {err}");
+    }
+    let batch = conn.sql("SELECT 1 AS y").await.unwrap().into_batches();
+    assert!(conn.register_batches("zones", batch).await.is_err());
+    for statement in ["INSERT INTO zones VALUES (3, 'x')", "DELETE FROM zones"] {
+        let err = conn.sql(statement).await.unwrap_err().to_string();
+        assert!(err.contains("read-only file table"), "{statement}: {err}");
+    }
+    assert_eq!(
+        rows(&conn, "SELECT zip FROM zips ORDER BY zip").await,
+        "+-------+\n| zip   |\n+-------+\n| 00501 |\n| 01234 |\n+-------+"
+    );
+    assert_eq!(
+        rows(&conn, "SELECT n FROM trips").await,
+        "+---+\n| n |\n+---+\n| 7 |\n+---+"
+    );
+    run(&conn, "DROP TABLE zones").await;
+    assert!(csv.exists());
+    assert!(conn.sql("SELECT * FROM zones").await.is_err());
+    run(&conn, "CREATE TABLE zones AS SELECT 5 AS id").await;
+    drop(conn);
+    let conn = open(&path);
+    assert_eq!(
+        rows(&conn, "SELECT id FROM zones").await,
+        "+----+\n| id |\n+----+\n| 5  |\n+----+"
+    );
+}
+
+/// A registered file that is gone does not keep the database from opening:
+/// only reading it fails, saying which file, and it can be dropped.
+#[tokio::test]
+async fn a_registered_file_that_is_gone_fails_only_its_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("db");
+    let csv = tmp.path().join("gone.csv");
+    std::fs::write(&csv, "x\n1\n").unwrap();
+    let conn = open(&path);
+    conn.register_csv("gone", csv.to_str().unwrap())
+        .await
+        .unwrap();
+    run(&conn, "CREATE TABLE t AS SELECT 1 AS x").await;
+    drop(conn);
+    std::fs::remove_file(&csv).unwrap();
+    let conn = open(&path);
+    assert_eq!(conn.tables().await, vec!["gone", "t"]);
+    run(&conn, "SELECT * FROM t").await;
+    let err = conn.sql("SELECT * FROM gone").await.unwrap_err();
+    assert!(err.to_string().contains("gone.csv"), "{err}");
+    // Back again, it is read without a reopen.
+    std::fs::write(&csv, "x\n2\n").unwrap();
+    run(&conn, "SELECT * FROM gone").await;
+    run(&conn, "DROP TABLE gone").await;
+    assert_eq!(conn.tables().await, vec!["t"]);
+}
+
+/// A read-only connection reads the files registered before, keeps none of
+/// its own, and with file roots reads none outside them.
+#[tokio::test]
+async fn registered_files_on_a_read_only_connection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("db");
+    for dir in ["in", "out"] {
+        std::fs::create_dir(tmp.path().join(dir)).unwrap();
+        std::fs::write(tmp.path().join(dir).join("a.csv"), "x\n1\n").unwrap();
+    }
+    let file = |dir: &str| {
+        let file = tmp.path().join(dir).join("a.csv");
+        file.to_str().unwrap().to_string()
+    };
+    let conn = open(&path);
+    conn.register_csv("inside", &file("in")).await.unwrap();
+    conn.register_csv("outside", &file("out")).await.unwrap();
+    drop(conn);
+
+    let options = || OpenOptions::default().with_read_only(true);
+    let conn = Connection::open_with(&path, options()).unwrap();
+    run(&conn, "SELECT * FROM outside").await;
+    conn.register_csv("mine", &file("in")).await.unwrap();
+    run(&conn, "SELECT * FROM mine").await;
+    assert!(conn.sql("DROP TABLE inside").await.is_err());
+    drop(conn);
+
+    let root = tmp.path().join("in");
+    let options = options().with_file_roots([root.to_str().unwrap()]);
+    let conn = Connection::open_with(&path, options).unwrap();
+    assert_eq!(conn.tables().await, vec!["inside", "outside"]);
+    run(&conn, "SELECT * FROM inside").await;
+    let err = conn.sql("SELECT * FROM outside").await.unwrap_err();
+    assert!(err.to_string().contains("only under"), "{err}");
+}

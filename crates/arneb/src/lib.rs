@@ -47,7 +47,7 @@ use std::sync::Arc;
 use arneb_catalog::CatalogManager;
 use arneb_common::error::ArnebError;
 use arneb_common::types::ColumnInfo;
-use arneb_connectors::file::{FileConnectorFactory, FileFormat};
+use arneb_connectors::file::FileConnectorFactory;
 use arneb_connectors::files::{FilesConnectorFactory, FilesResolver, FILES_CATALOG};
 use arneb_connectors::memory::MemoryTable;
 use arneb_connectors::{ConnectorRegistry, StorageRegistry, StorageUri};
@@ -59,6 +59,7 @@ use tokio::sync::watch;
 pub use arrow::record_batch::RecordBatch;
 pub use params::Value;
 
+use database::RegisteredFormat;
 use local::LocalTables;
 
 /// What can go wrong running SQL or registering a table.
@@ -150,8 +151,9 @@ impl OpenOptions {
     /// exist, or object-store URI prefixes (`s3://bucket/data`). A path
     /// outside them, through `..` or a symlink included, fails with an
     /// access-denied error, as does a wildcard that matches a file outside
-    /// them through a symlinked file or directory. An empty list allows
-    /// none. By default any file the process can read or write may be.
+    /// them through a symlinked file or directory. The same goes for a file
+    /// that a database keeps registered from an earlier connection. An empty
+    /// list allows none. By default any file the process can read or write may be.
     pub fn with_file_roots<S: Into<String>>(mut self, roots: impl IntoIterator<Item = S>) -> Self {
         self.file_roots = Some(roots.into_iter().map(Into::into).collect());
         self
@@ -173,7 +175,6 @@ pub struct Connection {
 struct Inner {
     engine: Engine,
     tables: Arc<LocalTables>,
-    storage: Arc<StorageRegistry>,
     /// Bumped by [`Connection::cancel`]; a statement stops when it changes.
     cancel: watch::Sender<u64>,
 }
@@ -229,10 +230,10 @@ impl Connection {
     /// read-only open of a directory with no database fails, as does
     /// opening a directory that holds other files.
     ///
-    /// Tables registered with [`Self::register_batches`] and the files
-    /// registered with [`Self::register_parquet`] and
-    /// [`Self::register_csv`] are not kept: they last as long as the
-    /// connection.
+    /// The files registered with [`Self::register_parquet`] and
+    /// [`Self::register_csv`] stay registered, unless the connection is
+    /// read-only. Tables registered with [`Self::register_batches`] are not
+    /// kept: they last as long as the connection.
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         Self::open_with(path, OpenOptions::default())
     }
@@ -252,19 +253,24 @@ impl Connection {
 
     fn build(options: OpenOptions, db: Option<Arc<database::Database>>) -> Result<Self> {
         let storage = Arc::new(StorageRegistry::new());
+        let roots = match &options.file_roots {
+            Some(roots) => Some(Arc::new(
+                roots::Roots::new(roots).map_err(|e| Error::Invalid(format!("file roots: {e}")))?,
+            )),
+            None => None,
+        };
         let tables = Arc::new(LocalTables::new(
             &storage,
             Arc::new(FileConnectorFactory::new(Arc::clone(&storage))),
             db,
+            roots.clone(),
         ));
         // Queries may read files directly (`read_parquet('x.parquet')`,
         // `FROM 'x.csv'`) and write them (`COPY ... TO`): embedded mode runs
         // in the caller's process with the caller's file access, so there
         // is no one else to gate. Read-only refuses the writes.
         let mut files = FilesResolver::new(Arc::clone(&storage));
-        if let Some(roots) = &options.file_roots {
-            let roots =
-                roots::Roots::new(roots).map_err(|e| Error::Invalid(format!("file roots: {e}")))?;
+        if let Some(roots) = roots {
             files = files.with_file_check(Arc::new(move |path: &str, verb: &str| {
                 roots.check(path, verb)
             }));
@@ -287,7 +293,6 @@ impl Connection {
             inner: Arc::new(Inner {
                 engine,
                 tables,
-                storage,
                 cancel: watch::channel(0).0,
             }),
         })
@@ -477,80 +482,34 @@ impl Connection {
     /// Registers the Parquet file at `path` (a local path or an `s3://`
     /// URI) as the table `name`. The file is read when
     /// queried, with row-group pruning and predicate pushdown.
+    ///
+    /// A database opened for writing ([`Self::open`]) keeps the file
+    /// registered: the next connection has the table too. It keeps the
+    /// file's absolute path, not its rows, so the table reads the file as it
+    /// is then, and fails when it is gone. `DROP TABLE` removes the
+    /// registration and leaves the file.
     pub async fn register_parquet(&self, name: &str, path: &str) -> Result<()> {
-        self.register_file(name, path, FileFormat::Parquet, None)
+        self.register_file(name, path, RegisteredFormat::Parquet)
             .await
     }
 
     /// Registers the CSV file at `path` as the table `name`. The first line
     /// names the columns; their types are inferred from the first 8 MiB.
+    ///
+    /// A database keeps it registered as it does a Parquet file
+    /// ([`Self::register_parquet`]), and infers the types again in each
+    /// connection.
     pub async fn register_csv(&self, name: &str, path: &str) -> Result<()> {
-        let columns = self
-            .csv_columns(path)
-            .await
-            .map_err(|e| Error::Invalid(format!("register_csv({name}, {path}): {e}")))?;
-        self.register_file(name, path, FileFormat::Csv, Some(columns))
-            .await
+        self.register_file(name, path, RegisteredFormat::Csv).await
     }
 
-    async fn register_file(
-        &self,
-        name: &str,
-        path: &str,
-        format: FileFormat,
-        columns: Option<Vec<ColumnInfo>>,
-    ) -> Result<()> {
+    async fn register_file(&self, name: &str, path: &str, format: RegisteredFormat) -> Result<()> {
         self.check_free(name, Kind::File).await?;
         self.inner
             .tables
-            .files
-            .register_table(name, path, format, columns)
+            .register_file(name, path, format)
             .await
             .map_err(|e| Error::Invalid(format!("cannot register {name} ({path}): {e}")))
-    }
-
-    /// The columns of a CSV file with a header, inferred from its start.
-    async fn csv_columns(&self, uri: &str) -> Result<Vec<ColumnInfo>, String> {
-        const SAMPLE_BYTES: u64 = 8 * 1024 * 1024;
-        let parsed = StorageUri::parse(uri).map_err(|e| e.to_string())?;
-        let store = self
-            .inner
-            .storage
-            .get_store(&parsed)
-            .map_err(|e| e.to_string())?;
-        let location = parsed.object_path();
-        let size = store.head(&location).await.map_err(|e| e.to_string())?.size;
-        let head = store
-            .get_range(&location, 0..size.min(SAMPLE_BYTES))
-            .await
-            .map_err(|e| e.to_string())?;
-        // A cut-off last line would infer wrong types.
-        let sample = if size > SAMPLE_BYTES {
-            let end = head
-                .iter()
-                .rposition(|&b| b == b'\n')
-                .map_or(head.len(), |i| i + 1);
-            head.slice(..end)
-        } else {
-            head
-        };
-        let format = arrow_csv::reader::Format::default().with_header(true);
-        let inferred = arneb_connectors::files::infer_csv_columns(&format, &sample, None)
-            .map_err(|e| e.to_string())?
-            .schema;
-        // A column with no values reads as text.
-        let fields: Vec<arrow::datatypes::Field> = inferred
-            .fields()
-            .iter()
-            .map(|f| match f.data_type() {
-                arrow::datatypes::DataType::Null => f
-                    .as_ref()
-                    .clone()
-                    .with_data_type(arrow::datatypes::DataType::Utf8),
-                _ => f.as_ref().clone(),
-            })
-            .collect();
-        columns_of(&arrow::datatypes::Schema::new(fields))
     }
 
     /// Fails when `name` is taken by a table of another kind: in-memory
@@ -564,7 +523,7 @@ impl Connection {
             Some("database")
         } else {
             match kind {
-                Kind::Memory => tables.has_file_table(name).await.then_some("file"),
+                Kind::Memory => tables.file_path(name).map(|_| "file"),
                 Kind::File => tables.has_memory_table(name).then_some("in-memory"),
             }
         };
@@ -788,6 +747,49 @@ impl Statement {
     pub fn sql(&self) -> &str {
         &self.sql
     }
+}
+
+/// The columns of a CSV file with a header, inferred from its start.
+pub(crate) async fn csv_columns(
+    storage: &StorageRegistry,
+    uri: &str,
+) -> Result<Vec<ColumnInfo>, String> {
+    const SAMPLE_BYTES: u64 = 8 * 1024 * 1024;
+    let parsed = StorageUri::parse(uri).map_err(|e| e.to_string())?;
+    let store = storage.get_store(&parsed).map_err(|e| e.to_string())?;
+    let location = parsed.object_path();
+    let size = store.head(&location).await.map_err(|e| e.to_string())?.size;
+    let head = store
+        .get_range(&location, 0..size.min(SAMPLE_BYTES))
+        .await
+        .map_err(|e| e.to_string())?;
+    // A cut-off last line would infer wrong types.
+    let sample = if size > SAMPLE_BYTES {
+        let end = head
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(head.len(), |i| i + 1);
+        head.slice(..end)
+    } else {
+        head
+    };
+    let format = arrow_csv::reader::Format::default().with_header(true);
+    let inferred = arneb_connectors::files::infer_csv_columns(&format, &sample, None)
+        .map_err(|e| e.to_string())?
+        .schema;
+    // A column with no values reads as text.
+    let fields: Vec<arrow::datatypes::Field> = inferred
+        .fields()
+        .iter()
+        .map(|f| match f.data_type() {
+            arrow::datatypes::DataType::Null => f
+                .as_ref()
+                .clone()
+                .with_data_type(arrow::datatypes::DataType::Utf8),
+            _ => f.as_ref().clone(),
+        })
+        .collect();
+    columns_of(&arrow::datatypes::Schema::new(fields))
 }
 
 /// Arneb columns for an Arrow schema.

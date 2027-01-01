@@ -398,7 +398,7 @@ impl DataSource for IcebergDataSource {
             name_mapping: &self.name_mapping,
             pool: &ctx.memory_pool,
         };
-        let deleted_rows = planned.deletes().positions(reader, file).await?;
+        let (deleted_rows, deleted_memory) = planned.deletes().positions(reader, file).await?;
         let mut equality = planned.deletes().equality(reader, file).await?;
         let (store, path) = resolve(&self.storage, uri)
             .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
@@ -490,6 +490,8 @@ impl DataSource for IcebergDataSource {
             self.splits_per_file,
             &deleted_rows,
         )?;
+        // The stream has its own selection of the rows to read.
+        drop((deleted_rows, deleted_memory));
         let schema = output_schema.clone();
         let file_path = uri.clone();
         let stream = ParquetBatchStream::new(output_schema, stream, uri.clone()).with_adapter(

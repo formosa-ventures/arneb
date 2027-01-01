@@ -1,7 +1,11 @@
-//! Row-level deletes of format v2 (merge-on-read).
+//! Row-level deletes of formats v2 and v3 (merge-on-read).
 //!
 //! A **position delete** file lists rows as (data file, position). The rows
 //! of one data file become the positions the Parquet scan skips.
+//!
+//! A **deletion vector** ([`crate::deletion_vector`]) is the same for one
+//! data file, as a bitmap. It holds what older position delete files take
+//! from that file too, so those are not read.
 //!
 //! An **equality delete** file lists values of some columns; a row of an
 //! older data file is deleted when it has the same values (NULL equals
@@ -14,6 +18,7 @@
 //! | Delete | Sequence number | Partition |
 //! |--------|-----------------|-----------|
 //! | position | data's or newer | same spec and values, or names the file |
+//! | deletion vector | data's or newer | names the file |
 //! | equality | newer than data's | same spec and values, or an unpartitioned spec |
 
 use std::collections::{HashMap, HashSet};
@@ -33,6 +38,7 @@ use arneb_connectors::scan_adapter::{adapt_batch, ColumnSource};
 use arneb_connectors::storage::StorageRegistry;
 
 use crate::datasource::{resolve, FileColumnMap};
+use crate::deletion_vector::DeletionVector;
 use crate::manifest::{
     DataFile, DataFileContent, PartitionValue, DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID,
 };
@@ -59,6 +65,8 @@ pub(crate) struct ScanFile {
     /// What its rows can hold.
     pub contents: FileContents,
     sequence_number: i64,
+    /// Takes the place of `position`.
+    vector: Option<Arc<DeletionVector>>,
     /// Indices in [`Deletes::position`].
     position: Vec<usize>,
     /// Indices in [`Deletes::equality`].
@@ -132,6 +140,8 @@ impl ScanPlan {
     ) -> Result<Self, ConnectorError> {
         let mut plan = Deletes::default();
         let mut position = PositionIndex::default();
+        // By the data file they are about.
+        let mut vectors: HashMap<String, Vec<(i64, Arc<DeletionVector>)>> = HashMap::new();
         // Equality groups by scope (`None` = every data file) and columns.
         let mut groups: HashMap<(Option<Partition>, Vec<i32>), usize> = HashMap::new();
         let mut by_scope: HashMap<Option<Partition>, Vec<usize>> = HashMap::new();
@@ -142,16 +152,19 @@ impl ScanPlan {
                 sequence_number,
                 file,
             } = delete;
+            if file.content == DataFileContent::PositionDeletes && file.file_format == "PUFFIN" {
+                let (data_file, vector) = DeletionVector::new(table, file)?;
+                let of_file = vectors.entry(data_file).or_default();
+                of_file.push((sequence_number, Arc::new(vector)));
+                continue;
+            }
             if file.file_format != "PARQUET" {
-                let what = match file.file_format.as_str() {
-                    "PUFFIN" => "deletion vectors (format v3)".to_string(),
-                    format => format!("delete files in {format} format"),
-                };
                 return Err(ConnectorError::UnsupportedOperation(format!(
-                    "Iceberg table {table} has {what}, which are not supported (only Parquet \
-                     delete files are), e.g. '{}'. Compact the table (e.g. Trino `ALTER TABLE \
-                     ... EXECUTE optimize`) to make it readable",
-                    file.file_path
+                    "Iceberg table {table} has delete files in {} format, which are not \
+                     supported (only Parquet delete files and deletion vectors are), e.g. '{}'. \
+                     Compact the table (e.g. Trino `ALTER TABLE ... EXECUTE optimize`) to make \
+                     it readable",
+                    file.file_format, file.file_path
                 )));
             }
             if file.content != DataFileContent::EqualityDeletes {
@@ -197,7 +210,22 @@ impl ScanPlan {
         let mut files = Vec::with_capacity(data.len());
         for d in data {
             let partition = (d.spec_id, d.file.partition);
-            let positions = position.of(&partition, d.sequence_number, &d.file.file_path);
+            let of_file = vectors.get(&d.file.file_path).into_iter().flatten();
+            let mut of_file: Vec<_> = of_file.filter(|(n, _)| *n >= d.sequence_number).collect();
+            if of_file.len() > 1 {
+                return Err(ConnectorError::ReadError(format!(
+                    "Iceberg table {table}: '{}' has {} deletion vectors, but a file can have \
+                     only one",
+                    d.file.file_path,
+                    of_file.len()
+                )));
+            }
+            let vector = of_file.pop().map(|(_, vector)| vector.clone());
+            let positions = if vector.is_some() {
+                Vec::new()
+            } else {
+                position.of(&partition, d.sequence_number, &d.file.file_path)
+            };
             if !positions.is_empty() {
                 plan.concerned.insert(d.file.file_path.clone());
             }
@@ -215,6 +243,7 @@ impl ScanPlan {
                 uri: d.file.file_path,
                 contents: FileContents::new(partition, d.file.column_stats),
                 sequence_number: d.sequence_number,
+                vector,
                 position: positions,
                 equality,
             });
@@ -345,7 +374,7 @@ pub(crate) struct DeleteReader<'a> {
 }
 
 impl DeleteReader<'_> {
-    fn reservation(&self, name: &str) -> MemoryReservation {
+    pub(crate) fn reservation(&self, name: &str) -> MemoryReservation {
         MemoryConsumer::new(name).register(self.pool.clone())
     }
 
@@ -539,12 +568,16 @@ impl EqualityDeletes {
 }
 
 impl Deletes {
-    /// Positions of the rows position deletes take from `file`, ascending.
+    /// Positions of the rows position deletes or a deletion vector take from
+    /// `file`, ascending, and the memory reserved for them.
     pub(crate) async fn positions(
         &self,
         reader: DeleteReader<'_>,
         file: &ScanFile,
-    ) -> Result<Vec<u64>, ExecutionError> {
+    ) -> Result<(Vec<u64>, MemoryReservation), ExecutionError> {
+        if let Some(vector) = &file.vector {
+            return vector.positions(reader).await;
+        }
         let mut loading = Vec::with_capacity(file.position.len());
         for &i in &file.position {
             loading.push(self.position[i].load(reader, &self.concerned));
@@ -553,12 +586,16 @@ impl Deletes {
             .buffered(DELETE_FETCH_CONCURRENCY)
             .try_collect()
             .await?;
-        let mut all = Vec::new();
-        for positions in loaded {
-            all.extend(positions.by_file.get(&file.uri).into_iter().flatten());
+        let of_file = || loaded.iter().filter_map(|p| p.by_file.get(&file.uri));
+        let rows = of_file().map(Vec::len).sum::<usize>();
+        let mut memory = reader.reservation("iceberg deleted positions");
+        memory.try_grow(rows * size_of::<u64>())?;
+        let mut all = Vec::with_capacity(rows);
+        for positions in of_file() {
+            all.extend_from_slice(positions);
         }
         sort_positions(&mut all);
-        Ok(all)
+        Ok((all, memory))
     }
 
     /// The equality deletes to check rows of `file` against.

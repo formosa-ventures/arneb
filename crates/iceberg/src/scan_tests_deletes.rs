@@ -24,6 +24,7 @@ use arneb_connectors::storage::StorageRegistry;
 use arneb_execution::{DataSource, ScanContext};
 
 use crate::datasource::create_data_source;
+use crate::deletion_vector::encode;
 use crate::manifest::fixtures::{avro_file, MANIFEST_LIST_SCHEMA};
 use crate::manifest::{DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID};
 use crate::scan_tests::{eq, field, scan_rows};
@@ -46,7 +47,10 @@ const MANIFEST_SCHEMA: &str = r#"{
             {"name": "key", "type": "int"}, {"name": "value", "type": "bytes"}]}}]},
         {"name": "upper_bounds", "type": ["null", {"type": "array", "items": "k126_v127"}]},
         {"name": "equality_ids", "type": ["null", {"type": "array", "items": "int"}]},
-        {"name": "referenced_data_file", "type": ["null", "string"]}
+        {"name": "referenced_data_file", "type": ["null", "string"]},
+        {"name": "record_count", "type": ["null", "long"]},
+        {"name": "content_offset", "type": ["null", "long"]},
+        {"name": "content_size_in_bytes", "type": ["null", "long"]}
       ]}}
   ]}"#;
 
@@ -73,6 +77,9 @@ pub(crate) struct File {
     /// Bounds of a position delete file's paths or a data file's `id`.
     pub(crate) bounds: Option<(Vec<u8>, Vec<u8>)>,
     pub(crate) format: Option<&'static str>,
+    pub(crate) record_count: Option<i64>,
+    /// Offset and length of a deletion vector.
+    pub(crate) blob: Option<(i64, i64)>,
     /// `None`: the file does not exist, so reading it fails.
     pub(crate) bytes: Option<Vec<u8>>,
     /// The manifest list has a summary of the file's partition.
@@ -136,6 +143,23 @@ pub(crate) fn positions(name: &'static str, sequence_number: i64, rows: &[(&str,
                 longs(rows.iter().map(|(_, p)| *p)),
             ),
         ])),
+        ..Default::default()
+    }
+}
+
+/// The deletion vector of `data_file`, in a Puffin file with other bytes
+/// around it.
+fn vector(name: &'static str, sequence_number: i64, data_file: &str, rows: &[u64]) -> File {
+    let blob = encode(rows.iter().copied());
+    File {
+        content: 1,
+        name,
+        sequence_number,
+        format: Some("PUFFIN"),
+        referenced: Some(uri(data_file)),
+        record_count: Some(rows.len() as i64),
+        blob: Some((4, blob.len() as i64)),
+        bytes: Some([b"PFA1", &blob[..], b"footer"].concat()),
         ..Default::default()
     }
 }
@@ -226,6 +250,18 @@ impl File {
                     (
                         "referenced_data_file".into(),
                         some(self.referenced.clone().map(Value::String)),
+                    ),
+                    (
+                        "record_count".into(),
+                        some(self.record_count.map(Value::Long)),
+                    ),
+                    (
+                        "content_offset".into(),
+                        some(self.blob.map(|b| Value::Long(b.0))),
+                    ),
+                    (
+                        "content_size_in_bytes".into(),
+                        some(self.blob.map(|b| Value::Long(b.1))),
                     ),
                 ]),
             ),
@@ -564,14 +600,146 @@ async fn delete_files_are_read_once_and_counted() {
 }
 
 #[tokio::test]
+async fn a_deletion_vector_deletes_rows_of_its_data_file() {
+    let files = [
+        data("a", 1, &ABC).in_region(1),
+        data("b", 1, &ABC),
+        vector("va", 2, "a", &[0, 2]).in_region(1),
+        vector("vb", 2, "b", &[1]),
+        // Of a file that is not in the table: never read.
+        File {
+            bytes: None,
+            ..vector("vc", 2, "gone", &[1])
+        },
+    ];
+    assert_eq!(rows(&files).await, ["1|a", "2|b", "3|c"]);
+    // Also when the table has the file twice.
+    let files = [
+        data("a", 1, &ABC),
+        data("a", 1, &ABC),
+        vector("v", 2, "a", &[0, 1]),
+    ];
+    assert_eq!(rows(&files).await, ["3|c", "3|c"]);
+    // As with position deletes, up to its own sequence number.
+    for (number, left) in [(4, 3), (5, 2), (6, 2)] {
+        let files = [data("a", 5, &ABC), vector("v", number, "a", &[1])];
+        assert_eq!(rows(&files).await.len(), left, "{number}");
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_vector_replaces_position_deletes_only() {
+    let files = [
+        data("a", 1, &ABC),
+        data("b", 1, &ABC),
+        // Still applies to `b`.
+        positions("p", 2, &[("a", 0), ("b", 0), ("b", 1)]),
+        vector("v", 3, "a", &[1]),
+        equality("e", 3, vec![("id", 1, longs([3]))]),
+    ];
+    assert_eq!(rows(&files).await, ["1|a"]);
+    let files = [
+        data("a", 1, &ABC),
+        File {
+            bytes: None,
+            ..positions("p", 2, &[("a", 0)])
+        },
+        vector("v", 3, "a", &[1]),
+    ];
+    assert_eq!(rows(&files).await, ["1|a", "3|c"]);
+}
+
+#[tokio::test]
+async fn a_deletion_vector_combines_with_filters_and_splits() {
+    let all: Vec<(i64, Option<&str>)> = (0..95).map(|i| (i, None)).collect();
+    let deleted: Vec<u64> = (0..95).filter(|i| i % 7 == 0 || *i > 60).collect();
+    let table = Table::new(&[data("a", 1, &all), vector("v", 2, "a", &deleted)]).await;
+    for parallelism in [1, 3, 10, 40] {
+        let ds = table.source(parallelism).await.unwrap();
+        let nothing = ScanContext::default().with_projection(vec![]);
+        assert_eq!(scan_rows(&ds, nothing).await.len(), 95 - deleted.len());
+        for id in [33, 35, 94] {
+            let one = ScanContext::default()
+                .with_projection(vec![0])
+                .with_filters(vec![eq(0, ScalarValue::Int64(id))]);
+            let live = !deleted.contains(&(id as u64));
+            assert_eq!(scan_rows(&ds, one).await.len(), usize::from(live));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_deletion_vector_is_read_once_and_counted() {
+    let all: Vec<(i64, Option<&str>)> = (0..95).map(|i| (i, None)).collect();
+    let table = Table::new(&[data("a", 1, &all), vector("v", 2, "a", &[1, 2])]).await;
+    let context = |bytes| {
+        let pool: Arc<dyn MemoryPool> = Arc::new(GreedyMemoryPool::new(bytes));
+        let ctx = ScanContext {
+            memory_pool: pool.clone(),
+            ..Default::default()
+        };
+        (ctx, pool)
+    };
+    let ds = table.source(5).await.unwrap();
+    let error = ds.scan(&context(8).0, 0).await.err().unwrap();
+    assert!(
+        matches!(
+            error,
+            arneb_common::error::ExecutionError::ResourceExhausted { .. }
+        ),
+        "{error:?}"
+    );
+    let (ctx, pool) = context(1 << 20);
+    drop(ds.scan(&ctx, 0).await.unwrap());
+    assert!(pool.reserved() > 0);
+    table.store.delete(&Table::path(&uri("v"))).await.unwrap();
+    assert_eq!(scan_rows(&ds, ctx).await.len(), 93);
+    drop(ds);
+    assert_eq!(pool.reserved(), 0);
+}
+
+#[tokio::test]
 async fn deletes_that_cannot_be_applied_are_an_error() {
-    let vector = File {
-        format: Some("PUFFIN"),
+    let good = || vector("v", 2, "a", &[0]);
+    let orc = File {
+        format: Some("ORC"),
         ..positions("p", 2, &[("a", 0)])
     };
+    let equality_puffin = File {
+        content: 2,
+        ..good()
+    };
+    let nowhere = File {
+        blob: None,
+        ..good()
+    };
+    let of_no_file = File {
+        referenced: None,
+        ..good()
+    };
+    let miscounted = File {
+        record_count: Some(2),
+        ..good()
+    };
+    let misplaced = File {
+        blob: good().blob.map(|(at, length)| (at + 1, length)),
+        ..good()
+    };
     let nested = equality("e", 2, vec![("x", 77, longs([1]))]);
-    for (file, says) in [(vector, "deletion vectors"), (nested, "field 77")] {
-        let table = Table::new(&[data("a", 1, &ABC), file]).await;
+    for (files, says) in [
+        (vec![orc], "delete files in ORC format"),
+        (vec![equality_puffin], "delete files in PUFFIN format"),
+        (vec![nowhere], "content_offset"),
+        (vec![of_no_file], "referenced_data_file"),
+        (vec![miscounted], "the manifest says 2"),
+        (vec![misplaced], "deletion vector at byte 5"),
+        (
+            vec![good(), vector("v2", 3, "a", &[1])],
+            "has 2 deletion vectors",
+        ),
+        (vec![nested], "field 77"),
+    ] {
+        let table = Table::new(&[vec![data("a", 1, &ABC)], files].concat()).await;
         let source = table.source(1).await.unwrap();
         let error = source.scan(&ScanContext::default(), 0).await.err();
         let error = error.unwrap().to_string();

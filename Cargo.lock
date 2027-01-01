@@ -432,6 +432,7 @@ dependencies = [
  "object_store",
  "parquet",
  "reqwest",
+ "roaring",
  "serde",
  "serde_json",
  "tokio",

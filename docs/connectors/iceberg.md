@@ -407,6 +407,7 @@ filters on a field do not skip files. See
 | Iceberg tables in a Hive Metastore (via a `hive` catalog) | ✅ |
 | Iceberg REST catalogs (via an `iceberg` catalog) | ✅ OAuth2 client credentials, bearer token or no authentication |
 | Format v1 and v2 metadata | ✅ |
+| Format v3 tables, read-only | ⚠️ Without [default values of columns](#format-v3) |
 | Current-snapshot reads, pinned per query (consistent across workers) | ✅ |
 | Parquet data files | ✅ |
 | Schema evolution resolved by field ID | ✅ |
@@ -414,7 +415,8 @@ filters on a field do not skip files. See
 | Table statistics for the planner (`total-records`, `total-files-size`) | ✅ |
 | File pruning from manifest column bounds / partition values, and manifest pruning from partition summaries | ✅ See [below](#file-pruning) |
 | Row-level deletes, format v2 (position and equality delete files, in Parquet) | ✅ See [below](#row-level-deletes) |
-| Deletion vectors (format v3), and ORC or Avro delete files | ❌ The query fails with an error |
+| Deletion vectors (format v3) | ✅ See [below](#row-level-deletes) |
+| ORC or Avro delete files | ❌ The query fails with an error |
 | ORC and Avro data files | ❌ The query fails with an error |
 | `INSERT`, `CREATE TABLE` and `DROP TABLE` in a REST catalog | ✅ Off by default, see [Writing](#writing) |
 | `INSERT` into tables in a Hive Metastore | ✅ Off by default, see [Tables in a Hive Metastore](#tables-in-a-hive-metastore) |
@@ -463,12 +465,16 @@ itself.
 ### Row-level deletes
 
 A merge-on-read `DELETE`, `UPDATE`, or `MERGE` leaves the data files as they
-are and writes delete files next to them. Arneb applies both kinds of format
-v2 while it scans:
+are and writes delete files next to them. Arneb applies all of them while it
+scans:
 
 - **Position deletes** (Trino, Spark) name rows by file and position.
 - **Equality deletes** (Flink upserts) name rows by the values of some
   columns.
+- **Deletion vectors** take the place of position deletes in format v3 tables.
+  Each is a bitmap of the deleted rows of one data file. In a table upgraded
+  from format v2, a data file with a deletion vector no longer needs its older
+  position deletes, and Arneb does not read them for it.
 
 The delete files a scan needs are read once per scan (on a worker: once per
 task) and kept in memory until it ends. They count towards the
@@ -480,9 +486,22 @@ Trino's `ALTER TABLE t EXECUTE optimize` or Spark's `rewrite_data_files`.
 The row count the planner estimates with comes from the snapshot's
 `total-records`, which still counts deleted rows.
 
-A table with a live delete file Arneb cannot read (a format v3 deletion
-vector, an ORC or Avro delete file) fails with an error rather than return
-deleted rows. Compacting it makes it readable.
+A table with a live delete file Arneb cannot read (an ORC or Avro delete file)
+fails with an error rather than return deleted rows. Compacting it makes it
+readable. A deletion vector that is damaged, or that does not match its
+manifest entry, is an error too.
+
+### Format v3
+
+Arneb reads format v3 tables but does not write them. Columns of the types
+that are new in v3 and that Arneb does not know, such as `variant`, are hidden
+and a warning is logged.
+
+::: warning
+Default values of columns are not applied yet. If a column was added with a
+default (such as Trino's `ALTER TABLE t ADD COLUMN c integer DEFAULT 42`), rows
+written before that read as `NULL` instead of the default.
+:::
 
 ## Local Walkthrough
 

@@ -17,7 +17,7 @@
 
 set -euo pipefail
 
-NAMES="postgresql mysql mariadb clickhouse sqlserver mongodb kafka"
+NAMES="postgresql mysql mariadb clickhouse sqlserver oracle mongodb kafka"
 
 usage() {
     echo "Usage: $0 <name> [--keep] [-- <cargo test arguments>]"
@@ -39,7 +39,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$name" ]] || usage 2 >&2
 
-# The addresses are those of the `test` job in .github/workflows/ci.yml.
+# The addresses are those of the `test` jobs in .github/workflows/ci.yml.
 tests=()
 case "$name" in
     postgresql)
@@ -57,6 +57,9 @@ case "$name" in
     sqlserver)
         services=(sqlserver); package=arneb-sqlserver
         export ARNEB_TEST_SQLSERVER_URL="sqlserver://arneb:arneb@127.0.0.1:${SQLSERVER_HOST_PORT:-1434}/arneb" ;;
+    oracle)
+        services=(oracle); package=arneb-oracle
+        export ARNEB_TEST_ORACLE_URL="oracle://arneb:arneb@127.0.0.1:${ORACLE_HOST_PORT:-1522}/FREEPDB1" ;;
     mongodb)
         services=(mongodb); package=arneb-mongodb
         export ARNEB_TEST_MONGODB_URL="mongodb://127.0.0.1:${MONGODB_HOST_PORT:-27018}" ;;

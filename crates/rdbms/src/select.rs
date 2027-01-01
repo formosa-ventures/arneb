@@ -93,7 +93,8 @@ pub(crate) fn select_from(
     };
     let mut sql = build_select_with_filters(from, &select_list, translation, split, dialect);
     if let (Some(n), None) = (limit, top) {
-        sql.push_str(&format!(" LIMIT {n}"));
+        sql.push(' ');
+        sql.push_str(&dialect.row_limit(n));
     }
     Ok(sql)
 }

@@ -40,6 +40,7 @@ import concurrent.futures
 import http.server
 import json
 import os
+import random
 import re
 import shlex
 import signal
@@ -178,10 +179,25 @@ class Metastore:
                 pass
 
 
+# A node's Web UI is at its port + 1000, so every second thousand is left out.
+PORTS = [port for port in range(20_000, 32_000) if port // 1000 % 2 == 0]
+random.shuffle(PORTS)
+PORTS_LOCK = threading.Lock()
+
+
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+    """A port that stays free until its node binds it: each is given out once,
+    and all are below those the system gives to outgoing connections, which
+    the nodes that already run keep opening."""
+    while True:
+        with PORTS_LOCK:
+            port = PORTS.pop()
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+                return port
+            except OSError:
+                continue
 
 
 class Arneb:

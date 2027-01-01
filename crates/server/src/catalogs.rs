@@ -599,6 +599,7 @@ impl LiveCatalogs {
             "mysql" => build_mysql(spec).await,
             "clickhouse" => build_clickhouse(spec).await,
             "sqlserver" => build_sqlserver(spec).await,
+            "oracle" => build_oracle(spec).await,
             "kafka" => build_kafka(spec).await,
             "mongodb" => build_mongodb(spec).await,
             "elasticsearch" | "opensearch" => build_elasticsearch(spec).await,
@@ -1410,6 +1411,38 @@ async fn build_sqlserver(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBu
     })
 }
 
+/// Oracle. A bad config is `Invalid`; a failed connection `Unreachable`
+/// (the connector's errors never carry the password).
+async fn build_oracle(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
+    let config = spec
+        .oracle_config()
+        .map_err(|e| CatalogBuildError::Invalid(e.to_string()))?;
+    let target = config.display_target();
+    let catalog = arneb_oracle::OracleCatalog::connect(&spec.name, config)
+        .await
+        .map_err(|e| CatalogBuildError::Unreachable(e.to_string()))?;
+    let c = catalog.config();
+    tracing::info!(
+        catalog = %spec.name,
+        target = %target,
+        server_version = catalog.server_version(),
+        max_connections = c.max_connections,
+        split_min_rows = c.split_min_rows,
+        max_splits = c.max_splits,
+        connect_timeout_secs = c.connect_timeout_secs,
+        pool_wait_timeout_secs = c.pool_wait_timeout_secs,
+        domain_compaction_threshold = c.domain_compaction_threshold,
+        unconstrained_numeric_scale = c.unconstrained_numeric_scale,
+        ssl_mode = %c.ssl_mode,
+        "connected to oracle"
+    );
+    let connector = Arc::new(catalog.connector_factory());
+    Ok(BuiltCatalog {
+        provider: Arc::new(catalog),
+        connector,
+    })
+}
+
 /// Elasticsearch or OpenSearch. A bad config is `Invalid`; a failed connection
 /// `Unreachable` (the connector's errors never carry the password).
 async fn build_elasticsearch(spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
@@ -1452,7 +1485,7 @@ pub(crate) fn same_spec(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 /// Checks a runtime catalog spec (D6): the name is 1–63 characters of
 /// `[a-z0-9_]` starting with a letter and not reserved; the type is `hive`
 /// (with `metastore_uri`), `iceberg` (with a valid `uri`), `postgresql`, `mysql`,
-/// `clickhouse`, `sqlserver`, `kafka`, `mongodb`, `elasticsearch` or `opensearch` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
+/// `clickhouse`, `sqlserver`, `oracle`, `kafka`, `mongodb`, `elasticsearch` or `opensearch` (with a valid `connection_url` and settings). The message never carries a secret. Only a create checks
 /// the name: an update or drop of an existing catalog uses
 /// [`validate_spec_fields`], since config-seeded catalogs (such as
 /// `pg-prod`) were never held to the name rule.
@@ -1523,6 +1556,11 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
             ms.validate_url()
                 .map_err(|e| format!("catalog '{name}': {e}"))?;
         }
+        "oracle" => {
+            let ora = spec.oracle_config().map_err(|e| e.to_string())?;
+            ora.validate_url()
+                .map_err(|e| format!("catalog '{name}': {e}"))?;
+        }
         "elasticsearch" | "opensearch" => {
             let es = spec.elasticsearch_config().map_err(|e| e.to_string())?;
             es.validate()
@@ -1531,7 +1569,7 @@ pub fn validate_spec_fields(spec: &CatalogConfig) -> Result<(), String> {
         other => {
             return Err(format!(
                 "unsupported catalog type '{other}' (expected hive, iceberg, postgresql, mysql, \
-                 clickhouse, sqlserver, kafka, mongodb, elasticsearch or opensearch)"
+                 clickhouse, sqlserver, oracle, kafka, mongodb, elasticsearch or opensearch)"
             ))
         }
     }
@@ -2023,7 +2061,7 @@ pub fn same_destination(a: &CatalogConfig, b: &CatalogConfig) -> bool {
 }
 
 /// Whether a catalog of `catalog_type` accepts `url` as its
-/// `connection_url`. A `mysql`, `clickhouse`, `sqlserver`, `kafka`, `mongodb`,
+/// `connection_url`. A `mysql`, `clickhouse`, `sqlserver`, `oracle`, `kafka`, `mongodb`,
 /// `elasticsearch` or `opensearch` URL that validates carries no password (the
 /// connector refuses one); any other type is read as
 /// PostgreSQL's.
@@ -2040,6 +2078,7 @@ fn url_validates(catalog_type: &str, url: &str) -> bool {
         "sqlserver" => arneb_sqlserver::SqlServerConfig::new(url)
             .validate_url()
             .is_ok(),
+        "oracle" => arneb_oracle::OracleConfig::new(url).validate_url().is_ok(),
         "elasticsearch" | "opensearch" => arneb_elasticsearch::ElasticsearchConfig::new(url)
             .validate()
             .is_ok(),
@@ -2051,13 +2090,14 @@ fn url_validates(catalog_type: &str, url: &str) -> bool {
 
 /// The scheme prefix a refused URL of `catalog_type` keeps when redacted:
 /// `mysql://` (any case) for a `mysql` catalog, `http://` or `https://` for a
-/// `clickhouse`, `elasticsearch` or `opensearch` one, `sqlserver://` for a `sqlserver` one,
+/// `clickhouse`, `elasticsearch` or `opensearch` one, `sqlserver://` for a `sqlserver` one, `oracle://` for an `oracle` one,
 /// `kafka://` for a `kafka` one, `mongodb://` or `mongodb+srv://` for a `mongodb` one, `postgresql://` or `postgres://` otherwise.
 fn scheme_len(catalog_type: &str, url: &str) -> Option<usize> {
     let schemes: &[&str] = match catalog_type {
         "mysql" => &["mysql://"],
         "clickhouse" | "elasticsearch" | "opensearch" => &["http://", "https://"],
         "sqlserver" => &["sqlserver://"],
+        "oracle" => &["oracle://"],
         "kafka" => &["kafka://"],
         "mongodb" => &["mongodb://", "mongodb+srv://"],
         _ => return pg_scheme_len(url),
@@ -3677,6 +3717,39 @@ mod tests {
             "SQLSERVER://app:hunter2@db/sales",
             "sqlserver://db/sales;password=hunter2",
             "Server=db;Password=hunter2",
+        ] {
+            let s = with(url);
+            let e = validate_spec(&s).unwrap_err();
+            assert!(!e.contains("hunter2"), "{e}");
+            let shown = redacted_spec(&s);
+            assert!(!shown.to_string().contains("hunter2"), "{shown}");
+            let kept = shown["connection_url"].as_str().unwrap();
+            assert!(kept.ends_with(REDACTED), "{kept}");
+        }
+    }
+
+    /// A `oracle` spec: like `mysql`, its URL may not carry a password.
+    #[test]
+    fn oracle_specs_validate_and_redact() {
+        let with = |url: &str| {
+            spec(serde_json::json!({
+                "name": "ora", "type": "oracle",
+                "connection_url": url, "user": "app", "password": "hunter2"
+            }))
+        };
+        let ok = with("oracle://db.internal:1521/sales");
+        assert_eq!(validate_spec(&ok), Ok(()));
+        let shown = redacted_spec(&ok);
+        assert_eq!(shown["connection_url"], "oracle://db.internal:1521/sales");
+        assert_eq!(shown["password"], REDACTED);
+        assert_eq!(secret_fields(&ok), vec!["password"]);
+        assert!(!same_destination(&ok, &with("oracle://elsewhere/sales")));
+
+        for url in [
+            "oracle://app:hunter2@db/sales",
+            "ORACLE://app:hunter2@db/sales",
+            "oracle://db/sales?password=hunter2",
+            "app/hunter2@db/sales",
         ] {
             let s = with(url);
             let e = validate_spec(&s).unwrap_err();

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate the mixed-layout TPC-H query sets (benchmarks/tpch/queries-mixed,
 benchmarks/tpch/queries-mixed-mysql, benchmarks/tpch/queries-mixed-clickhouse,
-benchmarks/tpch/queries-mixed-sqlserver).
+benchmarks/tpch/queries-mixed-sqlserver, benchmarks/tpch/queries-mixed-oracle).
 
 Mixed layout: the six dimension tables live in a remote database
 (PostgreSQL, or MySQL or ClickHouse with --remote-catalog), the two fact tables in
@@ -25,6 +25,8 @@ Usage:
         --dst benchmarks/tpch/queries-mixed-clickhouse           # ClickHouse dimensions
     python3 benchmarks/tpch/scripts/qualify_queries.py --remote-catalog sqlserver \
         --dst benchmarks/tpch/queries-mixed-sqlserver            # SQL Server dimensions
+    python3 benchmarks/tpch/scripts/qualify_queries.py --remote-catalog oracle \
+        --dst benchmarks/tpch/queries-mixed-oracle               # Oracle dimensions
 """
 import argparse
 import re

@@ -609,7 +609,10 @@ mod tests {
         use tokio::io::AsyncReadExt;
 
         let certificates = tokio_rustls::rustls::server::ResolvesServerCertUsingSni::new();
-        let config = tokio_rustls::rustls::ServerConfig::builder()
+        let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+        let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
             .with_no_client_auth()
             .with_cert_resolver(Arc::new(certificates));
         let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();

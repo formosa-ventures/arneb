@@ -42,7 +42,7 @@ jobs:
           retention-days: 1
 
   # `test` in ci.yml without the PostgreSQL, MySQL, ClickHouse, SQL Server,
-  # MongoDB, Kafka and Elasticsearch servers: macOS runners have no Docker, and
+  # Oracle, MongoDB, Kafka and Elasticsearch servers: macOS runners have no Docker, and
   # the live tests skip themselves.
   test:
     name: Test (macOS)

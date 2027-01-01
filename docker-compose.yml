@@ -19,6 +19,8 @@
 #   docker compose run --rm clickhouse-tpch-seed # TPC-H dimensions into clickhouse.tpch_mixed
 #   docker compose up -d sqlserver          # SQL Server for the sqlserver connector
 #   docker compose run --rm sqlserver-tpch-seed # TPC-H dimensions into sqlserver.tpch_mixed
+#   docker compose up -d oracle             # Oracle for the oracle connector
+#   docker compose run --rm oracle-tpch-seed # TPC-H dimensions into oracle.tpch_mixed
 #   docker compose up -d kafka              # Kafka for the kafka connector
 #   docker compose up -d mongodb            # MongoDB for the mongodb connector
 #   docker compose up -d elasticsearch opensearch # for the elasticsearch connector
@@ -541,6 +543,51 @@ services:
       - sqlserver
       - sqlserver-tpch-seed
 
+  # TPC-H dimension tables in Oracle (oracle.tpch_mixed) for the mixed layout
+  # with Oracle in place of PostgreSQL. Run the Hive seed at the same TPCH_SF /
+  # TPCH_DECIMAL. See docker/oracle-tpch-seed/seed.sh.
+  oracle-tpch-seed:
+    image: trinodb/trino:484
+    volumes:
+      - ./docker/oracle-tpch-seed:/seed
+      - ./docker/tpch-seed:/tables:ro
+    entrypoint: ["/bin/bash", "/seed/seed.sh"]
+    environment:
+      TPCH_SF: ${TPCH_SF:-sf1}
+      TPCH_DECIMAL: ${TPCH_DECIMAL:-0}
+      TRINO_SERVER: trino:8080
+    depends_on:
+      trino:
+        condition: service_healthy
+      oracle:
+        condition: service_healthy
+    profiles:
+      - oracle-tpch-seed
+
+  # Oracle Database Free for Arneb's `oracle` catalog (crates/oracle) and the
+  # bundled Trino's `oracle` catalog over the same server. The image (amd64
+  # and arm64) is https://github.com/gvenzl/oci-oracle-free; Oracle's "Free
+  # Use Terms and Conditions" apply to the database in it. It loads the
+  # fixture when the `oracle-data` volume is empty, and is healthy after that.
+  oracle:
+    image: gvenzl/oracle-free:23.26.4-slim-faststart
+    environment:
+      ORACLE_PASSWORD: arneb
+    ports:
+      - "127.0.0.1:${ORACLE_HOST_PORT:-1522}:1521"
+    volumes:
+      - ./docker/oracle/init:/container-entrypoint-initdb.d:ro
+      - oracle-data:/opt/oracle/oradata
+    healthcheck:
+      test: ["CMD", "healthcheck.sh"]
+      interval: 5s
+      timeout: 10s
+      retries: 60
+      start_period: 60s
+    profiles:
+      - oracle
+      - oracle-tpch-seed
+
   # Kafka for Arneb's `kafka` catalog (crates/kafka): one node, no volume.
   # Plaintext on 9094, SASL on 9095 and SASL with TLS on 9096; see
   # docker/kafka/start.sh for the user and the certificates. The live tests
@@ -682,3 +729,4 @@ volumes:
   mariadb-data:
   clickhouse-data:
   sqlserver-data:
+  oracle-data:

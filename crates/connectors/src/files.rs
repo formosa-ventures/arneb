@@ -28,7 +28,7 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 
-use crate::parquet_scan::{self, ParquetBatchStream};
+use crate::parquet_scan::{self, FileSplit, FileSplits, ParquetBatchStream};
 use crate::scan_adapter::{adapt_batch, literal_types_match, remap_filter, ColumnSource};
 use crate::storage::{local_path, split_uri, StorageRegistry, StorageScheme, StorageUri};
 use crate::ConnectorFactory;
@@ -44,6 +44,9 @@ const PATHS_PROPERTY: &str = "files.paths";
 /// Table property: what errors call each of those files, as a JSON array:
 /// its path as the statement wrote it. Left out when that is its URI.
 const NAMES_PROPERTY: &str = "files.names";
+
+/// Scan property with the sizes of the files in bytes, as a JSON array.
+const SIZES_PROPERTY: &str = "files.sizes";
 /// Table property: the files' format.
 const FORMAT_PROPERTY: &str = "files.format";
 /// Table property: `true` when the files' columns are matched by name
@@ -1058,6 +1061,11 @@ impl TableProvider for FilesTable {
             ),
         ]);
         properties.extend(self.format.properties());
+        if matches!(self.format, FilesFormat::Parquet) {
+            let sizes: Vec<u64> = self.files.iter().map(|f| f.size).collect();
+            let sizes = serde_json::to_string(&sizes).expect("numbers serialize to JSON");
+            properties.insert(SIZES_PROPERTY.to_string(), sizes);
+        }
         if names != uris {
             properties.insert(NAMES_PROPERTY.to_string(), encode_paths(&names));
         }
@@ -1136,14 +1144,25 @@ impl ConnectorFactory for FilesConnectorFactory {
         let union_by_name = properties.get(UNION_PROPERTY).is_some_and(|v| v == "true");
         match format {
             FilesFormat::Parquet => {
-                let splits_per_file = parquet_scan::splits_per_file(
-                    files.len(),
-                    parquet_scan::scan_parallelism(properties),
-                );
+                let target = parquet_scan::scan_parallelism(properties);
+                let sizes: Option<Vec<u64>> = match properties.get(SIZES_PROPERTY) {
+                    Some(sizes) => Some(serde_json::from_str(sizes).map_err(|e| {
+                        ConnectorError::ReadError(format!(
+                            "file scan {table}: {SIZES_PROPERTY} is not a JSON array of sizes: {e}"
+                        ))
+                    })?),
+                    None => None,
+                };
+                let splits = match sizes {
+                    Some(sizes) if sizes.len() == files.len() => {
+                        FileSplits::by_size(&sizes, target)
+                    }
+                    _ => FileSplits::even(files.len(), target),
+                };
                 Ok(Arc::new(ParquetFilesDataSource {
                     schema: schema.to_vec(),
                     files,
-                    splits_per_file,
+                    splits,
                     union_by_name,
                 }))
             }
@@ -1175,12 +1194,12 @@ impl ScanFile {
     }
 }
 
-/// Reads Parquet files with one schema, each as `splits_per_file`
+/// Reads Parquet files with one schema, each as one or more
 /// partitions.
 struct ParquetFilesDataSource {
     schema: Vec<ColumnInfo>,
     files: Vec<ScanFile>,
-    splits_per_file: usize,
+    splits: FileSplits,
     /// Match each file's columns to the table's by name.
     union_by_name: bool,
 }
@@ -1189,7 +1208,7 @@ impl fmt::Debug for ParquetFilesDataSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ParquetFilesDataSource")
             .field("files", &self.files.len())
-            .field("splits_per_file", &self.splits_per_file)
+            .field("partitions", &self.splits.partition_count())
             .finish()
     }
 }
@@ -1201,7 +1220,7 @@ impl DataSource for ParquetFilesDataSource {
     }
 
     fn partition_count(&self) -> usize {
-        (self.files.len() * self.splits_per_file).max(1)
+        self.splits.partition_count()
     }
 
     async fn scan(
@@ -1219,17 +1238,12 @@ impl DataSource for ParquetFilesDataSource {
         if self.files.is_empty() {
             return Ok(stream_from_batches(output_schema, vec![]));
         }
-        let (file_idx, split_idx) = parquet_scan::split_index(
-            "ParquetFilesDataSource",
-            partition,
-            self.files.len(),
-            self.splits_per_file,
-        )?;
-        let ScanFile { store, path, name } = &self.files[file_idx];
+        let at = self.splits.locate("ParquetFilesDataSource", partition)?;
+        let ScanFile { store, path, name } = &self.files[at.file];
         let builder = parquet_scan::open_named_parquet_builder(store, path, name).await?;
         if self.union_by_name {
             return self
-                .scan_by_name(ctx, builder, name, output_schema, split_idx)
+                .scan_by_name(ctx, builder, name, output_schema, at)
                 .await;
         }
         // The file has the table's columns, but a table can say `LargeUtf8`
@@ -1263,8 +1277,8 @@ impl DataSource for ParquetFilesDataSource {
         let buffer_bytes = parquet_scan::split_buffer_bytes(
             builder.metadata(),
             ctx.projection.as_deref(),
-            split_idx,
-            self.splits_per_file,
+            at.split,
+            at.splits,
         ) + crate::parquet_pushdown::row_filter_set_bytes(&filters);
         let stream = parquet_scan::build_split_stream(
             builder,
@@ -1273,8 +1287,8 @@ impl DataSource for ParquetFilesDataSource {
             &domains,
             ctx.projection.as_deref(),
             ctx.batch_size,
-            split_idx,
-            self.splits_per_file,
+            at.split,
+            at.splits,
         )?;
         let schema = output_schema.clone();
         let file = name.clone();
@@ -1336,7 +1350,7 @@ impl ParquetFilesDataSource {
         builder: parquet::arrow::ParquetRecordBatchStreamBuilder<parquet_scan::ParquetObjectReader>,
         name: &str,
         output_schema: arrow::datatypes::SchemaRef,
-        split_idx: usize,
+        at: FileSplit,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let file_schema = builder.schema().clone();
         let projection: Vec<usize> = match &ctx.projection {
@@ -1383,12 +1397,9 @@ impl ParquetFilesDataSource {
             .filter(|f| literal_types_match(f, &self.schema))
             .filter_map(|f| remap_filter(f, &root_for))
             .collect();
-        let buffer_bytes = parquet_scan::split_buffer_bytes(
-            builder.metadata(),
-            Some(&roots),
-            split_idx,
-            self.splits_per_file,
-        ) + crate::parquet_pushdown::row_filter_set_bytes(&filters);
+        let buffer_bytes =
+            parquet_scan::split_buffer_bytes(builder.metadata(), Some(&roots), at.split, at.splits)
+                + crate::parquet_pushdown::row_filter_set_bytes(&filters);
         let stream = parquet_scan::build_split_stream(
             builder,
             &name,
@@ -1397,8 +1408,8 @@ impl ParquetFilesDataSource {
             &[],
             Some(&roots),
             ctx.batch_size,
-            split_idx,
-            self.splits_per_file,
+            at.split,
+            at.splits,
         )?;
         let schema = output_schema.clone();
         let file = name.to_string();
@@ -2747,6 +2758,67 @@ mod tests {
                 }
             }
             assert_eq!(rows, 2, "{projection:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_large_file_is_cut_finer_than_the_others() {
+        use arrow::array::{Int64Array, RecordBatch};
+        use arrow::datatypes::{DataType as ArrowType, Field, Schema};
+
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let storage = Arc::new(StorageRegistry::new());
+        storage.register_store("s3://b", Arc::clone(&store));
+        let schema = Arc::new(Schema::new(vec![Field::new("a", ArrowType::Int64, true)]));
+        for (key, rows) in [("t/0.parquet", 20_000), ("t/1.parquet", 1)] {
+            let column = Arc::new(Int64Array::from_iter_values(0..rows));
+            let batch = RecordBatch::try_new(schema.clone(), vec![column]).unwrap();
+            let mut file = Vec::new();
+            let mut writer =
+                parquet::arrow::ArrowWriter::try_new(&mut file, schema.clone(), None).unwrap();
+            writer.write(&batch).unwrap();
+            writer.close().unwrap();
+            let key = ObjectPath::from(key);
+            store.put(&key, file.into()).await.unwrap();
+        }
+        let files = list_files(&storage, "s3://b/t/*.parquet").await.unwrap();
+        let table = parquet_table(&storage, "s3://b/t/*.parquet", files, false)
+            .await
+            .unwrap();
+        let reference = TableReference {
+            catalog: None,
+            schema: None,
+            table: "t".to_string(),
+        };
+        let parallelism = parquet_scan::SCAN_PARALLELISM_PROPERTY.to_string();
+        let mut properties = table.properties();
+        properties.insert(parallelism, "10".to_string());
+        // A plan of a table that is not listed has no sizes.
+        let mut unsized_files = properties.clone();
+        unsized_files.remove(SIZES_PROPERTY).unwrap();
+        let factory = FilesConnectorFactory::new(Arc::clone(&storage));
+        for (properties, partitions, most_rows) in
+            [(properties, 10 + 1, 2_000), (unsized_files, 5 + 5, 4_000)]
+        {
+            let source = factory
+                .create_data_source(&reference, &table.schema(), &properties)
+                .await
+                .unwrap();
+            assert_eq!(source.partition_count(), partitions);
+            let mut rows = 0;
+            for partition in 0..partitions {
+                let mut stream = source
+                    .scan(&ScanContext::default(), partition)
+                    .await
+                    .unwrap();
+                let mut read = 0;
+                while let Some(batch) = stream.next().await {
+                    read += batch.unwrap().num_rows();
+                }
+                assert!(read <= most_rows, "partition {partition} has {read} rows");
+                rows += read;
+            }
+            assert_eq!(rows, 20_001);
         }
     }
 

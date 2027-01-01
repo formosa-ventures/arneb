@@ -31,7 +31,7 @@ use tracing::debug;
 use arneb_common::error::{ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
-use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
+use arneb_connectors::parquet_scan::{self, FileSplit, FileSplits, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{
     adapt_batch, field_by_name, remap_filter, ColumnSource, ValueSource,
 };
@@ -128,8 +128,18 @@ struct HiveFile {
     /// the table.
     store: Arc<dyn ObjectStore>,
     path: ObjectPath,
+    /// Bytes, if the file was listed.
+    size: Option<u64>,
     /// One-row array per partition column, in the column's table type.
     partition_values: Vec<ArrayRef>,
+}
+
+/// The scan partitions of `files`, by their sizes if all are known.
+fn file_splits(files: &[HiveFile], scan_parallelism: usize) -> FileSplits {
+    match files.iter().map(|f| f.size).collect::<Option<Vec<u64>>>() {
+        Some(sizes) => FileSplits::by_size(&sizes, scan_parallelism),
+        None => FileSplits::even(files.len(), scan_parallelism),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -140,7 +150,7 @@ struct HiveFile {
 ///
 /// The file list is computed once at construction time (by
 /// [`HiveConnectorFactory::create_data_source`]). Each file is exposed as
-/// `splits_per_file` scan partitions; [`scan`](DataSource::scan) for
+/// one or more scan partitions, by its size; [`scan`](DataSource::scan) for
 /// partition `i` reads one split of one file.
 ///
 /// The schema is the table's data columns followed by its partition
@@ -155,12 +165,11 @@ pub struct HiveDataSource {
     format: HiveFileFormat,
     /// Pre-listed data files of the table.
     files: Vec<HiveFile>,
-    /// Number of logical sub-partitions per file (1 = legacy
-    /// one-partition-per-file). Each sub-partition reads a slice of the
-    /// file (Parquet: a row range; ORC: a stripe or row range), exposing
-    /// more parallel scan tasks than the raw file count when the workload
-    /// has many CPU cores and few files.
-    splits_per_file: usize,
+    /// The scan partitions of each file. One reads a slice of the file
+    /// (Parquet: row groups or a row range; ORC: stripes or a row range), so
+    /// that there is parallel work with few files, or with one that is much
+    /// larger than the others.
+    splits: FileSplits,
 }
 
 impl HiveDataSource {
@@ -179,6 +188,7 @@ impl HiveDataSource {
             .map(|path| HiveFile {
                 store: store.clone(),
                 path,
+                size: None,
                 partition_values: Vec::new(),
             })
             .collect();
@@ -191,14 +201,13 @@ impl HiveDataSource {
         format: HiveFileFormat,
         files: Vec<HiveFile>,
     ) -> Self {
-        let splits_per_file =
-            parquet_scan::splits_per_file(files.len(), parquet_scan::local_scan_parallelism());
+        let splits = file_splits(&files, parquet_scan::local_scan_parallelism());
         Self {
             column_schema,
             partition_column_count,
             format,
             files,
-            splits_per_file,
+            splits,
         }
     }
 
@@ -206,7 +215,7 @@ impl HiveDataSource {
     /// ([`parquet_scan::scan_parallelism`]) instead of this node's cores, so
     /// every node exposes the same partitions (#157).
     pub fn with_scan_parallelism(mut self, target: usize) -> Self {
-        self.splits_per_file = parquet_scan::splits_per_file(self.files.len(), target);
+        self.splits = file_splits(&self.files, target);
         self
     }
 
@@ -239,7 +248,7 @@ impl HiveDataSource {
     ) -> Result<Self, ExecutionError> {
         let partition_columns = partition_columns(&column_schema, partition_column_count)?;
         let mut files = Vec::new();
-        for path in list_data_files(&store, &prefix).await? {
+        for (path, size) in list_data_files(&store, &prefix).await? {
             let Some(raw) = directory_partition_values(&prefix, &path, partition_columns) else {
                 debug!("skipping '{path}': not under a directory for every partition column");
                 continue;
@@ -248,6 +257,7 @@ impl HiveDataSource {
             files.push(HiveFile {
                 store: store.clone(),
                 path,
+                size: Some(size),
                 partition_values,
             });
         }
@@ -305,9 +315,10 @@ impl HiveDataSource {
             let partition_values =
                 typed_partition_values(&partition.values, partition_columns, &location)
                     .map_err(|e| ConnectorError::ReadError(e.to_string()))?;
-            files.extend(paths.into_iter().map(|path| HiveFile {
+            files.extend(paths.into_iter().map(|(path, size)| HiveFile {
                 store: store.clone(),
                 path,
+                size: Some(size),
                 partition_values: partition_values.clone(),
             }));
         }
@@ -328,7 +339,7 @@ impl HiveDataSource {
         file: &HiveFile,
         projection: &[usize],
         output_schema: arrow::datatypes::SchemaRef,
-        split_idx: usize,
+        at: FileSplit,
     ) -> Result<SendableRecordBatchStream, ExecutionError> {
         let n_data = self.column_schema.len() - self.partition_column_count;
         let builder = parquet_scan::open_parquet_builder(&file.store, &file.path).await?;
@@ -395,12 +406,9 @@ impl HiveDataSource {
             });
             (filters.collect(), domains.collect())
         };
-        let buffer_bytes = parquet_scan::split_buffer_bytes(
-            builder.metadata(),
-            Some(&roots),
-            split_idx,
-            self.splits_per_file,
-        ) + arneb_connectors::parquet_pushdown::row_filter_set_bytes(&filters);
+        let buffer_bytes =
+            parquet_scan::split_buffer_bytes(builder.metadata(), Some(&roots), at.split, at.splits)
+                + arneb_connectors::parquet_pushdown::row_filter_set_bytes(&filters);
         let stream = parquet_scan::build_split_stream(
             builder,
             &file.path,
@@ -408,8 +416,8 @@ impl HiveDataSource {
             &domains,
             Some(&roots),
             ctx.batch_size,
-            split_idx,
-            self.splits_per_file,
+            at.split,
+            at.splits,
         )?;
 
         // True pipelined streaming: yield Parquet batches as they're
@@ -451,7 +459,7 @@ impl DataSource for HiveDataSource {
     }
 
     fn partition_count(&self) -> usize {
-        (self.files.len() * self.splits_per_file).max(1)
+        self.splits.partition_count()
     }
 
     async fn scan(
@@ -484,13 +492,9 @@ impl DataSource for HiveDataSource {
             return Ok(stream_from_batches(output_schema, vec![]));
         }
 
-        let (file_idx, split_idx) = parquet_scan::split_index(
-            "HiveDataSource",
-            partition,
-            self.files.len(),
-            self.splits_per_file,
-        )?;
-        let file = &self.files[file_idx];
+        let at = self.splits.locate("HiveDataSource", partition)?;
+        let split_idx = at.split;
+        let file = &self.files[at.file];
 
         // Partition values the filters rule out: the file is not opened. The
         // scan keeps the partition, empty, so every node numbers them alike.
@@ -527,12 +531,12 @@ impl DataSource for HiveDataSource {
                         .batch_size
                         .unwrap_or_else(arneb_connectors::file::scan_default_batch_size),
                     split_idx,
-                    splits_per_file: self.splits_per_file,
+                    splits_per_file: at.splits,
                 })
                 .await
             }
             HiveFileFormat::Parquet => {
-                self.scan_parquet(ctx, file, &projection, output_schema, split_idx)
+                self.scan_parquet(ctx, file, &projection, output_schema, at)
                     .await
             }
         }
@@ -564,7 +568,7 @@ fn is_acid_dir(name: &str) -> bool {
 async fn list_data_files(
     store: &Arc<dyn ObjectStore>,
     prefix: &ObjectPath,
-) -> Result<Vec<ObjectPath>, ExecutionError> {
+) -> Result<Vec<(ObjectPath, u64)>, ExecutionError> {
     let mut paths = Vec::new();
     let mut listing = store.list(Some(prefix));
     while let Some(result) = listing.next().await {
@@ -586,7 +590,7 @@ async fn list_data_files(
             )));
         }
         if meta.size > 0 {
-            paths.push(meta.location);
+            paths.push((meta.location, meta.size));
         }
     }
     // Object stores need not list in a stable order. Partition `p` must name
@@ -974,7 +978,7 @@ impl ConnectorFactory for HiveConnectorFactory {
         }
 
         // Pre-list the data files under this prefix so the resulting
-        // HiveDataSource exposes `files × splits_per_file` partitions.
+        // HiveDataSource exposes one or more partitions per file.
         let ds = HiveDataSource::open(
             store,
             prefix,
@@ -1061,7 +1065,7 @@ mod tests {
         .await
         .unwrap();
 
-        // splits_per_file may be > 1 on this machine; sum across all
+        // a file may have more than one on this machine; sum across all
         // partitions for a stable row-count assertion.
         let mut total_rows = 0;
         let mut all_batches = Vec::new();
@@ -1113,7 +1117,7 @@ mod tests {
         .await
         .unwrap();
 
-        // 2 files × splits_per_file partitions; sum across all = 4 rows.
+        // 2 files, one or more partitions each; sum across all = 4 rows.
         assert_eq!(ds.partition_count() % 2, 0);
         let mut total_rows = 0;
         for p in 0..ds.partition_count() {

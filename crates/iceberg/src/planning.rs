@@ -5,15 +5,22 @@
 //! node. A manifest itself is read when the first of its files is scanned,
 //! and not at all when its partition summaries show that no file in it can
 //! pass the filters.
+//!
+//! The exception is a snapshot with few manifests and files
+//! ([`SnapshotFiles::splits`]): its manifests are read at once, for the
+//! sizes of the files, so that a large file can be cut into more partitions
+//! than a small one.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 
+use futures::future::Either;
 use futures::lock::Mutex;
 use futures::{StreamExt, TryStreamExt};
 use tracing::debug;
 
 use arneb_common::error::ConnectorError;
+use arneb_connectors::parquet_scan::FileSplits;
 use arneb_connectors::storage::StorageRegistry;
 
 use crate::datasource::read_object;
@@ -26,6 +33,13 @@ use crate::metadata::TableMetadata;
 
 /// Manifests fetched at the same time.
 const MANIFEST_FETCH_CONCURRENCY: usize = 8;
+
+/// Most data manifests, and most files, of a snapshot whose manifests are
+/// all read before its scan for the sizes of the files. The manifests are
+/// fetched at once, and with more files than this, one rarely has more than
+/// its share of the table.
+const MAX_SIZED_MANIFESTS: usize = MANIFEST_FETCH_CONCURRENCY;
+const MAX_SIZED_FILES: usize = 1024;
 
 /// The live files of one snapshot.
 pub(crate) struct SnapshotFiles {
@@ -45,6 +59,9 @@ struct DataManifest {
     /// Number of its first live file.
     first: usize,
     live_files: usize,
+    /// Its entries, if they were read before its files are needed. Loading it
+    /// takes them.
+    entries: std::sync::Mutex<Option<Vec<ManifestEntry>>>,
     /// The plan its files are in, and the index of the first one there.
     loaded: OnceLock<(Arc<ScanPlan>, usize)>,
     ruled_out: AtomicBool,
@@ -85,28 +102,36 @@ impl SnapshotFiles {
             .partition(|m| m.content == ManifestContent::Data);
 
         // Format v1 may leave the counts out.
-        let counted: Vec<(ManifestFile, usize)> = futures::stream::iter(data)
-            .map(|m| async {
-                let live = match m.live_files() {
-                    Some(live) => live,
-                    None => read_live(&storage, m.manifest_path.clone()).await?.len(),
-                };
-                Ok::<_, ConnectorError>((m, live))
-            })
-            .buffered(MANIFEST_FETCH_CONCURRENCY)
-            .try_collect()
-            .await?;
+        let few_manifests = data.len() <= MAX_SIZED_MANIFESTS;
+        let counted: Vec<(ManifestFile, usize, Option<Vec<ManifestEntry>>)> =
+            futures::stream::iter(data)
+                .map(|m| async {
+                    let (live, entries) = match m.live_files() {
+                        Some(live) => (live, None),
+                        None => {
+                            let entries = read_live(&storage, m.manifest_path.clone()).await?;
+                            (entries.len(), Some(entries))
+                        }
+                    };
+                    // Kept only if they may be used for the sizes of the files.
+                    let entries = entries.filter(|_| few_manifests && live <= MAX_SIZED_FILES);
+                    Ok::<_, ConnectorError>((m, live, entries))
+                })
+                .buffered(MANIFEST_FETCH_CONCURRENCY)
+                .try_collect()
+                .await?;
 
         let mut file_count = 0;
         let data: Vec<DataManifest> = counted
             .into_iter()
-            .map(|(manifest, live_files)| {
+            .map(|(manifest, live_files, entries)| {
                 let first = file_count;
                 file_count += live_files;
                 DataManifest {
                     manifest,
                     first,
                     live_files,
+                    entries: std::sync::Mutex::new(entries),
                     loaded: OnceLock::new(),
                     ruled_out: AtomicBool::new(false),
                 }
@@ -142,12 +167,68 @@ impl SnapshotFiles {
         self.data.len()
     }
 
-    /// Data manifests that filters ruled out and nothing else needed.
+    /// Data manifests that filters ruled out and no scanned file needed.
     pub(crate) fn skipped_manifests(&self) -> usize {
         self.data
             .iter()
             .filter(|m| m.ruled_out.load(Ordering::Relaxed) && m.loaded.get().is_none())
             .count()
+    }
+
+    /// The scan partitions of the files, for the scan-parallelism `target`:
+    /// by their sizes, if finding those out is cheap.
+    ///
+    /// Whether it is depends on the manifest list alone, and a manifest that
+    /// cannot be read is an error: a node that went on without the sizes
+    /// would number the partitions differently from the others (#157).
+    pub(crate) async fn splits(&self, target: usize) -> Result<FileSplits, ConnectorError> {
+        let sized = (2..=MAX_SIZED_FILES).contains(&self.file_count)
+            && self.data.len() <= MAX_SIZED_MANIFESTS;
+        if !sized || target <= 1 {
+            return Ok(FileSplits::even(self.file_count, target));
+        }
+        // What the files are is checked when they are needed: filters may
+        // rule out the ones that cannot be read.
+        let sizes: Vec<Vec<Option<u64>>> = futures::stream::iter(0..self.data.len())
+            .map(|at| async move {
+                let entries = self.entries(at).await?;
+                let sizes = entries.iter().map(|e| e.data_file.file_size_in_bytes);
+                let sizes = sizes.collect();
+                *self.data[at]
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(entries);
+                Ok::<_, ConnectorError>(sizes)
+            })
+            .buffered(MANIFEST_FETCH_CONCURRENCY)
+            .try_collect()
+            .await?;
+        let sizes: Option<Vec<u64>> = sizes.into_iter().flatten().collect();
+        Ok(match sizes {
+            Some(sizes) => FileSplits::by_size(&sizes, target),
+            None => FileSplits::even(self.file_count, target),
+        })
+    }
+
+    /// The entries of data manifest `at`: those read before, which are given
+    /// away, or else read now.
+    async fn entries(&self, at: usize) -> Result<Vec<ManifestEntry>, ConnectorError> {
+        let m = &self.data[at];
+        let read = m.entries.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(entries) = read {
+            return Ok(entries);
+        }
+        let entries = read_live(&self.storage, m.manifest.manifest_path.clone()).await?;
+        if entries.len() != m.live_files {
+            return Err(ConnectorError::ReadError(format!(
+                "Iceberg table {}: manifest '{}' has {} live files, but the manifest list says {}",
+                self.table,
+                m.manifest.manifest_path,
+                entries.len(),
+                m.live_files
+            )));
+        }
+        Ok(entries)
     }
 
     /// The data file with this number, or `None` when `rule_out` is true of
@@ -194,36 +275,31 @@ impl SnapshotFiles {
         at: usize,
         rule_out: &(dyn Fn(&ManifestFile) -> bool + Sync),
     ) -> Result<(), ConnectorError> {
-        let chosen: Vec<&DataManifest> = if self.deletes.is_empty() {
-            vec![&self.data[at]]
+        let chosen: Vec<usize> = if self.deletes.is_empty() {
+            vec![at]
         } else {
             let needed = |(i, m): &(usize, &DataManifest)| {
                 *i == at || (m.loaded.get().is_none() && !rule_out(&m.manifest))
             };
             let all = self.data.iter().enumerate();
-            all.filter(needed).map(|(_, m)| m).collect()
+            all.filter(needed).map(|(i, _)| i).collect()
         };
         // Delete manifests are all read: a position delete file may name a
         // data file of another partition.
-        let manifests = chosen.iter().map(|m| &m.manifest).chain(&self.deletes);
-        let paths: Vec<String> = manifests.map(|m| m.manifest_path.clone()).collect();
-        let mut entries: Vec<Vec<ManifestEntry>> = futures::stream::iter(paths)
-            .map(|path| read_live(&self.storage, path))
+        let manifests = chosen.iter().map(|&at| Either::Left(at));
+        let deletes = self.deletes.iter().map(|m| m.manifest_path.clone());
+        let manifests: Vec<_> = manifests.chain(deletes.map(Either::Right)).collect();
+        let chosen: Vec<&DataManifest> = chosen.into_iter().map(|at| &self.data[at]).collect();
+        let mut entries: Vec<Vec<ManifestEntry>> = futures::stream::iter(manifests)
+            .map(|m| async move {
+                match m {
+                    Either::Left(at) => self.entries(at).await,
+                    Either::Right(path) => read_live(&self.storage, path).await,
+                }
+            })
             .buffered(MANIFEST_FETCH_CONCURRENCY)
             .try_collect()
             .await?;
-        for (m, entries) in chosen.iter().zip(&entries) {
-            if entries.len() != m.live_files {
-                return Err(ConnectorError::ReadError(format!(
-                    "Iceberg table {}: manifest '{}' has {} live files, but the manifest list \
-                     says {}",
-                    self.table,
-                    m.manifest.manifest_path,
-                    entries.len(),
-                    m.live_files
-                )));
-            }
-        }
         let deletes = entries.split_off(chosen.len());
         let deletes = self.live_files(self.deletes.iter().zip(deletes), false)?;
         let data = chosen.iter().map(|m| &m.manifest).zip(entries);

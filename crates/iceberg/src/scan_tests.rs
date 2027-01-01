@@ -385,9 +385,16 @@ async fn a_manifest_with_another_number_of_files_is_an_error() {
     };
     let m0 = format!("{BASE}/metadata/m0.avro");
     f.put(&m0, manifest_bytes(&[entry])).await;
-    let ds = f.source("00001.metadata.json").await.unwrap();
-    let error = ds.scan(&ScanContext::default(), 0).await.err().unwrap();
-    let error = error.to_string();
+    let error = match f.source("00001.metadata.json").await {
+        // Its manifests are read by the scan when it runs on one core.
+        Ok(ds) => ds
+            .scan(&ScanContext::default(), 0)
+            .await
+            .err()
+            .unwrap()
+            .to_string(),
+        Err(error) => error,
+    };
     assert!(error.contains("has 1 live files"), "{error}");
 }
 

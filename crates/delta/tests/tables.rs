@@ -160,6 +160,26 @@ async fn deletion_vectors_are_applied_in_every_split() {
     assert!(error.to_string().contains("DeltaDeletionVector"), "{error}");
 }
 
+/// Of the two files, one is 12 times the size of the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_file_is_cut_finer_than_the_others() {
+    let table = table(&data("spark/deletion_vectors"));
+    let mut properties = table.provider().await.unwrap().properties();
+    properties.insert("scan_parallelism".to_string(), "10".to_string());
+    let source = table.data_source(&properties).await.unwrap();
+    assert_eq!(source.partition_count(), 10 + 1);
+    let mut with_rows = 0;
+    for partition in 0..source.partition_count() {
+        let stream = source.scan(&ScanContext::default(), partition).await;
+        let batches = arneb_common::stream::collect_stream(stream.unwrap()).await;
+        let rows: usize = batches.unwrap().iter().map(|b| b.num_rows()).sum();
+        assert!(rows <= 100, "partition {partition} has {rows} rows");
+        with_rows += usize::from(rows > 0);
+    }
+    // Rows 500 to 599 are deleted: one partition of the large file.
+    assert_eq!(with_rows, 10);
+}
+
 /// Renamed columns keep their values, and one dropped and added again does
 /// not get the old ones back.
 #[tokio::test(flavor = "multi_thread")]

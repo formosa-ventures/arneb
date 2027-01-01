@@ -1,7 +1,7 @@
 //! Shared split-based Parquet scan used by the Hive and Iceberg connectors.
 //!
-//! A table's files are exposed as `files × splits_per_file` scan
-//! partitions; each partition reads one contiguous row-range slice of one
+//! A table's files are exposed as one or more scan partitions each
+//! ([`FileSplits`]); each partition reads one contiguous row-range slice of one
 //! file with row-group pruning, `RowFilter` predicate pushdown, projection
 //! pushdown, and the scan batch size applied. Output batches are streamed
 //! (never collected per partition), optionally through a per-batch adapter
@@ -59,7 +59,7 @@ pub fn local_scan_parallelism() -> usize {
 /// carries none.
 ///
 /// In distributed mode every worker builds its own data source and the scan
-/// tasks stride over its `files × splits_per_file` partitions. Those only
+/// tasks stride over its partitions ([`FileSplits`]). Those only
 /// cover every partition exactly once when all nodes compute the same count,
 /// so the count must not depend on each worker's core count (#157). Catalogs
 /// therefore record the planning node's target in the scan's properties.
@@ -101,6 +101,128 @@ pub fn split_index(
         )));
     }
     Ok((partition / splits_per_file, partition % splits_per_file))
+}
+
+/// A file with more than its share of a table's bytes is not cut into pieces
+/// smaller than this to spread the work: each piece opens the file again.
+const MIN_SPLIT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// How the files of a table are cut into scan partitions.
+///
+/// The cut depends on nothing but the files and the scan-parallelism target,
+/// so all nodes that know the same of both agree on it (#157).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileSplits {
+    n_files: usize,
+    cut: Cut,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Cut {
+    /// Every file has this many splits.
+    Even(usize),
+    /// The partition each file starts at, and at the end their number.
+    BySize(Vec<usize>),
+}
+
+/// The part of a file that one scan partition reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileSplit {
+    /// Index of the file.
+    pub file: usize,
+    /// Which of the file's splits.
+    pub split: usize,
+    /// Splits the file has.
+    pub splits: usize,
+}
+
+impl FileSplits {
+    /// The same number of splits for each of `n_files` files whose sizes are
+    /// not known ([`splits_per_file`]).
+    pub fn even(n_files: usize, target: usize) -> Self {
+        Self {
+            n_files,
+            cut: Cut::Even(splits_per_file(n_files, target)),
+        }
+    }
+
+    /// Splits in proportion to the files' sizes in bytes, so that a file with
+    /// much of the table does not keep one task busy after the others are
+    /// done. Files of one size are cut as [`even`](Self::even) cuts them.
+    pub fn by_size(sizes: &[u64], target: usize) -> Self {
+        let total: u128 = sizes.iter().map(|&s| u128::from(s)).sum();
+        if total == 0 {
+            return Self::even(sizes.len(), target);
+        }
+        let target = target.max(1);
+        let enough_files = sizes.len() >= target;
+        let mut next = 0;
+        let mut starts = Vec::with_capacity(sizes.len() + 1);
+        starts.push(0);
+        for &size in sizes {
+            // In fifths of `total / target`, what one task should read.
+            let share = 5 * u128::from(size) * target as u128;
+            let splits = if enough_files {
+                // A file a little above its share is left whole.
+                let splits = share.saturating_sub(total).div_ceil(5 * total);
+                splits.min(u128::from(size / MIN_SPLIT_BYTES))
+            } else {
+                share.div_ceil(5 * total)
+            };
+            // At most `target`.
+            next += splits.max(1) as usize;
+            starts.push(next);
+        }
+        let cut = if next == sizes.len() {
+            Cut::Even(1)
+        } else {
+            Cut::BySize(starts)
+        };
+        Self {
+            n_files: sizes.len(),
+            cut,
+        }
+    }
+
+    /// Scan partitions of the table; one, which is empty, without files.
+    pub fn partition_count(&self) -> usize {
+        match &self.cut {
+            Cut::Even(splits) => self.n_files * splits,
+            Cut::BySize(starts) => starts[self.n_files],
+        }
+        .max(1)
+    }
+
+    /// What `partition` reads, or an error when it is out of range. `source`
+    /// names the data source in the error message.
+    pub fn locate(&self, source: &str, partition: usize) -> Result<FileSplit, ExecutionError> {
+        match &self.cut {
+            Cut::Even(splits) => {
+                let (file, split) = split_index(source, partition, self.n_files, *splits)?;
+                Ok(FileSplit {
+                    file,
+                    split,
+                    splits: *splits,
+                })
+            }
+            Cut::BySize(starts) => {
+                // Every file has a partition, so no two start at the same.
+                let file = starts.partition_point(|&start| start <= partition) - 1;
+                if file >= self.n_files {
+                    return Err(ExecutionError::InvalidOperation(format!(
+                        "{source}: partition {partition} out of range (have {} partitions of {} \
+                         files)",
+                        starts[self.n_files], self.n_files
+                    )));
+                }
+                Ok(FileSplit {
+                    file,
+                    split: partition - starts[file],
+                    splits: starts[file + 1] - starts[file],
+                })
+            }
+        }
+    }
 }
 
 /// Open the Parquet stream builder for a file.
@@ -902,6 +1024,75 @@ impl RecordBatchStream for ParquetBatchStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Splits of each file, after checking that the partitions are exactly
+    /// the splits of every file, in order.
+    fn cut(splits: &FileSplits) -> Vec<usize> {
+        let mut files: Vec<usize> = Vec::new();
+        for partition in 0..splits.partition_count() {
+            let at = splits.locate("test", partition).unwrap();
+            if at.split == 0 {
+                assert_eq!(at.file, files.len());
+                files.push(0);
+            }
+            assert_eq!((at.file + 1, at.split), (files.len(), files[at.file]));
+            files[at.file] += 1;
+            if at.split + 1 == at.splits {
+                assert_eq!(files[at.file], at.splits);
+            }
+        }
+        assert!(splits.locate("test", splits.partition_count()).is_err());
+        files
+    }
+
+    #[test]
+    fn a_large_file_gets_more_splits_than_a_small_one() {
+        const MB: u64 = 1 << 20;
+        // As many files as tasks, one with most of the bytes.
+        let sizes = [1000 * MB, 100 * MB, 100 * MB, 100 * MB, 100 * MB, 100 * MB];
+        assert_eq!(cut(&FileSplits::by_size(&sizes, 4)), vec![3, 1, 1, 1, 1, 1]);
+        // Fewer files than tasks.
+        assert_eq!(
+            cut(&FileSplits::by_size(&[900, 50, 50, 0], 10)),
+            vec![9, 1, 1, 1]
+        );
+        // A file a little above its share stays whole.
+        assert_eq!(
+            cut(&FileSplits::by_size(&[110 * MB, 100 * MB, 90 * MB], 3)),
+            vec![1, 1, 1]
+        );
+        // Not worth opening a small file again.
+        assert_eq!(
+            cut(&FileSplits::by_size(&[15 * MB, 10, 10, 10], 4)),
+            vec![1, 1, 1, 1]
+        );
+        assert_eq!(
+            cut(&FileSplits::by_size(&[16 * MB, 10, 10, 10], 4)),
+            vec![2, 1, 1, 1]
+        );
+        // No overflow.
+        assert_eq!(
+            cut(&FileSplits::by_size(&[u64::MAX, u64::MAX], 4)),
+            vec![2, 2]
+        );
+    }
+
+    #[test]
+    fn files_of_one_size_are_cut_evenly() {
+        for files in 1..20 {
+            for target in 0..20 {
+                let even = FileSplits::even(files, target);
+                for size in [0, 1, 1 << 30] {
+                    let by_size = FileSplits::by_size(&vec![size; files], target);
+                    assert_eq!(cut(&by_size), cut(&even), "{files} files, target {target}");
+                }
+            }
+        }
+        for none in [FileSplits::even(0, 4), FileSplits::by_size(&[], 4)] {
+            assert_eq!(none.partition_count(), 1);
+            assert!(none.locate("test", 0).is_err());
+        }
+    }
 
     #[test]
     fn splits_per_file_depends_only_on_its_inputs() {

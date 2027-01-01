@@ -43,6 +43,10 @@ async fn ids(files: &[File], ctx: ScanContext) -> Vec<String> {
     let table = Table::new(files).await;
     let ctx = ctx.with_projection(vec![0]);
     let one = scan_rows(&table.source(1).await.unwrap(), ctx.clone()).await;
+    if files.iter().any(|f| f.no_manifest) {
+        // Read at once for more partitions, see `few_manifests_are_read_at_once`.
+        return one;
+    }
     let source = table.source(16).await.unwrap();
     // Every node has to number the partitions alike.
     assert!(source.partition_count() >= files.len());
@@ -176,6 +180,37 @@ async fn a_scan_with_other_filters_reads_the_manifests_it_needs() {
             assert_eq!((one.len(), all.len()), (6, 9));
         }
     }
+}
+
+#[tokio::test]
+async fn few_manifests_are_read_at_once() {
+    // For the sizes of the files. That one cannot be read has to be an
+    // error: the other nodes may have read it.
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i"];
+    let mut files: Vec<File> = names.iter().map(|n| unread(data(n, 1, &ABC))).collect();
+    let error = Table::new(&files[..2]).await.source(4).await.err().unwrap();
+    assert!(error.contains(".avro"), "{error}");
+
+    // Nine are only read for their files.
+    files[0] = data("a", 1, &ABC);
+    let source = Table::new(&files).await.source(18).await.unwrap();
+    assert_eq!(source.partition_count(), 18);
+    assert!(source.scan(&ScanContext::default(), 0).await.is_ok());
+    assert!(source.scan(&ScanContext::default(), 2).await.is_err());
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_read_is_no_error_when_ruled_out() {
+    let orc = File {
+        format: Some("ORC"),
+        ..closed(data("a", 1, &ABC).in_region(2))
+    };
+    let orc = File {
+        summary: true,
+        ..orc
+    };
+    let files = [orc, data("b", 1, &ABC).in_region(1)];
+    assert_eq!(ids(&files, region_one()).await, ["1", "2", "3"]);
 }
 
 #[tokio::test]

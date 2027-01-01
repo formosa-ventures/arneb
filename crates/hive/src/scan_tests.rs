@@ -26,7 +26,9 @@ use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::BinaryOp;
 
 use crate::catalog::HiveTableProvider;
-use crate::datasource::{props, HiveConnectorFactory, HivePartition};
+use crate::datasource::{
+    props, HiveConnectorFactory, HiveDataSource, HiveFileFormat, HivePartition,
+};
 
 mod pruning;
 
@@ -315,6 +317,40 @@ async fn orc_multi_stripe_files_split_without_loss_or_duplication() {
     let mut expected: Vec<i64> = (0..700).collect();
     expected.extend([1000, 1001]);
     assert_eq!(ids, expected);
+}
+
+#[tokio::test]
+async fn a_large_file_is_cut_finer_than_the_others() {
+    for (format, name) in [("orc", "a.orc"), ("parquet", "a.parquet")] {
+        let t = Table::new();
+        let ids: Vec<i32> = (0..20_000).collect();
+        let (big, small) = (people(&ids), people(&[30_000]));
+        let (big, small) = match format {
+            "orc" => (orc_bytes(&[big]), orc_bytes(&[small])),
+            _ => (parquet_bytes(&big), parquet_bytes(&small)),
+        };
+        t.put(&format!("w/people/{name}"), big).await;
+        t.put(&format!("w/people/b.{format}"), small).await;
+        let store: Arc<dyn ObjectStore> = t.store.clone();
+        let format = match format {
+            "orc" => HiveFileFormat::Orc,
+            _ => HiveFileFormat::Parquet,
+        };
+        let prefix = ObjectPath::from("w/people");
+        let ds = HiveDataSource::open(store, prefix, people_columns(), format, 0)
+            .await
+            .unwrap()
+            .with_scan_parallelism(10);
+        let ds: Arc<dyn DataSource> = Arc::new(ds);
+        assert_eq!(ds.partition_count(), 10 + 1, "{name}");
+        let rows = scan_rows(&ds, ScanContext::default().with_projection(vec![0])).await;
+        let mut read: Vec<i32> = rows.iter().map(|r| r.parse().unwrap()).collect();
+        read.sort_unstable();
+        assert!(
+            read.into_iter().eq(ids.into_iter().chain([30_000])),
+            "{name}"
+        );
+    }
 }
 
 #[tokio::test]

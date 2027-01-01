@@ -25,7 +25,7 @@ use tracing::debug;
 use arneb_common::error::{ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
-use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
+use arneb_connectors::parquet_scan::{self, FileSplits, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{
     adapt_batch, literal_types_match, remap_filter, ColumnSource, ValueSource,
 };
@@ -125,13 +125,14 @@ pub async fn create_data_source(
     )
     .await?;
     // Same partitions on every node (#157).
-    let splits_per_file =
-        parquet_scan::splits_per_file(files.len(), parquet_scan::scan_parallelism(properties));
+    let splits = files
+        .splits(parquet_scan::scan_parallelism(properties))
+        .await?;
     Ok(Arc::new(IcebergDataSource::new(
         storage.clone(),
         metadata,
         files,
-        splits_per_file,
+        splits,
     )))
 }
 
@@ -155,7 +156,7 @@ pub struct IcebergDataSource {
     metadata: Arc<TableMetadata>,
     /// Files the filters ruled out so far, for the `arneb::profile` event.
     skipped: Vec<AtomicBool>,
-    splits_per_file: usize,
+    splits: FileSplits,
 }
 
 impl IcebergDataSource {
@@ -163,7 +164,7 @@ impl IcebergDataSource {
         storage: Arc<StorageRegistry>,
         metadata: Arc<TableMetadata>,
         files: SnapshotFiles,
-        splits_per_file: usize,
+        splits: FileSplits,
     ) -> Self {
         let (field_ids, columns): (Vec<i32>, _) =
             metadata.current_schema.to_columns().0.into_iter().unzip();
@@ -186,7 +187,7 @@ impl IcebergDataSource {
             columns,
             field_ids,
             name_mapping,
-            splits_per_file,
+            splits,
             files,
         }
     }
@@ -197,7 +198,7 @@ impl fmt::Debug for IcebergDataSource {
         f.debug_struct("IcebergDataSource")
             .field("files", &self.files.len())
             .field("columns", &self.columns.len())
-            .field("splits_per_file", &self.splits_per_file)
+            .field("partitions", &self.splits.partition_count())
             .finish()
     }
 }
@@ -324,7 +325,7 @@ impl DataSource for IcebergDataSource {
     }
 
     fn partition_count(&self) -> usize {
-        (self.files.len() * self.splits_per_file).max(1)
+        self.splits.partition_count()
     }
 
     async fn scan(
@@ -351,12 +352,8 @@ impl DataSource for IcebergDataSource {
         if self.files.len() == 0 {
             return Ok(stream_from_batches(output_schema, vec![]));
         }
-        let (file_idx, split_idx) = parquet_scan::split_index(
-            "IcebergDataSource",
-            partition,
-            self.files.len(),
-            self.splits_per_file,
-        )?;
+        let at = self.splits.locate("IcebergDataSource", partition)?;
+        let (file_idx, split_idx) = (at.file, at.split);
 
         // The scan keeps the partition, empty, so every node numbers them
         // alike.
@@ -475,7 +472,7 @@ impl DataSource for IcebergDataSource {
                 builder.metadata(),
                 Some(&roots),
                 split_idx,
-                self.splits_per_file,
+                at.splits,
             ) + arneb_connectors::parquet_pushdown::row_filter_set_bytes(&file_filters);
         let stream = parquet_scan::build_split_stream_without_rows(
             builder,
@@ -487,7 +484,7 @@ impl DataSource for IcebergDataSource {
             Some(&roots),
             ctx.batch_size,
             split_idx,
-            self.splits_per_file,
+            at.splits,
             &deleted_rows,
         )?;
         let schema = output_schema.clone();

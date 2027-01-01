@@ -39,6 +39,7 @@ const MANIFEST_SCHEMA: &str = r#"{
         {"name": "content", "type": "int"},
         {"name": "file_path", "type": "string"},
         {"name": "file_format", "type": "string"},
+        {"name": "file_size_in_bytes", "type": ["null", "long"]},
         {"name": "partition", "type": {"type": "record", "name": "r102", "fields": [
           {"name": "region", "type": ["null", "long"], "default": null}]}},
         {"name": "lower_bounds", "type": ["null", {"type": "array", "items": {
@@ -206,6 +207,10 @@ impl File {
                     (
                         "file_format".into(),
                         Value::String(self.format.unwrap_or("PARQUET").into()),
+                    ),
+                    (
+                        "file_size_in_bytes".into(),
+                        some(self.bytes.as_ref().map(|b| Value::Long(b.len() as i64))),
                     ),
                     (
                         "partition".into(),
@@ -522,6 +527,74 @@ async fn deletes_combine_with_filters_splits_and_projections() {
             assert_eq!(scan_rows(&ds, one).await, expected);
         }
     }
+}
+
+/// Partitions that read the data file `name`, by the rows with its IDs.
+async fn partitions_with(source: &Arc<dyn DataSource>, ids: std::ops::Range<i64>) -> usize {
+    let mut found = 0;
+    for partition in 0..source.partition_count() {
+        let ctx = ScanContext::default().with_projection(vec![0]);
+        let stream = source.scan(&ctx, partition).await.unwrap();
+        let batches = arneb_common::stream::collect_stream(stream).await.unwrap();
+        let of_file = batches.iter().any(|b| {
+            let column = b.column(0).as_any().downcast_ref::<Int64Array>();
+            column.unwrap().values().iter().any(|id| ids.contains(id))
+        });
+        found += usize::from(of_file);
+    }
+    found
+}
+
+#[tokio::test]
+async fn a_large_file_is_cut_finer_than_the_others() {
+    let many = |ids: std::ops::Range<i64>| ids.map(|i| (i, Some("n"))).collect::<Vec<_>>();
+    let big = many(0..2000);
+    let mut files = vec![
+        data("small", 1, &many(5000..5002)),
+        data("big", 1, &big),
+        data("other", 1, &many(6000..6002)),
+        // In the first, a middle and the last part of the file, and across
+        // row groups of ten.
+        positions("p", 2, &[0, 5, 9, 10, 995, 1000, 1999].map(|i| ("big", i))),
+        positions("q", 2, &[("other", 1)]),
+        equality("e", 2, vec![("id", 1, longs([1, 1001, 1998, 5000]))]),
+    ];
+    let deleted = [0, 5, 9, 10, 995, 1000, 1999, 1, 1001, 1998];
+    let mut expected: Vec<String> = (0..2000)
+        .filter(|i| !deleted.contains(i))
+        .chain([5001, 6000])
+        .map(|i| i.to_string())
+        .collect();
+    expected.sort();
+    for parallelism in [1, 2, 4, 9] {
+        let table = Table::new(&files).await;
+        let source = table.source(parallelism).await.unwrap();
+        let ids = ScanContext::default().with_projection(vec![0]);
+        let mut read = scan_rows(&source, ids).await;
+        read.sort();
+        assert_eq!(read, expected, "parallelism {parallelism}");
+        // Another node makes the same partitions.
+        let other = table.source(parallelism).await.unwrap();
+        assert_eq!(source.partition_count(), other.partition_count());
+        assert_eq!(partitions_with(&source, 5000..5002).await, 1);
+        let of_big = partitions_with(&source, 0..2000).await;
+        // With as many files as tasks, a file this small is left whole.
+        let cut = if parallelism <= 3 { 1 } else { parallelism };
+        assert_eq!(of_big, cut, "parallelism {parallelism}");
+    }
+
+    // A manifest that says nothing about the size: all files alike.
+    files.push(data("none", 1, &many(7000..7001)));
+    let table = Table::new(&files).await;
+    let manifest = format!("{BASE}/metadata/m6.avro");
+    let unsized_file = File {
+        bytes: None,
+        ..files[6].clone()
+    };
+    let entry = avro_file(MANIFEST_SCHEMA, vec![unsized_file.entry()]);
+    table.put(&manifest, entry).await;
+    let source = table.source(8).await.unwrap();
+    assert_eq!(source.partition_count(), 4 * 2);
 }
 
 #[tokio::test]

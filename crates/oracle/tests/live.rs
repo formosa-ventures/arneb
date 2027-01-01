@@ -530,3 +530,49 @@ async fn dynamic_in_list_is_exact_under_the_threshold_and_a_range_over_it() {
     let ranged = ids(&scan_all(ds.as_ref(), &ctx).await);
     assert_eq!(ranged, (5..=90_000).collect());
 }
+
+/// Dates and times cross the wire as text, which follows the session's
+/// calendar: another one as the default must not change a year.
+#[tokio::test]
+async fn another_default_calendar_changes_no_date() {
+    let config = require_oracle!();
+    let admin = client(&config);
+    // Left over from a run that failed.
+    let _ = admin.execute("DROP USER arneb_calendar CASCADE", &[]);
+    for sql in [
+        "CREATE USER arneb_calendar IDENTIFIED BY \"arneb\"",
+        "GRANT CREATE SESSION, DBA TO arneb_calendar",
+        "CREATE TRIGGER arneb_calendar.thai AFTER LOGON ON arneb_calendar.SCHEMA BEGIN \
+         EXECUTE IMMEDIATE 'ALTER SESSION SET NLS_CALENDAR = ''Thai Buddha'''; END;",
+    ] {
+        admin.execute(sql, &[]).unwrap();
+    }
+    let mut thai = config.clone();
+    let mut url = url::Url::parse(&config.connection_url).unwrap();
+    url.set_username("arneb_calendar").unwrap();
+    (thai.connection_url, thai.password) = (url.into(), Some("arneb".into()));
+    let session = client(&thai);
+    let sql = "SELECT TO_CHAR(DATE '2024-01-01', 'YYYY') FROM dual";
+    let mut years = session.query(sql, &[]).unwrap();
+    let year: String = years.next().unwrap().unwrap().get(0).unwrap();
+    assert_eq!(year, "2567");
+
+    let (usual, thai) = (connect(config).await, connect(thai).await);
+    let read_times = async |cat: &OracleCatalog| {
+        let ds = source(cat, "arneb_test", "times").await;
+        let columns = ScanContext::default().with_projection((0..ds.schema().len()).collect());
+        let all = scan_all(ds.as_ref(), &columns).await;
+        let first = all[0].column(1).as_primitive::<TimestampMicrosecondType>();
+        let literal = lit(ScalarValue::Timestamp {
+            value: first.value(0),
+            unit: TimeUnit::Microsecond,
+            timezone: None,
+        });
+        let filter = bin(col(1), BinaryOp::Eq, literal);
+        let ctx = columns.with_filters(vec![filter]);
+        (all, scan_all(ds.as_ref(), &ctx).await)
+    };
+    let expected = read_times(&usual).await;
+    assert!(rows(&expected.1) > 0);
+    assert_eq!(read_times(&thai).await, expected);
+}

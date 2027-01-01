@@ -20,9 +20,10 @@ use tokio::sync::{oneshot, Semaphore};
 use crate::config::OracleConfig;
 
 /// What every connection runs when it is opened: strings compare byte by
-/// byte, whatever the client's or the database's language.
-const SESSION_SETUP: &str =
-    "ALTER SESSION SET NLS_COMP = BINARY NLS_SORT = BINARY TIME_ZONE = '+00:00'";
+/// byte, whatever the client's or the database's language, and the years of
+/// `TO_CHAR` and `TO_DATE` are Gregorian, whatever the database's calendar.
+const SESSION_SETUP: &str = "ALTER SESSION SET NLS_COMP = BINARY NLS_SORT = BINARY \
+                             NLS_CALENDAR = GREGORIAN TIME_ZONE = '+00:00'";
 
 /// A pooled connection idle for longer than this is tested before it is
 /// used: a firewall or a restarted server may have dropped it.

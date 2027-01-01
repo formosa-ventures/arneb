@@ -204,7 +204,9 @@ GROUP BY zip
 - The types are `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `REAL`,
   `DOUBLE`, `DECIMAL(p,s)`, `VARCHAR` (without a length), `DATE`, `TIMESTAMP`
   and `TIMESTAMP WITH TIME ZONE`.
-- A value that does not fit its type fails the query. A decimal with more
+- A value that does not fit its type fails the query. `BOOLEAN` takes only
+  `true` and `false`, in any case; for `t`, `1` or `yes`, read the column as
+  `VARCHAR` and use `CAST`. A decimal with more
   digits after the point than the type has is rounded.
 
 ### JSON options

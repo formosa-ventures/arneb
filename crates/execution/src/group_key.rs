@@ -79,6 +79,7 @@ const TAG_BINARY: u8 = 7;
 const TAG_DECIMAL128: u8 = 8;
 const TAG_DATE32: u8 = 9;
 const TAG_TIMESTAMP: u8 = 10;
+const TAG_LIST: u8 = 11;
 const TAG_UNKNOWN: u8 = 255;
 
 /// Tag bytes exposed for the typed-array hot path in `group_by_hash`
@@ -190,6 +191,13 @@ fn hash_scalar<H: Hasher>(s: &ScalarValue, state: &mut H) {
                 }
             }
         }
+        ScalarValue::List { values, .. } => {
+            state.write_u8(TAG_LIST);
+            state.write_usize(values.len());
+            for value in values {
+                hash_scalar(value, state);
+            }
+        }
         // ScalarValue is #[non_exhaustive]. Any future variant collides
         // under TAG_UNKNOWN until this match is extended; surface as a
         // compile-time issue in test builds with `unreachable!()` once
@@ -225,6 +233,9 @@ fn scalar_eq(a: &ScalarValue, b: &ScalarValue) -> bool {
             },
         ) => vx == vy && px == py && sx == sy,
         (Date32(x), Date32(y)) => x == y,
+        (List { values: x, .. }, List { values: y, .. }) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| scalar_eq(x, y))
+        }
         (
             Timestamp {
                 value: vx,

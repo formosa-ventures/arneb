@@ -107,7 +107,7 @@ impl<'a> Column<'a> {
 
     /// Whether `MIN` and `MAX` are the same in ClickHouse. An `Enum` is
     /// ordered by its numbers, a `UUID` by its second half, and a wall
-    /// clock can go back an hour. Arneb has no `MIN` of booleans.
+    /// clock can go back an hour. A `Bool` would come back as a number.
     fn exact_order(&self) -> bool {
         matches!(
             self.kind,

@@ -1381,18 +1381,19 @@ impl<'a> QueryPlanner<'a> {
         };
         let upper = name.to_ascii_uppercase();
         let arity_ok = match upper.as_str() {
-            "ROW_NUMBER" | "RANK" | "DENSE_RANK" => args.is_empty(),
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" => args.is_empty(),
             "COUNT" => args.len() <= 1,
             "SUM" | "AVG" | "MIN" | "MAX" | "NTILE" | "FIRST_VALUE" | "LAST_VALUE" => {
                 args.len() == 1
             }
+            "NTH_VALUE" => args.len() == 2,
             "LAG" | "LEAD" => (1..=3).contains(&args.len()),
             _ => {
                 return Err(PlanError::UnsupportedExpression {
                     message: format!(
                         "window function {name} is not supported (supported: ROW_NUMBER, \
-                         RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, SUM, \
-                         AVG, COUNT, MIN, MAX)"
+                         RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, \
+                         FIRST_VALUE, LAST_VALUE, NTH_VALUE, SUM, AVG, COUNT, MIN, MAX)"
                     ),
                     location: None,
                 })
@@ -1404,7 +1405,8 @@ impl<'a> QueryPlanner<'a> {
             )));
         }
         let lag = matches!(upper.as_str(), "LAG" | "LEAD");
-        if *ignore_nulls && !lag && !matches!(upper.as_str(), "FIRST_VALUE" | "LAST_VALUE") {
+        let frame_value = matches!(upper.as_str(), "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE");
+        if *ignore_nulls && !lag && !frame_value {
             return Err(PlanError::invalid_expression(format!(
                 "window function {name} does not take IGNORE NULLS"
             )));
@@ -1415,7 +1417,8 @@ impl<'a> QueryPlanner<'a> {
                 "window function {name} requires an ORDER BY in its OVER clause"
             )));
         }
-        if lag && frame.is_some() {
+        let no_frame = lag || matches!(upper.as_str(), "PERCENT_RANK" | "CUME_DIST");
+        if no_frame && frame.is_some() {
             return Err(PlanError::invalid_expression(format!(
                 "window function {name} does not take a frame clause (ROWS/RANGE/GROUPS ...)"
             )));
@@ -3154,11 +3157,6 @@ impl<'a> QueryPlanner<'a> {
                 if !order_by.is_empty() {
                     check_aggregate_order_by(name)?;
                 }
-                if *distinct && name.eq_ignore_ascii_case("ARRAY_AGG") {
-                    return Err(PlanError::invalid_expression(
-                        "DISTINCT is not supported in array_agg",
-                    ));
-                }
                 if name.eq_ignore_ascii_case("GROUPING") {
                     return Box::pin(self.plan_grouping(args, ctx, node_span)).await;
                 }
@@ -3231,6 +3229,9 @@ impl<'a> QueryPlanner<'a> {
                 } else {
                     Some(Box::new(self.plan_call_order_by(order_by, ctx).await?))
                 };
+                if *distinct && name.eq_ignore_ascii_case("ARRAY_AGG") {
+                    check_distinct_array_agg(&plan_args, plan_order_by.as_deref(), ctx, node_span)?;
+                }
                 if is_percentile(name) {
                     let schema: Vec<ColumnInfo> =
                         ctx.columns.iter().map(|(_, col)| col.clone()).collect();
@@ -5095,8 +5096,8 @@ fn srf_not_supported_here(name: &str, span: Option<arneb_sql_parser::Span>) -> P
     }
 }
 
-/// Checks the bucket count of NTILE and the offset of LAG / LEAD: integers,
-/// and the offset the same for every row, which bounds how far from the
+/// Checks the bucket count of NTILE, the position of NTH_VALUE and the offset
+/// of LAG / LEAD: integers, and the offset the same for every row, which bounds how far from the
 /// current row the operator has to look.
 fn check_navigation_args(
     name: &str,
@@ -5105,6 +5106,7 @@ fn check_navigation_args(
 ) -> Result<(), PlanError> {
     let (what, arg) = match (name, args) {
         ("NTILE", [buckets]) => ("the bucket count", buckets),
+        ("NTH_VALUE", [_, position]) => ("the position", position),
         ("LAG" | "LEAD", [_, offset, ..]) => ("the offset", offset),
         _ => return Ok(()),
     };
@@ -5122,7 +5124,7 @@ fn check_navigation_args(
     }
     let mut has_column = false;
     crate::cost::visit_columns(arg, &mut |_, _| has_column = true);
-    if name != "NTILE" && has_column {
+    if matches!(name, "LAG" | "LEAD") && has_column {
         return Err(PlanError::UnsupportedExpression {
             message: format!("{what} of window function {name} must be a constant, not a column"),
             location: None,
@@ -6091,6 +6093,37 @@ fn is_numeric_or_untyped(expr: &PlanExpr, schema: &[ColumnInfo]) -> bool {
                 | DataType::Decimal128 { .. }
         ),
     }
+}
+
+/// Validates `array_agg(DISTINCT x ORDER BY ...)`. Rows with one `x` become
+/// one element, so there is nothing else to order by, as in Trino.
+#[inline(never)]
+fn check_distinct_array_agg(
+    args: &[PlanExpr],
+    order_by: Option<&Vec<SortExpr>>,
+    ctx: &PlanningContext,
+    span: Option<arneb_sql_parser::Span>,
+) -> Result<(), PlanError> {
+    let invalid = |message: &str| {
+        Err(PlanError::InvalidExpression {
+            message: message.to_string(),
+            location: span.map(|s| s.start),
+        })
+    };
+    let Some(value) = args.first() else {
+        return Ok(());
+    };
+    let mut keys = order_by.into_iter().flatten();
+    if !keys.all(|key| ctx.same(&key.expr, value)) {
+        return invalid(
+            "For aggregate function with DISTINCT, ORDER BY expressions must appear in arguments",
+        );
+    }
+    let schema: Vec<ColumnInfo> = ctx.columns.iter().map(|(_, c)| c.clone()).collect();
+    if plan_expr_type(value, &schema) == Some(DataType::Json) {
+        return invalid("array_agg(DISTINCT ...) does not take JSON values: cast them first");
+    }
+    Ok(())
 }
 
 /// Validates `max_by`, `min_by`, `arbitrary`, `approx_percentile` and

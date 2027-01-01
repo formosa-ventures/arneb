@@ -101,6 +101,23 @@ FROM students;
 -- Scores: 95, 90, 90, 85 → Ranks: 1, 2, 2, 3
 ```
 
+#### PERCENT_RANK and CUME_DIST
+
+Where a row stands in its partition, as a `DOUBLE` from 0 to 1. `PERCENT_RANK`
+is `(rank - 1) / (rows - 1)`, and 0 in a partition of one row. `CUME_DIST` is
+the share of the rows that come before the current one or tie with it. Neither
+takes a frame clause.
+
+```sql
+SELECT
+    name,
+    score,
+    PERCENT_RANK() OVER (ORDER BY score) AS percent_rank,
+    CUME_DIST() OVER (ORDER BY score) AS cume_dist
+FROM students;
+-- Scores: 85, 90, 90, 95 → 0, 0.33, 0.33, 1 and 0.25, 0.75, 0.75, 1
+```
+
 #### NTILE
 
 `NTILE(n)` cuts each partition into `n` buckets, numbered from 1, whose sizes
@@ -154,9 +171,26 @@ SELECT
 FROM orders;
 ```
 
+#### NTH_VALUE
+
+`NTH_VALUE(x, n)` is the value of `x` in row `n` of the [frame](#frames),
+counted from 1, and NULL if the frame has fewer rows or `n` is NULL. `n` may be
+a column.
+
+```sql
+SELECT
+    product,
+    price,
+    NTH_VALUE(price, 2) OVER (
+        ORDER BY price DESC
+        ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+    ) AS second_price
+FROM products;
+```
+
 #### IGNORE NULLS
 
-`LAG`, `LEAD`, `FIRST_VALUE` and `LAST_VALUE` skip rows where the value is
+`LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` skip rows where the value is
 NULL with `IGNORE NULLS` after the arguments. This fills gaps with the last
 known value:
 
@@ -198,7 +232,8 @@ FROM orders;
 
 ### Frames
 
-Aggregates, `FIRST_VALUE` and `LAST_VALUE` read the rows of a frame:
+Aggregates, `FIRST_VALUE`, `LAST_VALUE` and `NTH_VALUE` read the rows of a
+frame:
 
 | Frame | Rows |
 |-------|------|
@@ -234,7 +269,9 @@ FROM orders;
 Other `RANGE` frames, such as `RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND
 CURRENT ROW`, and `GROUPS` frames are rejected. A partition that does not fit
 in memory is spilled to disk, except under a frame that starts after the start
-of the partition and ends at `UNBOUNDED FOLLOWING`: that query fails.
+of the partition and ends at `UNBOUNDED FOLLOWING`: that query fails. So does
+one with an `NTH_VALUE` whose frame starts after the start of the partition or
+whose `n` is not a constant.
 
 ### WINDOW clause
 
@@ -303,12 +340,17 @@ subquery sees the unified type.
 `VALUES` builds rows from literal expressions, as a query of its own or in
 `FROM`. Its columns are named `_col0`, `_col1`, ... as in Trino; rename them
 with a table alias. The rows get a common column type the way `UNION ALL`
-inputs do, and every row must have the same number of columns.
+inputs do, and every row must have the same number of columns. Rows of one
+column need no parentheses.
 
 ```sql
 SELECT id, name FROM (VALUES (1, 'a'), (2, 'b')) AS v(id, name);
 VALUES (1), (2);
+VALUES 1, 2;   -- the same
 ```
+
+In `IN (VALUES ...)`, put every row in parentheses if the first one has them or
+starts with a sign: `IN (VALUES -1)` reads a column named `values`.
 
 ## GROUP BY with HAVING
 
@@ -479,7 +521,8 @@ FROM orders o LEFT JOIN UNNEST(o.items) WITH ORDINALITY AS i(sku, qty, n) ON TRU
 
 ## Aggregate Functions
 
-COUNT, SUM, AVG, MIN and MAX; `BOOL_AND` and `BOOL_OR` (NULL inputs are
+COUNT, SUM, AVG, MIN and MAX (of booleans too: `false` is the smaller);
+`BOOL_AND` and `BOOL_OR` (NULL inputs are
 skipped, and a group with none left is NULL); `ARRAY_AGG` (see
 [Array and JSON functions](/sql/functions#array-and-json-functions));
 [`APPROX_DISTINCT`](#approx_distinct) and
@@ -501,8 +544,8 @@ skipped, and a group with none left is NULL); `ARRAY_AGG` (see
   comes first depends on how the table is read. A NaN `y` loses to every number.
 - `LISTAGG` skips NULLs. `x` must be VARCHAR (cast it if it is not), and the
   separator a string literal; without one the values are joined directly.
-  `DISTINCT` and `ON OVERFLOW` are refused, and there is no limit on the length
-  of the result.
+  With `DISTINCT` it must be ordered by `x`. `ON OVERFLOW` is refused, and there
+  is no limit on the length of the result.
 - `COUNT_IF` also works with `OVER (...)`; the others in this table do not.
 - `MAX_BY(x, y, n)`, which returns an array in Trino, is refused.
 - In a cluster, `ARBITRARY` and `COUNT_IF` run partly on the workers. The others

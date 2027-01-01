@@ -37,7 +37,8 @@ each one is the foundation of the next.
 | 2026-12-28 | **v0.3.7.** Iceberg REST catalogs with `INSERT`, a ClickHouse connector, an Arrow Flight SQL endpoint, views, `CUBE`, `GROUPING SETS` and `LAG`/`LEAD`, read-only API tokens, and more fixes for wrong results. |
 | 2026-12-29 | **v0.3.8.** `CREATE TABLE AS` in Iceberg REST catalogs, more Parquet column types, `arneb mcp` over a database on disk, the embedded engine on Windows, and errors where a value or a clause used to be lost without a message. |
 | 2026-12-31 | **v0.3.9.** Delta Lake, SQL Server, Kafka, MariaDB, StarRocks and Doris; array, map and struct columns with `UNNEST`; Iceberg time travel and partitioned writes; and errors for the clauses that used to be ignored. |
-| January 2027 | **v0.3.10.** MongoDB, Elasticsearch and OpenSearch; Avro and Protobuf messages in Kafka; `INSERT` into the Iceberg tables of a Hive Metastore; bytes as query parameters; and `RIGHT` and `FULL` joins that read only the columns they need. |
+| 2027-01-01 | **v0.3.10.** MongoDB, Elasticsearch and OpenSearch; Avro and Protobuf messages in Kafka; `INSERT` into the Iceberg tables of a Hive Metastore; bytes as query parameters; and `RIGHT` and `FULL` joins that read only the columns they need. |
+| January 2027 | **v0.3.11.** Oracle and Hudi, recursive queries, the rest of Trino's ranking functions, deletion vectors and default values of Iceberg v3, and a fix for rows lost when Trino writes the same Iceberg table. |
 
 ## Three principles that never changed
 

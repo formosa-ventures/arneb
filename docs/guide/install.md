@@ -185,6 +185,54 @@ supported.
 `ghcr.io/formosa-ventures/arneb` runs a server; see
 [Kubernetes](./kubernetes.md) for the image and the Helm chart.
 
+## Upgrading to v0.3.11
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+**v0.3.10 can lose rows that it wrote to an Iceberg table in a Hive Metastore**
+([#815](https://github.com/formosa-ventures/arneb/pull/815)). Upgrade before you write to such a table again if all of this is true:
+
+- the `hive` catalog has `writes_enabled = true` (it is off by default),
+- the table was created in Trino with
+  `extra_properties = MAP(ARRAY['engine.hive.lock-enabled'], ARRAY['false'])`, and
+- Trino writes to the table at the same time as Arneb.
+
+An `INSERT` of Arneb could then report success, and a commit of Trino that ran
+at the same moment removed its rows from the table. In a test with constant
+writes from both, 18 of 685 inserts were lost. Rows written by Trino were not.
+If v0.3.10 wrote to such a table, compare it with its source and insert what is
+missing. Iceberg REST catalogs are not affected.
+
+**A database on disk with registered files cannot be opened by v0.3.10 or
+earlier** ([#814](https://github.com/formosa-ventures/arneb/pull/814)):
+
+- A Parquet or CSV file that is registered on a database opened for writing, or
+  named to `arneb sql --db DIR`, is now a table of that database at the next
+  open too. There is no switch for it.
+- Such a database gets format version 3, which earlier releases refuse to open.
+  A database without registered files keeps its version. Upgrade every program
+  that opens the directory, or copy the directory first if you may have to go back.
+- The name stays taken until `DROP TABLE`, which forgets the file and does not
+  delete it. `arneb sql --db` and `arneb mcp --db` refuse another file that
+  would get the same name ([#817](https://github.com/formosa-ventures/arneb/pull/817)).
+
+**Results that earlier releases got wrong without an error:**
+
+- In an Iceberg v3 table, a column added with a default value was `NULL` in the
+  rows written before. It has the default now ([#807](https://github.com/formosa-ventures/arneb/pull/807)).
+- A Hudi table in a Hive Metastore was read as a plain Hive table, so old
+  versions of rows could appear next to the current ones. A copy-on-write table
+  is now read as of its last completed commit, and a merge-on-read table is an
+  error ([#808](https://github.com/formosa-ventures/arneb/pull/808)).
+
+**Other changes that a query or an operator can notice:**
+
+- `WITH RECURSIVE` runs, with at most 10 steps as in Trino. A query that needs
+  more is an error; `max_recursion_depth` sets the limit ([#797](https://github.com/formosa-ventures/arneb/pull/797)).
+- ClickHouse catalogs sort `ORDER BY ... LIMIT` in ClickHouse, which takes work
+  there. `topn_pushdown_enabled = false` turns it off ([#799](https://github.com/formosa-ventures/arneb/pull/799)).
+
 ## Upgrading to v0.3.10
 
 On a cluster, upgrade every node together: workers must run the

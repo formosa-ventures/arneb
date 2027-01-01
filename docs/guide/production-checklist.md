@@ -177,7 +177,7 @@ The limits below are what keep one query from taking a node with it.
 ## 7. Deployment
 
 - [ ] **Pin the image version.** Use `ghcr.io/formosa-ventures/arneb:<version>` (amd64 and arm64), not `latest`.
-- [ ] **Upgrade notes are read.** For v0.3.10, see [Upgrading to v0.3.10](/guide/install#upgrading-to-v0-3-10); coming from an earlier release than v0.3.9, also the sections below it.
+- [ ] **Upgrade notes are read.** For v0.3.11, see [Upgrading to v0.3.11](/guide/install#upgrading-to-v0-3-11); coming from an earlier release than v0.3.10, also the sections below it.
 - [ ] **The configuration passes `arneb config check`.** Run `arneb config check --config <file> --role coordinator` (and `--role worker` for the worker config) before rolling out a change. It runs the checks a start runs, without starting anything.
 - [ ] **Configuration secrets live in a Secret.** Put `[auth]` users and catalog credentials in `existingConfigSecret`, not in values files.
 - [ ] **The coordinator's state is on a volume you keep.**

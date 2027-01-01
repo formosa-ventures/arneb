@@ -21,14 +21,13 @@ use pilota::FastStr;
 use tracing::{debug, warn};
 use volo_thrift::MaybeException;
 
-use crate::datasource::HiveConnectorFactory;
+use crate::datasource::{HiveConnectorFactory, LakeTables};
 use arneb_catalog::{
     CatalogProvider, ColumnStatistics, SchemaProvider, TableGate, TableLookup, TableProvider,
 };
 use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::ColumnInfo;
 use arneb_connectors::storage::StorageRegistry;
-use arneb_delta::DeltaTables;
 
 use crate::datasource::HivePartition;
 use crate::hive_type_to_data_type;
@@ -79,6 +78,17 @@ pub struct HiveTableMeta {
     pub parameters: HashMap<String, String>,
     /// The directory of a Delta table, `None` for any other table.
     pub delta_location: Option<String>,
+    /// Whether it is a Hudi table.
+    pub hudi: bool,
+}
+
+/// Whether this is a Hudi table. Spark's `hudi` source names itself; Hudi's
+/// sync from other writers may leave only the input format.
+fn is_hudi_table(parameters: &HashMap<String, String>, input_format: &str) -> bool {
+    let provider = parameters.get("spark.sql.sources.provider");
+    provider.is_some_and(|p| p.eq_ignore_ascii_case("hudi"))
+        || input_format.starts_with("org.apache.hudi.")
+        || input_format.starts_with("com.uber.hoodie.")
 }
 
 /// The directory of a table that Spark's `delta` source or Trino's Delta Lake
@@ -521,7 +531,7 @@ const RESOLVED_MAX: usize = 1024;
 pub struct HiveCatalogProvider {
     client: Arc<HmsClient>,
     storage: Arc<StorageRegistry>,
-    delta: Arc<DeltaTables>,
+    lake: LakeTables,
     /// Recently resolved database names: name as requested → stored name.
     resolved: Mutex<HashMap<String, (String, Instant)>>,
 }
@@ -532,16 +542,16 @@ impl HiveCatalogProvider {
     pub fn new(client: Arc<HmsClient>, storage: Arc<StorageRegistry>) -> Self {
         Self {
             client,
-            delta: Arc::new(DeltaTables::new(storage.clone())),
+            lake: LakeTables::new(storage.clone()),
             storage,
             resolved: Mutex::new(HashMap::new()),
         }
     }
 
     /// The factory for the scans of this catalog's tables. It shares what
-    /// planning read of Delta tables.
+    /// planning read of Delta and Hudi tables.
     pub fn connector_factory(&self) -> HiveConnectorFactory {
-        HiveConnectorFactory::with_delta_tables(self.storage.clone(), self.delta.clone())
+        HiveConnectorFactory::with_lake_tables(self.storage.clone(), self.lake.clone())
     }
 
     fn cached(&self, name: &str) -> Option<String> {
@@ -637,7 +647,7 @@ impl CatalogProvider for HiveCatalogProvider {
         Ok(Some(Arc::new(HiveSchemaProvider::new(
             Arc::clone(&self.client),
             Arc::clone(&self.storage),
-            Arc::clone(&self.delta),
+            self.lake.clone(),
             database,
         ))))
     }
@@ -652,7 +662,7 @@ impl CatalogProvider for HiveCatalogProvider {
 pub struct HiveSchemaProvider {
     client: Arc<HmsClient>,
     storage: Arc<StorageRegistry>,
-    delta: Arc<DeltaTables>,
+    lake: LakeTables,
     database: String,
 }
 
@@ -660,13 +670,13 @@ impl HiveSchemaProvider {
     fn new(
         client: Arc<HmsClient>,
         storage: Arc<StorageRegistry>,
-        delta: Arc<DeltaTables>,
+        lake: LakeTables,
         database: String,
     ) -> Self {
         Self {
             client,
             storage,
-            delta,
+            lake,
             database,
         }
     }
@@ -772,6 +782,7 @@ fn table_meta(hms_table: Table, db: &str, table: &str) -> Result<HiveTableMeta, 
 
     Ok(HiveTableMeta {
         delta_location: delta_location(&parameters, path, &location),
+        hudi: is_hudi_table(&parameters, &input_format),
         db_name,
         table_name,
         columns,
@@ -858,7 +869,17 @@ impl HiveSchemaProvider {
         // Likewise for Delta tables, whose log says which files are live.
         if let Some(location) = &meta.delta_location {
             let name = Some((meta.db_name.clone(), meta.table_name.clone()));
-            return match self.delta.provider(location, name).await {
+            return match self.lake.delta.provider(location, name).await {
+                Ok(table) => Ok(TableLookup::Found(table)),
+                Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),
+            };
+        }
+        // And for Hudi tables, whose directory also has earlier versions of
+        // the files. The SerDe parameter `path` is not used: renaming a table
+        // in Spark leaves the old directory in it.
+        if meta.hudi {
+            let name = (meta.db_name.clone(), meta.table_name.clone());
+            return match self.lake.hudi.provider(&meta.location, name).await {
                 Ok(table) => Ok(TableLookup::Found(table)),
                 Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),
             };
@@ -1165,6 +1186,7 @@ mod tests {
     fn hive_table_meta_construction() {
         let meta = HiveTableMeta {
             delta_location: None,
+            hudi: false,
             db_name: "db".to_string(),
             table_name: "table".to_string(),
             columns: vec![
@@ -1442,6 +1464,26 @@ mod tests {
     }
 
     #[test]
+    fn hudi_tables_are_told_by_their_provider_or_input_format() {
+        let of = |provider: Option<&str>, input_format: &str| {
+            let parameters = provider
+                .map(|p| ("spark.sql.sources.provider".to_string(), p.to_string()))
+                .into_iter()
+                .collect();
+            is_hudi_table(&parameters, input_format)
+        };
+        let parquet = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat";
+        assert!(of(Some("hudi"), ""));
+        assert!(of(None, "org.apache.hudi.hadoop.HoodieParquetInputFormat"));
+        assert!(of(
+            None,
+            "org.apache.hudi.hadoop.realtime.HoodieParquetRealtimeInputFormat"
+        ));
+        assert!(!of(None, parquet));
+        assert!(!of(Some("parquet"), parquet));
+    }
+
+    #[test]
     fn convert_field_schemas_empty() {
         let columns = convert_field_schemas(&[], "db", "tbl").unwrap();
         assert!(columns.is_empty());
@@ -1603,7 +1645,7 @@ mod tests {
                     .build(),
             }),
             storage: Arc::new(StorageRegistry::new()),
-            delta: Arc::new(DeltaTables::new(Arc::new(StorageRegistry::new()))),
+            lake: LakeTables::new(Arc::new(StorageRegistry::new())),
             resolved: Mutex::new(HashMap::new()),
         };
         let debug_str = format!("{provider:?}");
@@ -1619,7 +1661,7 @@ mod tests {
                     .build(),
             }),
             storage: Arc::new(StorageRegistry::new()),
-            delta: Arc::new(DeltaTables::new(Arc::new(StorageRegistry::new()))),
+            lake: LakeTables::new(Arc::new(StorageRegistry::new())),
             database: "default".to_string(),
         };
         let debug_str = format!("{provider:?}");

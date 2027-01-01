@@ -391,6 +391,7 @@ dependencies = [
  "arneb-delta",
  "arneb-engine",
  "arneb-execution",
+ "arneb-hudi",
  "arneb-iceberg",
  "arneb-planner",
  "arneb-sql-parser",

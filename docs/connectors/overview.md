@@ -31,6 +31,7 @@ Connectors are registered through the `ConnectorFactory` and `ConnectorRegistry`
 - **MySQL connector**: Activated for `[[catalogs]]` entries with `type = "mysql"` (read-only)
 - **ClickHouse connector**: Activated for `[[catalogs]]` entries with `type = "clickhouse"` (read-only)
 - **SQL Server connector**: Activated for `[[catalogs]]` entries with `type = "sqlserver"` (read-only)
+- **Oracle connector**: Activated for `[[catalogs]]` entries with `type = "oracle"` (read-only)
 - **Kafka connector**: Activated for `[[catalogs]]` entries with `type = "kafka"` (read-only)
 - **MongoDB connector**: Activated for `[[catalogs]]` entries with `type = "mongodb"` (read-only)
 - **Elasticsearch connector**: Activated for `[[catalogs]]` entries with `type = "elasticsearch"` or `"opensearch"` (read-only)
@@ -58,6 +59,7 @@ Connectors apply as many pushdown hints as they support. The query engine always
 - [MySQL](/connectors/mysql) — a MySQL server (or [MariaDB, StarRocks or Doris](/connectors/mysql#mariadb-starrocks-and-doris)) as a read-only catalog (one schema per database), with collation-aware filter pushdown and parallel key-range reads
 - [ClickHouse](/connectors/clickhouse) — a ClickHouse server as a read-only catalog (one schema per database), read as Arrow over HTTP, with filter pushdown
 - [SQL Server](/connectors/sqlserver) — a SQL Server database as a read-only catalog, with filter pushdown and parallel key-range reads
+- [Oracle](/connectors/oracle) — an Oracle database as a read-only catalog (one schema per user), with filter pushdown and parallel key-range reads; no Oracle client needed
 - [Kafka](/connectors/kafka) — the topics of a Kafka cluster as a read-only catalog, read up to where they end when the query is planned
 - [MongoDB](/connectors/mongodb) — the collections of a MongoDB deployment as a read-only catalog, with columns found in the documents
 - [Elasticsearch and OpenSearch](/connectors/elasticsearch) — a cluster as a read-only catalog (one table per index, alias or data stream), with filter, aggregate and TopN pushdown and parallel slices

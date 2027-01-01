@@ -649,7 +649,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, a Kafka cluster, a MongoDB deployment, or an Elasticsearch or OpenSearch cluster:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, an Oracle database, a Kafka cluster, a MongoDB deployment, or an Elasticsearch or OpenSearch cluster:
 
 ```toml
 [[catalogs]]
@@ -668,9 +668,9 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"kafka"`, `"mongodb"`, `"elasticsearch"` or `"opensearch"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"oracle"`, `"kafka"`, `"mongodb"`, `"elasticsearch"` or `"opensearch"` |
 | `metastore_uri` | string | hive | `host:port` of the Hive Metastore (no scheme prefix) |
-| `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL, `dbo` for SQL Server) |
+| `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL, `dbo` for SQL Server, `user` for Oracle) |
 
 An Iceberg REST catalog takes `uri` (required), `warehouse`,
 `oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
@@ -720,6 +720,12 @@ A SQL Server catalog takes `connection_url` (`sqlserver://host:port/database`,
 without the password), `user`, `password`, the same pool, split and TLS fields as
 MySQL, and `snapshot_isolation_enabled` (default `true`). It has no pushdown
 switches. See [SQL Server](/connectors/sqlserver).
+
+An Oracle catalog takes `connection_url` (`oracle://host:port/service`, without
+the password), `user`, `password`, the same pool and split fields as MySQL,
+`unconstrained_numeric_scale`, `ssl_mode` (`disable` unless set, or
+`verify-full`) and `ssl_root_cert`. It has no pushdown switches. See
+[Oracle](/connectors/oracle).
 
 A Kafka catalog takes `connection_url` (`kafka://host:9092[,host:9092...]`,
 without credentials), `user`, `password` and `sasl_mechanism`, `ssl_mode`

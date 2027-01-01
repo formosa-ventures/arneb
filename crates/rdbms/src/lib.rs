@@ -1,5 +1,5 @@
 //! Shared building blocks for remote-SQL connectors (PostgreSQL, MySQL,
-//! ClickHouse, SQL Server).
+//! ClickHouse, SQL Server, Oracle).
 //!
 //! A connector for one database implements [`Dialect`] and a client; this
 //! crate owns everything else that is database-neutral:
@@ -88,10 +88,16 @@ pub trait Dialect: Send + Sync + Debug {
     }
 
     /// What follows `SELECT` to return at most `n` rows (`TOP (n)`), for a
-    /// database without `LIMIT`. `None` appends `LIMIT n` instead.
+    /// database without `LIMIT`. `None` appends
+    /// [`row_limit`](Self::row_limit) instead.
     fn select_top(&self, n: usize) -> Option<String> {
         let _ = n;
         None
+    }
+
+    /// What ends a statement that returns at most `n` rows.
+    fn row_limit(&self, n: usize) -> String {
+        format!("LIMIT {n}")
     }
 
     /// The expression that reads `column` in a scan's `SELECT` list, for a

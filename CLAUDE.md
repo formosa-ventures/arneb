@@ -65,6 +65,9 @@ cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-cli
 docker compose up -d sqlserver                              # SQL Server 2022 (amd64 image) on :1434 for the sqlserver connector
 docker compose run --rm sqlserver-tpch-seed                 # TPC-H dims into sqlserver.tpch_mixed
 cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-sqlserver.toml  # hive facts + sqlserver dims (queries-mixed-sqlserver/)
+docker compose up -d --wait oracle                          # Oracle Database Free 23.26 on :1522 for the oracle connector
+docker compose run --rm oracle-tpch-seed                    # TPC-H dims into oracle.tpch_mixed
+cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-oracle.toml  # hive facts + oracle dims (queries-mixed-oracle/)
 docker compose up -d --wait kafka                           # Kafka 4.4 on :9094 (SASL :9095, SASL+TLS :9096) for the kafka connector
 docker compose up -d --wait schema-registry                 # Confluent schema registry on :8085 for its Avro topics
 docker compose up -d --wait mongodb                         # MongoDB 8.0 on :27018 (arneb / arneb-dev), empty, for the mongodb connector
@@ -238,6 +241,12 @@ crates/
 │                  # pushed with typed literals (no strings), PK splits, SNAPSHOT
 │                  # isolation if the database allows it. Live tests need
 │                  # ARNEB_TEST_SQLSERVER_URL (docker compose up -d sqlserver).
+├── oracle/        # Read-only Oracle catalog (`type = "oracle"`, one service) on arneb-rdbms:
+│                  # Oracle's own pure-Rust driver (`oracledb`, a beta, pinned), which
+│                  # blocks, so its calls run on threads of their own (client.rs) and a
+│                  # cancelled statement ends in the background. Times are selected as
+│                  # text (decode.rs). Names stored in upper case are shown in lower case.
+│                  # Live tests need ARNEB_TEST_ORACLE_URL (docker compose up -d oracle).
 ├── kafka/         # Read-only Kafka catalog (`type = "kafka"`), each topic a table with
 │                  # Trino's `_message`, `_partition_offset`, ... columns. Own client over the
 │                  # message encodings of `kafka-protocol` (client.rs); offset ranges are fixed
@@ -397,6 +406,7 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.8: Iceberg REST catalogs: `CREATE TABLE AS` (#694, refs #640; check with `scripts/iceberg-write-smoke.py`), branch retention settings kept and lost races as `40001` (#709), whole manifests skipped by partition summaries (#699, closes #639); Parquet columns of types SQL does not have (#718, refs #708; left: a file with a `time64` or `duration` column); `arneb mcp --db` (#706, refs #371); the embedded engine on Windows, built from source, tests in `windows.yml` (#717); scalar subqueries in every operator (#703); wrong values fixed: `INSERT` (#696) and array casts (#715) convert as `CAST`, CSV codes with leading zeros are text (#716), text that is no number is an error (#697); `CREATE TABLE` refuses the clauses it ignored (#713, breaking); zoned literals next to nanosecond columns (#714); Describe over `system.runtime.queries` (#701)
 - v0.3.9: Iceberg writes (refs #640): `INSERT` into partitioned tables (#719), `CREATE TABLE` and `DROP TABLE` in REST catalogs (#734), workers write the files (#738; `remote_write.rs`, `write_stages.rs`); Iceberg time travel, `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF` (the clause is cut out of the tokens before sqlparser, `sql-parser/table_version.rs`; `TableProvider::at_version`; scans are told apart by `arneb_planner::scan_name`, never by the table's name alone) (#747); connectors: Delta Lake by path (#726, #736) and in HMS (#739), SQL Server (#752, #635), Kafka (#754), MariaDB / StarRocks / Doris (#750), ClickHouse aggregate pushdown (#732), `ssl_mode` for PostgreSQL and MySQL (#725); array, map and struct columns (#741, #751, #753), `UNNEST` in FROM (#756), array and map functions (#757); ROWS frames and the WINDOW clause (#728), `max_by` / `approx_percentile` / `listagg` (#730), `IS DISTINCT FROM` (#759), `VARBINARY` keys and `X'...'` (#749); ignored clauses are errors (#724, breaking); equal stages of a query run once (#735); hyper 1.13 against hanging Flight calls (#758); a lost worker found behind a lost reader (#764; some cases left); window keys by value (#765); bytea text with `\x` (#768)
 - v0.3.10: `INSERT` into Iceberg tables of a Hive Metastore (`crates/hive/src/writes.rs`, #769, refs #640) and Iceberg metadata tables `"t$snapshots"`, `$history`, `$refs` (`iceberg/metadata_tables.rs`, #772, #788); connectors: MongoDB (#780, #743), Elasticsearch / OpenSearch (#755, #748) with aggregate and TopN pushdown (#793), Kafka Avro (#774) and Protobuf (#790) with a schema registry (#773), Delta nested columns (#766) and `read_delta()` (#760); `typeof` and `VARBINARY` conversions (#781), `VARBINARY` string functions count bytes (#767, changes results), bytes as parameters (#779), `types` for `read_csv` (#792); column pruning below RIGHT and FULL joins (#786), Hive partitions pruned before listing (#776); a lost worker looked for behind a lost reader (#784, #794), spill files of killed processes removed (#783), annotated Parquet columns in a cluster (#785), all NaNs one group (#787), doubled quotes in text parameters (#789), catalog snapshots read-only (#702), scalar subqueries in the agent scan budget (#763). The "BREAKING" line in its changelog repeats #741, which v0.3.9 had
+- on main since v0.3.10, not released yet: read-only Oracle connector (#745)
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
 - later: the rest of E6 (compaction, #371), publishing the TS client
 

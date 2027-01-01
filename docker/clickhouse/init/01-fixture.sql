@@ -11,6 +11,7 @@
 --   arneb_test.replacing       ReplacingMergeTree with an unmerged duplicate
 --   arneb_test.MixedCase       case-sensitive name resolution
 --   arneb_test.keyed_view      a view
+--   arneb_test.ties            200,000 rows of equal zeros, NaNs and NULLs
 
 CREATE DATABASE tpch;
 
@@ -163,6 +164,15 @@ FROM numbers(200000);
 
 CREATE VIEW arneb_test.keyed_view AS SELECT id, label FROM arneb_test.keyed WHERE grp = 1;
 
+-- Enough rows for ClickHouse's radix sort and for merges of sorted blocks.
+CREATE VIEW arneb_test.ties AS
+SELECT toInt32(number) AS id,
+       multiIf(number % 5 = 0, NULL, number % 5 = 1, nan, number % 5 = 2, -0.,
+               number % 5 = 3, 0., toFloat64(number % 1000) - 500) AS f,
+       toFloat32(f) AS f32,
+       if(number % 3 = 0, NULL, toString(number % 50)) AS s
+FROM numbers(200000);
+
 CREATE TABLE arneb_test.not_utf8 (id Int32, s String) ENGINE = MergeTree ORDER BY id;
 INSERT INTO arneb_test.not_utf8 VALUES (1, 'text'), (2, unhex('FFFE'));
 
@@ -184,9 +194,12 @@ CREATE VIEW arneb_test.endless AS
 SELECT toInt32(1) AS n FROM numbers(1000000000000) WHERE sipHash64(number) = 1;
 
 -- Profiles a server may have. arneb_ro may send settings, arneb_locked not;
--- arneb_partial's profile silently cuts every result to 10 rows.
+-- arneb_partial's profile silently cuts every result to 10 rows, and
+-- arneb_sort's the rows it sorts.
 CREATE USER arneb_ro IDENTIFIED BY 'arneb' SETTINGS readonly = 2;
 CREATE USER arneb_locked IDENTIFIED BY 'arneb' SETTINGS readonly = 1;
 CREATE USER arneb_partial IDENTIFIED BY 'arneb' SETTINGS limit = 10;
+CREATE USER arneb_sort IDENTIFIED BY 'arneb'
+  SETTINGS max_rows_to_sort = 1000, sort_overflow_mode = 'break';
 CREATE USER arneb_taipei IDENTIFIED BY 'arneb' SETTINGS session_timezone = 'Asia/Taipei';
-GRANT SELECT ON *.* TO arneb_ro, arneb_locked, arneb_partial, arneb_taipei;
+GRANT SELECT ON *.* TO arneb_ro, arneb_locked, arneb_partial, arneb_sort, arneb_taipei;

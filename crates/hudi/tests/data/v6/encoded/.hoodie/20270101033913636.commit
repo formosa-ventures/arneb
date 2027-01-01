@@ -1,0 +1,96 @@
+{
+  "partitionToWriteStats" : {
+    "__HIVE_DEFAULT_PARTITION__" : [ {
+      "fileId" : "f39758cf-e641-4f04-99be-18f0df519c14-0",
+      "path" : "__HIVE_DEFAULT_PARTITION__/f39758cf-e641-4f04-99be-18f0df519c14-0_0-84-174_20270101033913636.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 2,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 2,
+      "totalWriteBytes" : 3394,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "__HIVE_DEFAULT_PARTITION__",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3394,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 98
+      }
+    } ],
+    "plain" : [ {
+      "fileId" : "c3241e2d-22bf-4c07-b1f5-5984d4a59bff-0",
+      "path" : "plain/c3241e2d-22bf-4c07-b1f5-5984d4a59bff-0_1-84-175_20270101033913636.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 3168,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "plain",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3168,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 98
+      }
+    } ],
+    "a%2Fb %2520é" : [ {
+      "fileId" : "040b2f15-7123-4118-8e4b-b1be69d54966-0",
+      "path" : "a%2Fb %2520é/040b2f15-7123-4118-8e4b-b1be69d54966-0_2-84-176_20270101033913636.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 3257,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "a%2Fb %2520é",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3257,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 63
+      }
+    } ]
+  },
+  "compacted" : false,
+  "extraMetadata" : {
+    "schema" : "{\"type\":\"record\",\"name\":\"t_encoded_record\",\"namespace\":\"hoodie.t_encoded\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"region\",\"type\":[\"null\",\"string\"],\"default\":null}]}"
+  },
+  "operationType" : "INSERT"
+}

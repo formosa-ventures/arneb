@@ -599,8 +599,8 @@ format = "csv"
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Table name used in SQL queries |
-| `path` | string | yes | File path, or a Delta table's directory (local or remote `s3://`, `gs://`, `az://`) |
-| `format` | string | yes | `"parquet"`, `"csv"` or `"delta"` (see [Delta Lake](/connectors/delta)) |
+| `path` | string | yes | File path, or a Delta or Hudi table's directory (local or remote `s3://`, `gs://`, `az://`) |
+| `format` | string | yes | `"parquet"`, `"csv"`, `"delta"` (see [Delta Lake](/connectors/delta)) or `"hudi"` (see [Hudi](/connectors/hudi)) |
 
 ## Reading Files in SQL
 
@@ -714,7 +714,8 @@ schemas are the server's databases, so set `default_schema`. See
 A ClickHouse catalog takes `connection_url` (`http://host:8123` or
 `https://host:8443`, without credentials), `user`, `password`,
 `max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs`,
-`domain_compaction_threshold` and `aggregation_pushdown_enabled`. See
+`domain_compaction_threshold`, `aggregation_pushdown_enabled` and
+`topn_pushdown_enabled`. See
 [ClickHouse](/connectors/clickhouse).
 
 A SQL Server catalog takes `connection_url` (`sqlserver://host:port/database`,

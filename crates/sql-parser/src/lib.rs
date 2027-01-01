@@ -18,6 +18,7 @@
 //! passes) should use [`Span::empty()`].
 
 pub mod ast;
+mod bare_values;
 mod clauses;
 mod convert;
 mod nesting;
@@ -115,10 +116,19 @@ fn syntax_error(e: ParserError) -> ParseError {
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement, ParseError> {
     let (tokens, versions) = table_version::take(tokens).map_err(syntax_error)?;
-    let statements = Parser::new(&GenericDialect {})
-        .with_recursion_limit(nesting::PARSER_RECURSION)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
+    let parse = |tokens| {
+        Parser::new(&GenericDialect {})
+            .with_recursion_limit(nesting::PARSER_RECURSION)
+            .with_tokens_with_locations(tokens)
+            .parse_statements()
+    };
+    // Only text that does not parse as it is: `values` can also be a name.
+    let bare = bare_values::may_have(&tokens).then(|| tokens.clone());
+    let statements = parse(tokens)
+        .or_else(|error| match bare.and_then(bare_values::with_parentheses) {
+            Some(tokens) => parse(tokens),
+            None => Err(error),
+        })
         .map_err(syntax_error)?;
 
     if statements.is_empty() {

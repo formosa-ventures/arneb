@@ -2511,6 +2511,7 @@ fn convert_ordered_set_aggregate(
 
 /// `listagg(x [, sep]) WITHIN GROUP (ORDER BY ...)` is
 /// `array_join(array_agg(x ORDER BY ...) FILTER (WHERE x IS NOT NULL), sep)`.
+/// `DISTINCT` goes to the `array_agg`.
 fn convert_listagg(
     func: sp::Function,
     within_group: Vec<sp::OrderByExpr>,
@@ -2532,11 +2533,7 @@ fn convert_listagg(
             "listagg takes a value and an optional separator".to_string(),
         ));
     };
-    if list.duplicate_treatment == Some(sp::DuplicateTreatment::Distinct) {
-        return Err(ParseError::UnsupportedFeature(
-            "DISTINCT in listagg(...)".to_string(),
-        ));
-    }
+    let distinct = list.duplicate_treatment == Some(sp::DuplicateTreatment::Distinct);
     if let Some(clause) = list.clauses.first() {
         return Err(ParseError::UnsupportedFeature(format!(
             "{clause} inside listagg(...)"
@@ -2603,7 +2600,7 @@ fn convert_listagg(
             keep,
             span,
         )?,
-        distinct: false,
+        distinct,
         order_by,
         span,
     };

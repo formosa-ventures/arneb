@@ -1,0 +1,39 @@
+{
+  "partitionToWriteStats" : {
+    "day=2024-01-01/region=x" : [ {
+      "fileId" : "ba83c93a-7b21-4c4d-a28f-ec84565ed16b-0",
+      "path" : "day=2024-01-01/region=x/ba83c93a-7b21-4c4d-a28f-ec84565ed16b-0_0-53-112_20270101033910758.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "20270101033909622",
+      "numWrites" : 1,
+      "numDeletes" : 1,
+      "numUpdateWrites" : 0,
+      "numInserts" : 0,
+      "totalWriteBytes" : 3775,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "day=2024-01-01/region=x",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3775,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 108,
+        "totalCreateTime" : 0
+      }
+    } ]
+  },
+  "compacted" : false,
+  "extraMetadata" : {
+    "schema" : "{\"type\":\"record\",\"name\":\"t_partitioned_record\",\"namespace\":\"hoodie.t_partitioned\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"v\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"day\",\"type\":[\"null\",{\"type\":\"int\",\"logicalType\":\"date\"}],\"default\":null},{\"name\":\"region\",\"type\":[\"null\",\"string\"],\"default\":null}]}",
+    "_hoodie.spark.sql.writes.prepped" : "true"
+  },
+  "operationType" : "DELETE_PREPPED"
+}

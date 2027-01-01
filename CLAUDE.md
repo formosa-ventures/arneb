@@ -213,6 +213,11 @@ crates/
 │                  # `delta_kernel` reads the log (snapshot.rs), the shared Parquet scan the
 │                  # files (datasource.rs). The version travels in the plan. `delta_kernel` is
 │                  # pinned: from 0.31 it needs a newer Rust than `rust-version`.
+├── hudi/          # Read-only Hudi copy-on-write tables by path (`[[tables]] format = "hudi"`):
+│                  # own reader of `hoodie.properties` and the timeline (timeline.rs, commit.rs);
+│                  # the files of completed commits are listed, not taken from the metadata table
+│                  # (snapshot.rs). The last commit, those still pending and a fingerprint of the
+│                  # files travel in the plan. Merge-on-read tables are refused.
 ├── rdbms/         # Remote-SQL connector framework: Dialect trait, conservative
 │                  # PlanExpr→SQL filter translation (unsafe conjuncts stay
 │                  # local), SELECT building, PK-range SplitPlan carried in
@@ -231,7 +236,7 @@ crates/
 ├── clickhouse/    # Read-only ClickHouse catalog (`type = "clickhouse"`) on arneb-rdbms:
 │                  # HTTP interface with FORMAT ArrowStream (decode.rs accepts only a
 │                  # stream with its end marker), type mapping from system.columns,
-│                  # projection/filter/aggregate pushdown, one stream per table.
+│                  # projection/filter/aggregate/TopN pushdown, one stream per table.
 │                  # Live tests need ARNEB_TEST_CLICKHOUSE_URL (docker compose up -d clickhouse).
 ├── sqlserver/     # Read-only SQL Server catalog (`type = "sqlserver"`, one database) on
 │                  # arneb-rdbms: TDS through `tiberius`, discovery from `sys.*`, filters
@@ -337,7 +342,7 @@ CASE WHEN, COALESCE, NULLIF, CAST (strict at run time, as in Trino), TRY_CAST, B
 SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, column lists), DELETE FROM [WHERE] on the memory catalog (all but DELETE also on Iceberg REST catalogs with `writes_enabled`, `write_table.rs`), run in `arneb-engine` (`command.rs`; pgwire command tags, Trino `updateType`). CREATE [OR REPLACE] VIEW / DROP VIEW on the same catalogs: expanded by the planner (`planner/views.rs`), kept in a database's manifest, `SECURITY INVOKER`
 
 ### Advanced DQL
-CTEs (WITH), `WITH RECURSIVE` (unrolled while planning up to `max_recursion_depth`, as in Trino: `planner/recursion.rs`), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP / CUBE / GROUPING SETS with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
+CTEs (WITH), `WITH RECURSIVE` (unrolled while planning up to `max_recursion_depth`, as in Trino: `planner/recursion.rs`), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE/NTH_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP / CUBE / GROUPING SETS with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
 
 Also MAX_BY, MIN_BY, ARBITRARY / ANY_VALUE (`max_by.rs`), APPROX_PERCENTILE (`approx_percentile.rs`), COUNT_IF and LISTAGG (rewritten in the parser, the latter to `ARRAY_JOIN(ARRAY_AGG(...))`)
 
@@ -347,7 +352,7 @@ Aggregates take `FILTER (WHERE ...)` (rewritten to CASE in the parser), also as 
 `read_parquet('glob')`, `read_csv('glob', header => true, delim => ',')` and `FROM 'path'` query Parquet and CSV files (local or object store) without registering a table; off on a server unless `[files] enabled = true` (`docs/sql/files.md`, v0.3 E3). `read_delta('dir')` reads a Delta Lake table, on a server only (`crates/delta/src/files.rs`)
 
 ### Arrays
-`ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with ORDER BY), UNNEST in FROM (`planner/unnest.rs`: a `ProjectSet` over what is left of it; also maps, arrays of structs, `WITH ORDINALITY`), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)
+`ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with DISTINCT and ORDER BY), UNNEST in FROM (`planner/unnest.rs`: a `ProjectSet` over what is left of it; also maps, arrays of structs, `WITH ORDINALITY`), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)
 
 ### APPROX_DISTINCT
 Trino's HyperLogLog aggregate with the optional maximum error (`crates/execution/src/approx_distinct.rs`); workers send mergeable sketches (`docs/sql/advanced.md#approx_distinct`)
@@ -398,7 +403,7 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.9: Iceberg writes (refs #640): `INSERT` into partitioned tables (#719), `CREATE TABLE` and `DROP TABLE` in REST catalogs (#734), workers write the files (#738; `remote_write.rs`, `write_stages.rs`); Iceberg time travel, `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF` (the clause is cut out of the tokens before sqlparser, `sql-parser/table_version.rs`; `TableProvider::at_version`; scans are told apart by `arneb_planner::scan_name`, never by the table's name alone) (#747); connectors: Delta Lake by path (#726, #736) and in HMS (#739), SQL Server (#752, #635), Kafka (#754), MariaDB / StarRocks / Doris (#750), ClickHouse aggregate pushdown (#732), `ssl_mode` for PostgreSQL and MySQL (#725); array, map and struct columns (#741, #751, #753), `UNNEST` in FROM (#756), array and map functions (#757); ROWS frames and the WINDOW clause (#728), `max_by` / `approx_percentile` / `listagg` (#730), `IS DISTINCT FROM` (#759), `VARBINARY` keys and `X'...'` (#749); ignored clauses are errors (#724, breaking); equal stages of a query run once (#735); hyper 1.13 against hanging Flight calls (#758); a lost worker found behind a lost reader (#764; some cases left); window keys by value (#765); bytea text with `\x` (#768)
 - v0.3.10: `INSERT` into Iceberg tables of a Hive Metastore (`crates/hive/src/writes.rs`, #769, refs #640) and Iceberg metadata tables `"t$snapshots"`, `$history`, `$refs` (`iceberg/metadata_tables.rs`, #772, #788); connectors: MongoDB (#780, #743), Elasticsearch / OpenSearch (#755, #748) with aggregate and TopN pushdown (#793), Kafka Avro (#774) and Protobuf (#790) with a schema registry (#773), Delta nested columns (#766) and `read_delta()` (#760); `typeof` and `VARBINARY` conversions (#781), `VARBINARY` string functions count bytes (#767, changes results), bytes as parameters (#779), `types` for `read_csv` (#792); column pruning below RIGHT and FULL joins (#786), Hive partitions pruned before listing (#776); a lost worker looked for behind a lost reader (#784, #794), spill files of killed processes removed (#783), annotated Parquet columns in a cluster (#785), all NaNs one group (#787), doubled quotes in text parameters (#789), catalog snapshots read-only (#702), scalar subqueries in the agent scan budget (#763). The "BREAKING" line in its changelog repeats #741, which v0.3.9 had
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
-- later: the rest of E6 (compaction, #371), publishing the TS client
+- later: the rest of E6 (registered files and catalog definitions in a database on disk, #371), publishing the TS client
 
 ### OpenSpec Structure
 

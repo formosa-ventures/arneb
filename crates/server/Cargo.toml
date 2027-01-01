@@ -72,7 +72,7 @@ clap_complete = { workspace = true }
 arneb = { path = "../arneb" }
 rustyline = { version = "19", default-features = false, features = ["with-file-history", "derive"] }
 # `arneb login` / `arneb sql --user`: read a password without echo
-rpassword = "7"
+rpassword = "8"
 
 # Logging
 tracing = { workspace = true }

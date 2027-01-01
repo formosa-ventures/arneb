@@ -14,7 +14,8 @@ Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
   6. Arneb and Trino read the same rows of earlier snapshots, and of a table
      with default values of columns (format v3);
   7. Arneb and Trino write tables of a Hive Metastore at the same time, with
-     and without its locks, also when its answers get lost.
+     and without its locks, also when its answers get lost;
+  8. Arneb reads the deletion vectors Spark and Trino write (format v3).
 
 Needs psql, and these services:
 
@@ -697,6 +698,35 @@ def time_travel(arneb):
     arneb.refuses(f"SELECT label FROM lake.smoke.travel FOR VERSION AS OF {first}", "label")
 
 
+def deletion_vectors(arneb):
+    # The second table has position delete files from when it was v2.
+    spark(
+        "DROP TABLE IF EXISTS lake.smoke.vectors",
+        "CREATE TABLE lake.smoke.vectors USING iceberg TBLPROPERTIES ('format-version'='3', "
+        "'write.delete.mode'='merge-on-read') AS SELECT id, id % 7 AS k FROM range(0, 300000, 1, 2)",
+        "DELETE FROM lake.smoke.vectors WHERE id % 11 = 0",
+        "DELETE FROM lake.smoke.vectors WHERE id BETWEEN 50000 AND 120000",
+        "DROP TABLE IF EXISTS lake.smoke.upgraded",
+        "CREATE TABLE lake.smoke.upgraded USING iceberg TBLPROPERTIES ('format-version'='2', "
+        "'write.delete.mode'='merge-on-read') AS SELECT id, id % 7 AS k FROM range(0, 90000, 1, 3)",
+        "DELETE FROM lake.smoke.upgraded WHERE id % 13 = 0",
+        "ALTER TABLE lake.smoke.upgraded SET TBLPROPERTIES ('format-version'='3')",
+        "DELETE FROM lake.smoke.upgraded WHERE id % 17 = 0 AND id < 30000",
+    )
+    trino(
+        "DROP TABLE IF EXISTS trino_vectors; CREATE TABLE trino_vectors WITH (format_version = 3) "
+        "AS SELECT orderkey AS id, orderkey % 7 AS k FROM tpch.tiny.orders;"
+        "DELETE FROM trino_vectors WHERE id % 3 = 0"
+    )
+    for table in ["vectors", "upgraded", "trino_vectors"]:
+        kinds = trino(f"SELECT DISTINCT file_format FROM \"{table}$files\" WHERE content = 1")
+        assert "PUFFIN" in kinds, (table, kinds)
+        for condition in ["true", "k = 3 AND id > 20000"]:
+            rows = f"SELECT count(*), sum(id), sum(k) FROM {{}}{table} WHERE {condition}"
+            ours = arneb.sql(rows.format("lake.smoke."))
+            check(f"{table} where {condition}", ours.split("|"), trino(rows.format(""))[0].split('","'))
+
+
 def refusals(arneb):
     arneb.refuses("INSERT INTO readonly.smoke.turns VALUES ('x', 1)", "read-only")
     arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT")
@@ -910,7 +940,7 @@ def main():
     with concurrent.futures.ThreadPoolExecutor() as pool:
         groups = [
             pool.submit(on_server, REST, same_values, creating, bare, partitioning, column_defaults),
-            pool.submit(on_server, REST, taking_turns, time_travel, refusals),
+            pool.submit(on_server, REST, taking_turns, time_travel, deletion_vectors, refusals),
             pool.submit(on_server, REST, on_workers, server=Cluster),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
             pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),

@@ -11,7 +11,7 @@
 //! ([`IcebergRestCatalog`]); its tables go through the same reader.
 //!
 //! Out of scope (fails clearly rather than returning wrong results):
-//! deletion vectors (format v3), files that are not Parquet.
+//! data and delete files that are not Parquet.
 //!
 //! Tables of a REST catalog can be appended to
 //! ([`IcebergWriteProvider`](write_provider::IcebergWriteProvider)).
@@ -22,6 +22,7 @@ pub mod data_writer;
 pub mod datasource;
 pub(crate) mod defaults;
 pub(crate) mod deletes;
+pub(crate) mod deletion_vector;
 mod encoder;
 pub mod manifest;
 pub mod manifest_writer;

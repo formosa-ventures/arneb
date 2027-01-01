@@ -154,7 +154,7 @@ impl SnapshotFiles {
     /// its manifest.
     ///
     /// Fails with [`ConnectorError::UnsupportedOperation`] when a manifest
-    /// read for it has files Arneb cannot read (deletion vectors, files that
+    /// read for it has files Arneb cannot read (data and delete files that
     /// are not Parquet): leaving them out would silently return wrong
     /// results.
     pub(crate) async fn file(

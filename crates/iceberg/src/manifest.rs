@@ -190,8 +190,14 @@ pub struct DataFile {
     /// then rounded up), so they only rule files out.
     pub delete_path_bounds: (Option<Vec<u8>>, Option<Vec<u8>>),
     /// The one data file a position delete file is about, if the manifest
-    /// says so.
+    /// says so. It always does for a deletion vector.
     pub referenced_data_file: Option<String>,
+    /// Rows in the file, or in the deletion vector.
+    pub record_count: Option<i64>,
+    /// Where the deletion vector starts in its Puffin file.
+    pub content_offset: Option<i64>,
+    /// Length of the deletion vector.
+    pub content_size_in_bytes: Option<i64>,
 }
 
 /// One manifest entry.
@@ -439,6 +445,9 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, ConnectorError>
                     equality_ids,
                     delete_path_bounds,
                     referenced_data_file: field(df, "referenced_data_file").and_then(as_string),
+                    record_count: field(df, "record_count").and_then(as_i64),
+                    content_offset: field(df, "content_offset").and_then(as_i64),
+                    content_size_in_bytes: field(df, "content_size_in_bytes").and_then(as_i64),
                 },
             })
         })

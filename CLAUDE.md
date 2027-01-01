@@ -209,7 +209,7 @@ crates/
 │                  # catalog (rest.rs, rest_catalog.rs). Metadata JSON (v1/v2),
 │                  # manifest list/manifests (Avro via apache-avro), field-ID
 │                  # column resolution over the shared connectors::parquet_scan.
-│                  # v2 delete files applied in the scan (deletes.rs).
+│                  # Delete files and v3 deletion vectors applied in the scan (deletes.rs).
 │                  # See docs/connectors/iceberg.md.
 ├── delta/         # Read-only Delta Lake tables, by path (`[[tables]] format = "delta"`) and
 │                  # in a hive catalog's metastore (`DeltaTables`):

@@ -408,6 +408,48 @@ async fn planning_uses_the_scan_snapshot_even_when_statistics_fail() {
 }
 
 #[tokio::test]
+async fn partition_visitor_stops_before_requesting_the_next_page() {
+    let (client, requests) = mock(vec![(
+        200,
+        json!({
+            "Partitions": [{"Values": ["1"], "StorageDescriptor": {"Location": "s3://lake/p=1"}}],
+            "NextToken": "unused"
+        }),
+    )]);
+
+    let error = client
+        .visit_partitions("db", "t", &mut |_: HivePartition| {
+            Err(ConnectorError::ReadError("visitor stopped".into()))
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ConnectorError::ReadError(message) if message == "visitor stopped"));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn partition_formats_survive_glue_lookup() {
+    use crate::datasource::HiveFileFormat;
+
+    let (client, _) = mock(vec![(
+        200,
+        json!({"Partitions": [
+            {"Values":["1"], "StorageDescriptor":{"Location":"s3://b/1","InputFormat":"TextInputFormat"}},
+            {"Values":["2"], "StorageDescriptor":{"Location":"s3://b/2","SerdeInfo":{"SerializationLibrary":"OrcSerde"}}},
+            {"Values":["3"], "StorageDescriptor":{"Location":"s3://b/3"}}
+        ]}),
+    )]);
+    let partitions = client.get_partitions("db", "t").await.unwrap();
+
+    assert!(
+        matches!(&partitions[0].format, Some(HiveFileFormat::Unsupported(msg)) if msg.contains("TextInputFormat"))
+    );
+    assert_eq!(partitions[1].format, Some(HiveFileFormat::Orc));
+    assert_eq!(partitions[2].format, None);
+}
+
+#[tokio::test]
 async fn missing_partition_location_is_a_table_error() {
     for partition in [
         json!({"Values": ["1"]}),
@@ -442,7 +484,7 @@ async fn mismatched_partition_values_stop_before_statistics() {
             200,
             json!({"Partitions": [
                 {"Values": [], "StorageDescriptor": {"Location": "s3://b/p"}}
-            ]}),
+            ], "NextToken": "must-not-fetch"}),
         ),
     ]);
 
@@ -452,6 +494,51 @@ async fn mismatched_partition_values_stop_before_statistics() {
 
     assert!(matches!(result, Err(CatalogError::TableUnreadable(_))));
     assert_eq!(requests.lock().unwrap()[2].0, "AWSGlue.GetPartitions");
+}
+
+#[tokio::test]
+async fn glue_skipped_column_keeps_the_original_parquet_position() {
+    use crate::scan_tests::{ints, parquet_bytes, scan_rows};
+    use arneb_common::types::TableReference;
+    use arneb_connectors::ConnectorFactory;
+    use arneb_execution::ScanContext;
+    use object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+
+    let (client, _) = mock(vec![
+        (200, json!({"Database": {"Name": "db"}})),
+        (
+            200,
+            json!({"Table": {
+                "Name": "t", "DatabaseName": "db",
+                "StorageDescriptor": {"Location": "s3://lake/t", "Columns": [
+                    {"Name": "skip", "Type": "uniontype<int,string>"},
+                    {"Name": "id", "Type": "int"}
+                ]}
+            }}),
+        ),
+        (200, json!({"ColumnStatisticsList": []})),
+    ]);
+    let storage = Arc::new(StorageRegistry::new());
+    let store = Arc::new(InMemory::new());
+    let data = parquet_bytes(&ints(&[("_col0", &[7]), ("_col1", &[70])]));
+
+    store.put(&Path::from("t/f"), data.into()).await.unwrap();
+    storage.register_store("s3://lake", store);
+
+    let catalog = HiveCatalogProvider::new(Arc::new(client), storage);
+    let schema = catalog.try_schema("db").await.unwrap().unwrap();
+    let table = schema.table("t").await.unwrap();
+    let source = catalog
+        .connector_factory()
+        .create_data_source(
+            &TableReference::table("t"),
+            &table.schema(),
+            &table.properties(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(scan_rows(&source, ScanContext::default()).await, ["70"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

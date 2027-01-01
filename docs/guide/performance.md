@@ -11,10 +11,10 @@ below.
 |---|---|---|--:|--:|--:|
 | TPC-H SF10 | warm | v0.1.2 | **2.3×** | **0.14×** | 22 / 22 |
 | TPC-H SF10 | cold | v0.1.2 | **4.6×** | **0.14×** | 22 / 22 |
-| TPC-H SF30 | cold | v0.3.6 | **4.3×** | **0.20×** | 22 / 22 |
-| TPC-DS SF30 | cold | v0.3.6 | **6.1×** | **0.16×** | 103 / 103 |
+| TPC-H SF30 | cold | v0.3.9 | **4.6×** | **0.21×** | 22 / 22 |
+| TPC-DS SF30 | cold | v0.3.9 | **6.7×** | **0.14×** | 103 / 103 |
 
-![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](/perf/tpch-sf30-cold-2026-12-26.svg)
+![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](/perf/tpch-sf30-cold-2026-12-31.svg)
 
 Quote the warm SF10 column. A cold run recreates the cluster, so Trino's figure
 includes the JVM re-JITting its code, a start-up cost Arneb does not have:
@@ -73,7 +73,7 @@ committed heap (1.84–2.15 GB across 44 restarts); Arneb's holds 0.07 GB.
 
 ## SF30, cold
 
-Measured 2026-12-26 on a separate benchmark host with the released v0.3.6 and
+Measured 2026-12-31 on a separate benchmark host with the released v0.3.9 and
 Trino 484, cold protocol only, one run per query, 2 CPUs per node. Latency is
 in seconds; memory is the simultaneous cluster peak in GB (KiB ÷ 10⁶). The
 result of each timed run was compared with Trino's cell by cell: all 22 match.
@@ -81,34 +81,35 @@ Numbers from this host are not comparable with the SF10 table.
 
 | Query | | Arneb (s) | Trino (s) | Latency | Arneb (GB) | Trino (GB) | Memory |
 |---|---|--:|--:|--:|--:|--:|--:|
-| `q01` | Pricing Summary | 14.5 | 49.0 | 3.4× | 0.47 | 5.94 | 0.08× |
-| `q02` | Minimum Cost Supplier | 4.4 | 41.5 | 9.5× | 0.90 | 4.90 | 0.18× |
-| `q03` | Shipping Priority | 21.5 | 65.5 | 3.1× | 1.96 | 8.21 | 0.24× |
-| `q04` | Order Priority Checking | 11.5 | 61.0 | 5.3× | 0.92 | 10.43 | 0.09× |
-| `q05` | Local Supplier Volume | 20.6 | 75.4 | 3.7× | 1.54 | 8.65 | 0.18× |
-| `q06` | Forecasting Revenue | 6.1 | 31.7 | 5.2× | 0.39 | 6.12 | 0.06× |
-| `q07` | Volume Shipping | 24.1 | 72.8 | 3.0× | 1.39 | 6.77 | 0.21× |
-| `q08` | National Market Share | 16.6 | 81.6 | 4.9× | 1.00 | 6.24 | 0.16× |
-| `q09` | Product Type Profit | 40.4 | 121.9 | 3.0× | 1.91 | 13.39 | 0.14× |
-| `q10` | Returned Item Reporting | 17.0 | 92.0 | 5.4× | 2.72 | 7.76 | 0.35× |
-| `q11` | Important Stock ID | 5.7 | 32.4 | 5.7× | 0.73 | 4.64 | 0.16× |
-| `q12` | Shipping Modes | 12.8 | 50.3 | 3.9× | 1.81 | 5.77 | 0.31× |
-| `q13` | Customer Distribution | 11.9 | 59.7 | 5.0× | 1.12 | 9.38 | 0.12× |
-| `q14` | Promotion Effect | 10.1 | 44.4 | 4.4× | 1.56 | 5.91 | 0.26× |
-| `q15` | Top Supplier | 10.9 | 67.3 | 6.2× | 0.54 | 7.80 | 0.07× |
-| `q16` | Parts/Supplier Relationship | 10.1 | 49.7 | 4.9× | 1.96 | 5.07 | 0.39× |
-| `q17` | Small-Quantity-Order Revenue | 26.4 | 91.9 | 3.5× | 1.69 | 10.61 | 0.16× |
-| `q18` | Large Volume Customer | 40.9 | 87.9 | 2.2× | 4.08 | 13.06 | 0.31× |
-| `q19` | Discounted Revenue | 10.3 | 51.3 | 5.0× | 0.82 | 9.25 | 0.09× |
-| `q20` | Potential Part Promotion | 12.4 | 65.9 | 5.3× | 1.34 | 9.31 | 0.14× |
-| `q21` | Suppliers Who Kept Orders Waiting | 64.4 | 156.2 | 2.4× | 4.86 | 8.96 | 0.54× |
-| `q22` | Global Sales Opportunity | 6.1 | 37.9 | 6.2× | 0.75 | 5.22 | 0.14× |
-| | **aggregate** | | | **4.3×** | | | **0.20×** |
+| `q01` | Pricing Summary | 14.1 | 47.2 | 3.4× | 0.47 | 5.80 | 0.08× |
+| `q02` | Minimum Cost Supplier | 4.3 | 44.0 | 10.1× | 0.89 | 4.52 | 0.20× |
+| `q03` | Shipping Priority | 21.5 | 64.8 | 3.0× | 1.99 | 8.27 | 0.24× |
+| `q04` | Order Priority Checking | 11.3 | 63.1 | 5.6× | 0.96 | 9.92 | 0.10× |
+| `q05` | Local Supplier Volume | 18.5 | 81.1 | 4.4× | 1.56 | 7.67 | 0.20× |
+| `q06` | Forecasting Revenue | 5.9 | 31.3 | 5.3× | 0.40 | 5.21 | 0.08× |
+| `q07` | Volume Shipping | 22.7 | 73.6 | 3.2× | 1.41 | 7.33 | 0.19× |
+| `q08` | National Market Share | 16.7 | 91.1 | 5.5× | 0.99 | 8.45 | 0.12× |
+| `q09` | Product Type Profit | 43.6 | 115.8 | 2.7× | 1.97 | 13.27 | 0.15× |
+| `q10` | Returned Item Reporting | 16.5 | 97.4 | 5.9× | 2.69 | 6.42 | 0.42× |
+| `q11` | Important Stock ID | 5.8 | 34.0 | 5.9× | 0.75 | 3.97 | 0.19× |
+| `q12` | Shipping Modes | 12.4 | 51.3 | 4.2× | 1.82 | 7.24 | 0.25× |
+| `q13` | Customer Distribution | 10.9 | 57.2 | 5.2× | 1.13 | 8.66 | 0.13× |
+| `q14` | Promotion Effect | 10.0 | 43.5 | 4.4× | 1.67 | 6.74 | 0.25× |
+| `q15` | Top Supplier | 9.9 | 68.6 | 6.9× | 0.55 | 8.97 | 0.06× |
+| `q16` | Parts/Supplier Relationship | 6.6 | 58.1 | 8.8× | 1.99 | 4.76 | 0.42× |
+| `q17` | Small-Quantity-Order Revenue | 25.8 | 102.8 | 4.0× | 1.66 | 9.69 | 0.17× |
+| `q18` | Large Volume Customer | 39.3 | 95.4 | 2.4× | 4.60 | 13.01 | 0.35× |
+| `q19` | Discounted Revenue | 10.2 | 54.0 | 5.3× | 0.84 | 7.53 | 0.11× |
+| `q20` | Potential Part Promotion | 12.3 | 69.4 | 5.7× | 1.36 | 8.27 | 0.16× |
+| `q21` | Suppliers Who Kept Orders Waiting | 67.3 | 153.4 | 2.3× | 5.31 | 9.90 | 0.54× |
+| `q22` | Global Sales Opportunity | 6.6 | 36.2 | 5.5× | 0.73 | 6.41 | 0.11× |
+| | **aggregate** | | | **4.6×** | | | **0.21×** |
 
-The v0.1.3 run on 2026-10-18 got 3.5× and 0.22×.
+Earlier releases got 4.3× and 0.20× (v0.3.6, 2026-12-26), and 3.5× and 0.22×
+(v0.1.3, 2026-10-18).
 
 The chart is drawn from
-[the run's data](/perf/tpch-sf30-cold-2026-12-26.csv) by
+[the run's data](/perf/tpch-sf30-cold-2026-12-31.csv) by
 [`benchmarks/tpch/scripts/plot_comparison.py`](https://github.com/formosa-ventures/arneb/blob/main/benchmarks/tpch/scripts/plot_comparison.py),
 which reads any `run_memory_bench` CSV:
 
@@ -177,36 +178,36 @@ and the Hive config is `benchmarks/tpcds/tpcds-hive.toml`.
 
 ### SF30, cold
 
-Measured 2026-12-26 in the same session as the TPC-H SF30 table above: v0.3.6
+Measured 2026-12-31 in the same session as the TPC-H SF30 table above: v0.3.9
 against Trino 484, one cold run per query.
 
 | | Arneb | Trino | |
 |---|--:|--:|--:|
-| Latency, geomean of the 103 ratios | | | **6.1× faster** |
-| Time for all 103 queries | 1,707 s | 6,774 s | **4.0× faster** |
-| Peak memory, mean of the 103 ratios | | | **0.16×** |
+| Latency, geomean of the 103 ratios | | | **6.7× faster** |
+| Time for all 103 queries | 1,379 s | 6,688 s | **4.9× faster** |
+| Peak memory, mean of the 103 ratios | | | **0.14×** |
 
 Arneb is faster and uses less memory on all 103 queries, and at least twice as
-fast on 100 of them. Trino's JVM start-up cost weighs most on the short queries
+fast on 102 of them. Trino's JVM start-up cost weighs most on the short queries
 and so on the geomean; the total time depends on it less.
 
 The ten queries that take Trino longest (seconds and GB):
 
 | Query | Arneb (s) | Trino (s) | Latency | Arneb (GB) | Trino (GB) | Memory |
 |---|--:|--:|--:|--:|--:|--:|
-| `q14a` | 92.8 | 287.4 | 3.1× | 2.43 | 6.51 | 0.37× |
-| `q23b` | 114.9 | 261.2 | 2.3× | 5.72 | 12.40 | 0.46× |
-| `q23a` | 113.6 | 242.4 | 2.1× | 5.75 | 13.23 | 0.43× |
-| `q64` | 54.1 | 186.7 | 3.5× | 3.13 | 11.16 | 0.28× |
-| `q14b` | 65.1 | 184.1 | 2.8× | 1.73 | 6.67 | 0.26× |
-| `q67` | 84.7 | 169.3 | 2.0× | 4.03 | 12.03 | 0.33× |
-| `q04` | 67.2 | 158.8 | 2.4× | 3.59 | 9.89 | 0.36× |
-| `q47` | 48.5 | 154.4 | 3.2× | 1.40 | 6.01 | 0.23× |
-| `q78` | 58.7 | 139.3 | 2.4× | 4.39 | 12.17 | 0.36× |
-| `q75` | 63.6 | 129.7 | 2.0× | 5.02 | 8.42 | 0.60× |
+| `q14a` | 36.2 | 244.8 | 6.8× | 1.03 | 7.28 | 0.14× |
+| `q23b` | 67.5 | 241.2 | 3.6× | 3.78 | 12.41 | 0.30× |
+| `q23a` | 64.7 | 234.5 | 3.6× | 3.75 | 12.71 | 0.29× |
+| `q67` | 78.1 | 184.3 | 2.4× | 4.15 | 11.70 | 0.35× |
+| `q14b` | 32.9 | 180.0 | 5.5× | 0.81 | 6.86 | 0.12× |
+| `q64` | 46.9 | 179.1 | 3.8× | 1.84 | 10.57 | 0.17× |
+| `q04` | 67.3 | 174.8 | 2.6× | 3.68 | 11.59 | 0.32× |
+| `q47` | 18.0 | 170.6 | 9.5× | 0.60 | 7.34 | 0.08× |
+| `q78` | 55.7 | 148.7 | 2.7× | 4.24 | 10.97 | 0.39× |
+| `q75` | 38.3 | 130.4 | 3.4× | 5.20 | 10.04 | 0.52× |
 
-The smallest leads are `q95` (1.9×), `q72` (1.9×) and `q67` (2.0×) in latency,
-and `q93` (0.79×), `q75` (0.60×) and `q23b` (0.46×) in memory. [The run's data](/perf/tpcds-sf30-cold-2026-12-26.csv) has every query.
+The smallest leads are `q72` (1.8×), `q24b` (2.2×) and `q24a` (2.2×) in latency,
+and `q75` (0.52×), `q78` (0.39×) and `q67` (0.35×) in memory. [The run's data](/perf/tpcds-sf30-cold-2026-12-31.csv) has every query.
 
 ### Check it
 

@@ -491,7 +491,7 @@
             "type": "string"
           },
           "schema_registry_url": {
-            "description": "`kafka`: base URLs of the schema registry, separated by commas; the fields of Avro messages become columns.",
+            "description": "`kafka`: base URLs of the schema registry, separated by commas; the fields of Avro and Protobuf messages become columns.",
             "type": "string"
           },
           "schema_registry_user": {
@@ -526,7 +526,7 @@
             "type": "boolean"
           },
           "type": {
-            "description": "`hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka` or `mongodb` (need `connection_url`).",
+            "description": "`hive` (HMS or Glue), `iceberg` (needs `uri`), `postgresql`, `mysql`, `clickhouse`, `sqlserver`, `kafka`, `mongodb`, `elasticsearch` or `opensearch` (need `connection_url`).",
             "type": "string"
           },
           "uri": {
@@ -540,7 +540,7 @@
             "type": "string"
           },
           "writes_enabled": {
-            "description": "`iceberg` and HMS-backed `hive` catalogs allow writes to Iceberg tables (default `false`).",
+            "description": "`iceberg` and HMS-backed `hive`: allow writes to the catalog's Iceberg tables (default `false`).",
             "type": "boolean"
           }
         },

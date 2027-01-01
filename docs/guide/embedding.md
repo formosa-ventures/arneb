@@ -82,6 +82,12 @@ analytics.arneb/
   not commit, or replaced by `DELETE` and `DROP TABLE`) are never read.
   They are deleted when a writer next opens the database, or when the
   connection (its last clone) is dropped.
+- **Small files.** Each `INSERT` adds a file. When the last 16 files of a
+  table are all small (under 8 MiB and about a million rows), the `INSERT`
+  merges them, or some of them, into one file in the same commit, so many
+  small inserts do not leave as many files to read. The merged files are
+  leftovers, as above. If a merge fails, a warning is logged and the
+  `INSERT` keeps its file.
 - **Concurrency.** One read-write connection holds an exclusive lock on
   `lock`; read-only ones (`OpenOptions::default().with_read_only(true)`)
   hold a shared lock, so any number may read a database no one is writing.

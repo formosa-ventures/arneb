@@ -8,7 +8,9 @@ use arneb_common::memory_pool::MemoryConsumer;
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::ConnectorFactory;
-use arneb_execution::{column_info_to_arrow_schema, AggregatePushdown, DataSource, ScanContext};
+use arneb_execution::{
+    column_info_to_arrow_schema, AggregatePushdown, DataSource, ScanContext, TopNPushdown,
+};
 use arneb_rdbms::{build_select, translate_filters, RemoteTable, TranslateOptions, Translation};
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
@@ -17,7 +19,7 @@ use futures::stream::{BoxStream, Stream, StreamExt};
 
 use crate::catalog::CatalogState;
 use crate::decode::BatchReader;
-use crate::pushdown::plan_aggregate;
+use crate::pushdown::{plan_aggregate, plan_topn};
 use crate::ClickhouseDialect;
 
 /// Limits on the filters of one statement. ClickHouse refuses a statement
@@ -92,11 +94,28 @@ impl DataSource for ClickhouseDataSource {
         }
         // The table is one partition, so a partial aggregate covers all of
         // it, like a complete one.
-        Some(Arc::new(ClickhouseAggregateSource {
+        Some(Arc::new(ClickhouseStatementSource {
             state: self.state.clone(),
             table: format!("{}.{}", self.remote.schema, self.remote.name),
             schema: request.output_schema.to_vec(),
             sql: plan_aggregate(&self.remote, &self.schema, request)?,
+            scan_name: "ScanExec",
+            event: "remote aggregate",
+        }))
+    }
+
+    fn pushdown_topn(&self, request: &TopNPushdown<'_>) -> Option<Arc<dyn DataSource>> {
+        if !self.state.config.topn_pushdown_enabled {
+            return None;
+        }
+        // One partition, as for an aggregate: a partial TopN is the whole.
+        Some(Arc::new(ClickhouseStatementSource {
+            state: self.state.clone(),
+            table: format!("{}.{}", self.remote.schema, self.remote.name),
+            schema: request.output_schema.to_vec(),
+            sql: plan_topn(&self.remote, &self.schema, request)?,
+            scan_name: "RemoteTopNExec",
+            event: "remote TopN",
         }))
     }
 
@@ -160,17 +179,24 @@ impl DataSource for ClickhouseDataSource {
     }
 }
 
-/// The result of an aggregate that ClickHouse computes.
+/// The result of an aggregate or TopN that ClickHouse computes.
 #[derive(Debug)]
-struct ClickhouseAggregateSource {
+struct ClickhouseStatementSource {
     state: Arc<CatalogState>,
     table: String,
     schema: Vec<ColumnInfo>,
     sql: String,
+    scan_name: &'static str,
+    /// The `arneb::rdbms` debug event naming the statement.
+    event: &'static str,
 }
 
 #[async_trait]
-impl DataSource for ClickhouseAggregateSource {
+impl DataSource for ClickhouseStatementSource {
+    fn scan_name(&self) -> &'static str {
+        self.scan_name
+    }
+
     fn schema(&self) -> Vec<ColumnInfo> {
         self.schema.clone()
     }
@@ -195,7 +221,8 @@ impl DataSource for ClickhouseAggregateSource {
             table = %self.table,
             partition,
             sql = %self.sql,
-            "remote aggregate"
+            "{}",
+            self.event
         );
         Ok(stream(
             self.state.clone(),

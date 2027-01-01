@@ -1,5 +1,49 @@
 # Changelog
 
+## [0.3.10](https://github.com/formosa-ventures/arneb/compare/v0.3.9...v0.3.10) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **delta:** over pgwire, structs, maps and arrays of nested values are `json` instead of text in no defined format. A map is refused as a key of GROUP BY, DISTINCT, set operations and ORDER BY: equal maps with their entries in another order were taken for different ones.
+
+### Features
+
+* **delta:** read array, map and struct columns ([#766](https://github.com/formosa-ventures/arneb/issues/766)) ([5a3509a](https://github.com/formosa-ventures/arneb/commit/5a3509abcda827d56823e82ff641d159b55e1f7e))
+* **delta:** read_delta() for a Delta table by path in a query ([#760](https://github.com/formosa-ventures/arneb/issues/760)) ([ba56716](https://github.com/formosa-ventures/arneb/commit/ba567167e2f9832c2dc5f443dfa2d1807330c5e5))
+* **elasticsearch:** push aggregates and ORDER BY ... LIMIT down ([#793](https://github.com/formosa-ventures/arneb/issues/793)) ([b68ecbb](https://github.com/formosa-ventures/arneb/commit/b68ecbbd5d432c0e64276bd424172c9800f28f75))
+* **elasticsearch:** read-only Elasticsearch and OpenSearch connector ([#755](https://github.com/formosa-ventures/arneb/issues/755)) ([edc3ade](https://github.com/formosa-ventures/arneb/commit/edc3ade2307209963c7985b015fba3772725afc6))
+* **functions:** typeof, and to_hex, from_hex and other VARBINARY conversions ([#781](https://github.com/formosa-ventures/arneb/issues/781)) ([6819de6](https://github.com/formosa-ventures/arneb/commit/6819de65e0f7cee7b73232523d07a6507e1e6e34))
+* **hive:** INSERT into Iceberg tables of a Hive Metastore ([#640](https://github.com/formosa-ventures/arneb/issues/640)) ([#769](https://github.com/formosa-ventures/arneb/issues/769)) ([034b009](https://github.com/formosa-ventures/arneb/commit/034b0094a6aed9a2dfd5af948792980adaa6e472))
+* **iceberg:** list snapshots, history and refs as metadata tables ([#772](https://github.com/formosa-ventures/arneb/issues/772)) ([50771a4](https://github.com/formosa-ventures/arneb/commit/50771a46e5c4aa797cb32d5f05151179563fcee5))
+* **kafka:** read avro messages with a schema registry ([#774](https://github.com/formosa-ventures/arneb/issues/774)) ([fa64120](https://github.com/formosa-ventures/arneb/commit/fa6412063de887d4b46db13237e245ef1e92397d)), refs [#773](https://github.com/formosa-ventures/arneb/issues/773)
+* **kafka:** read protobuf messages with a schema registry ([#790](https://github.com/formosa-ventures/arneb/issues/790)) ([2d63132](https://github.com/formosa-ventures/arneb/commit/2d6313275bb4787e02b8bc44e62e4b43707e615f)), refs [#773](https://github.com/formosa-ventures/arneb/issues/773)
+* **mongodb:** read-only MongoDB connector ([#780](https://github.com/formosa-ventures/arneb/issues/780)) ([e68e369](https://github.com/formosa-ventures/arneb/commit/e68e369aeb7a83ef9626ff0dc9be96513ec94533))
+* **sql:** a types option for read_csv ([#792](https://github.com/formosa-ventures/arneb/issues/792)) ([58fdd12](https://github.com/formosa-ventures/arneb/commit/58fdd12ab2208c6267eef012eeaeb9d8d7f9c341))
+* **sql:** bind bytes as parameters ([#779](https://github.com/formosa-ventures/arneb/issues/779)) ([953a320](https://github.com/formosa-ventures/arneb/commit/953a320c24c875f7f85d5ecb95267c618bac6058))
+
+
+### Bug Fixes
+
+* **agent:** count the scans of scalar subqueries in the budget ([#763](https://github.com/formosa-ventures/arneb/issues/763)) ([587534e](https://github.com/formosa-ventures/arneb/commit/587534eabaa6c56e7aca412d68035fead38b529a))
+* **execution:** remove spill files of killed processes ([#783](https://github.com/formosa-ventures/arneb/issues/783)) ([90275e8](https://github.com/formosa-ventures/arneb/commit/90275e81dc9b2f32f94b3d167700b5c2c5deae8c))
+* **execution:** treat all NaNs as one value ([#787](https://github.com/formosa-ventures/arneb/issues/787)) ([c8fb4b1](https://github.com/formosa-ventures/arneb/commit/c8fb4b1fc9d4614c9966048571c29339d9643ace))
+* **iceberg:** refuse to create a table named like a metadata table ([#788](https://github.com/formosa-ventures/arneb/issues/788)) ([d580989](https://github.com/formosa-ventures/arneb/commit/d580989bd94b592f4a256101c8346d105ffe4484))
+* **pgwire:** keep doubled quotes in text parameters ([#789](https://github.com/formosa-ventures/arneb/issues/789)) ([a814546](https://github.com/formosa-ventures/arneb/commit/a8145467fa8d7ee304823d6e261978319c09aed7))
+* **pgwire:** reject writes to catalog snapshots and preserve SQLSTATE ([#702](https://github.com/formosa-ventures/arneb/issues/702)) ([775b8b8](https://github.com/formosa-ventures/arneb/commit/775b8b8c9b80068fad39b0cf548ebaac296dcf9c))
+* **server:** find a lost worker on Windows too ([#794](https://github.com/formosa-ventures/arneb/issues/794)) ([f40ad9b](https://github.com/formosa-ventures/arneb/commit/f40ad9bb881f1ab5a6754f2b7eb3207e192c349a))
+* **server:** look for the lost worker behind a lost reader ([#784](https://github.com/formosa-ventures/arneb/issues/784)) ([04da29b](https://github.com/formosa-ventures/arneb/commit/04da29b8a09bd6264cc7a12d2908121eccf39309))
+* **server:** read annotated file columns in a cluster ([#785](https://github.com/formosa-ventures/arneb/issues/785)) ([ee076a4](https://github.com/formosa-ventures/arneb/commit/ee076a461d0c17de74fb214ef10683446bfc2edf))
+* **sql:** name IS DISTINCT FROM columns after the operator ([#762](https://github.com/formosa-ventures/arneb/issues/762)) ([db538cf](https://github.com/formosa-ventures/arneb/commit/db538cfa1c70573c928f8c56efa685bdf5097991))
+* **sql:** subscripts on a column with its table name ([#761](https://github.com/formosa-ventures/arneb/issues/761)) ([fbc8a14](https://github.com/formosa-ventures/arneb/commit/fbc8a145e37eccc78ff2d528fe3e846038f7959e))
+* **sql:** VARBINARY forms of || and the string functions ([#767](https://github.com/formosa-ventures/arneb/issues/767)) ([3cc195b](https://github.com/formosa-ventures/arneb/commit/3cc195bc149263c961fa5b4120113bd38d407546))
+
+
+### Performance Improvements
+
+* **hive:** prune registered partitions before listing files ([#776](https://github.com/formosa-ventures/arneb/issues/776)) ([fa61194](https://github.com/formosa-ventures/arneb/commit/fa61194169557f82c303c72bf8579cbc2de66107))
+* **planner:** prune columns below RIGHT and FULL joins ([#786](https://github.com/formosa-ventures/arneb/issues/786)) ([b979d2b](https://github.com/formosa-ventures/arneb/commit/b979d2b09608963c9e9f9c8947b7df456791094e))
+
 ## [0.3.9](https://github.com/formosa-ventures/arneb/compare/v0.3.8...v0.3.9) (2026-12-30)
 
 

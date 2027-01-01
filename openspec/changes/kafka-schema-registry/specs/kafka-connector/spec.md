@@ -15,6 +15,25 @@ when the query was planned.
 - **WHEN** both schemas have a field `id`
 - **THEN** the message's is the column `id` and the key's `_key_id`
 
+### Requirement: Protobuf fields as columns
+If the latest schema of a subject is a Protobuf schema, the fields of its first
+message SHALL be columns in the same way. Fields SHALL be matched by number. A
+field that is not set SHALL be NULL if its type has presence, and its default
+otherwise.
+
+#### Scenario: A renamed field
+- **WHEN** a field has another name in the latest schema, with the same number
+- **THEN** older messages have their value in the column of the new name
+
+#### Scenario: Another message type
+- **WHEN** a message is of another type than the schema's first
+- **THEN** a query of the decoded columns fails with an error that names both types
+
+#### Scenario: A number that does not fit the latest type
+- **WHEN** a field was `int64` and is `int32` in the latest schema
+- **THEN** older messages whose number fits have it in the column
+- **AND** a query that reads a number that does not fit fails with an error that names the offset and the field
+
 ### Requirement: Messages that cannot be decoded
 A message that is not what its schema says SHALL have NULL in these columns and
 true in `_message_corrupt` (`_key_corrupt` for the key). A query that uses them

@@ -629,8 +629,8 @@ fn analyze_window(
     })
 }
 
-/// The bucket count of NTILE and the offset of LAG / LEAD are BIGINT, and the
-/// default of LAG / LEAD is unified with the value like two arms of a CASE.
+/// The bucket count of NTILE, the position of NTH_VALUE and the offset of LAG
+/// / LEAD are BIGINT, and the default of LAG / LEAD is unified with the value like two arms of a CASE.
 fn coerce_navigation_args(
     function: &mut crate::plan::WindowFunctionDef,
     schema: &[ColumnInfo],
@@ -643,6 +643,14 @@ fn coerce_navigation_args(
             for buckets in args {
                 let buckets = record_and_annotate_parameter(buckets, &DataType::Int64, None, ctx)?;
                 function.args.push(buckets);
+            }
+        }
+        "NTH_VALUE" => {
+            function.args.extend(args.next());
+            for position in args {
+                let position =
+                    record_and_annotate_parameter(position, &DataType::Int64, None, ctx)?;
+                function.args.push(position);
             }
         }
         "LAG" | "LEAD" => {

@@ -3,7 +3,7 @@
 //! [`HiveDataSource`] reads the Parquet or ORC data files of a Hive table
 //! from an object store location (as discovered through HMS or AWS
 //! Glue) and implements the [`DataSource`] trait for the execution
-//! engine. The file format is taken from the table's storage
+//! engine. The file format is taken from the partition's or table's storage
 //! descriptor (see [`HiveFileFormat`]); everything else — file listing,
 //! partition values, splits, projection — is shared by both formats.
 //!
@@ -11,6 +11,8 @@
 //! scan's properties: an unpartitioned table lists the files at its
 //! location; a partitioned table lists the files of each partition
 //! registered in the metastore, at that partition's own location.
+
+pub(crate) mod partitions;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -21,8 +23,6 @@ use arrow::array::{new_null_array, ArrayRef, StringArray};
 use arrow::compute::{cast_with_options, CastOptions};
 use arrow::datatypes::DataType as ArrowDataType;
 use async_trait::async_trait;
-use base64::engine::general_purpose::STANDARD;
-use base64::Engine as _;
 use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::ObjectStore;
@@ -49,6 +49,8 @@ use crate::catalog::HmsClient;
 use crate::orc;
 use crate::writes::HiveIcebergTables;
 
+pub use partitions::encode_partitions;
+
 /// Table-scan property keys set by
 /// [`HiveTableProvider`](crate::catalog::HiveTableProvider) and read by
 /// [`HiveConnectorFactory`]. They travel with the plan to workers.
@@ -59,7 +61,7 @@ pub mod props {
     pub const INPUT_FORMAT: &str = "input_format";
     /// Hive storage descriptor SerDe class.
     pub const SERDE_LIB: &str = "serde_lib";
-    /// Original zero-based data column positions for files with positional names.
+    /// Original data column positions for files with positional names.
     pub const DATA_ORDINALS: &str = "data_ordinals";
     /// Number of partition key columns; they are the last columns of the
     /// table schema.
@@ -74,42 +76,49 @@ pub mod props {
 /// Hive's marker directory value for a NULL partition key.
 const HIVE_DEFAULT_PARTITION: &str = "__HIVE_DEFAULT_PARTITION__";
 
-/// Data file format of a Hive table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+/// Storage format declared by a Hive table or partition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HiveFileFormat {
     /// Apache Parquet (`MapredParquetInputFormat` / `ParquetHiveSerDe`).
     Parquet,
     /// Apache ORC (`OrcInputFormat` / `OrcSerde`).
     Orc,
+    /// A partition format error deferred until a file survives scan filters.
+    Unsupported(String),
 }
 
 impl HiveFileFormat {
-    /// Tables with no declared format default to Parquet.
+    /// Detect the format from the Hive input format and SerDe classes.
+    /// Tables without either (e.g. registered by hand in tests) are read as
+    /// Parquet; any other format (text, Avro, RCFile, ...) is rejected.
     pub fn detect(input_format: &str, serde_lib: &str) -> Result<Self, ConnectorError> {
-        Ok(Self::declared_format(Some(input_format), Some(serde_lib))?.unwrap_or(Self::Parquet))
+        match Self::declared_format(Some(input_format), Some(serde_lib)) {
+            Some(Self::Unsupported(reason)) => Err(ConnectorError::UnsupportedOperation(reason)),
+            format => Ok(format.unwrap_or(Self::Parquet)),
+        }
     }
 
-    /// A missing declaration lets a partition inherit its table's format.
+    /// A missing declaration lets the partition inherit the table format.
     pub(crate) fn declared_format(
         input_format: Option<&str>,
         serde_lib: Option<&str>,
-    ) -> Result<Option<Self>, ConnectorError> {
+    ) -> Option<Self> {
         let input_format = input_format.unwrap_or_default().trim();
         let serde_lib = serde_lib.unwrap_or_default().trim();
 
         if input_format.is_empty() && serde_lib.is_empty() {
-            return Ok(None);
+            return None;
         }
 
-        let classes = format!("{input_format} {serde_lib}").to_ascii_lowercase();
+        let mut classes = format!("{input_format} {serde_lib}");
+        classes.make_ascii_lowercase();
 
         if classes.contains("orcinputformat") || classes.contains("orcserde") {
-            Ok(Some(Self::Orc))
+            Some(Self::Orc)
         } else if classes.contains("parquet") {
-            Ok(Some(Self::Parquet))
+            Some(Self::Parquet)
         } else {
-            Err(ConnectorError::UnsupportedOperation(format!(
+            Some(Self::Unsupported(format!(
                 "unsupported Hive storage format (input format '{input_format}', \
                  serde '{serde_lib}'): only Parquet and ORC tables can be read"
             )))
@@ -126,7 +135,7 @@ pub struct HivePartition {
     /// recorded none, in which case Hive's default layout under the table
     /// location applies.
     pub location: String,
-    /// Format declared by this partition. Older plans only carry a table format.
+    /// Missing declarations, including older plans, inherit the table format.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<HiveFileFormat>,
 }
@@ -145,63 +154,14 @@ impl HivePartition {
     }
 }
 
-// Large partition lists are copied into every task. Keep small plans readable.
-const COMPRESS_PARTITIONS_AT: usize = 64 * 1024;
-const COMPRESSED_PARTITIONS: &str = "zstd:";
-// Bound the per-scan JSON buffer even when a small plan expands substantially.
-const MAX_PARTITION_JSON_BYTES: usize = 64 * 1024 * 1024;
+// Bound outstanding LISTs per scan on each node.
+pub(crate) const PARTITION_LIST_CONCURRENCY: usize = 16;
 
-/// Encode registered partitions as JSON, optionally compressed for large scans.
-pub fn encode_partitions(partitions: &[HivePartition]) -> String {
-    let json = serde_json::to_string(partitions).expect("HivePartition serializes to JSON");
-
-    if json.len() < COMPRESS_PARTITIONS_AT {
-        return json;
-    }
-
-    // Compression is optional. Workers apply the same JSON size limit either way.
-    let Ok(bytes) = zstd::bulk::compress(json.as_bytes(), 1) else {
-        return json;
-    };
-    let encoded = STANDARD.encode(bytes);
-
-    if encoded.len() + COMPRESSED_PARTITIONS.len() < json.len() {
-        return format!("{COMPRESSED_PARTITIONS}{encoded}");
-    }
-
-    json
-}
-
-fn decode_partitions(encoded: &str) -> Result<Vec<HivePartition>, ConnectorError> {
-    let json = partition_json(encoded, MAX_PARTITION_JSON_BYTES)?;
-    serde_json::from_slice(&json).map_err(|e: serde_json::Error| {
-        ConnectorError::ReadError(format!("invalid Hive partitions property: {e}"))
-    })
-}
-
-fn partition_json(encoded: &str, limit: usize) -> Result<Cow<'_, [u8]>, ConnectorError> {
-    // The encoder only chooses compression when the property shrinks.
-    if encoded.len() > limit {
-        return Err(ConnectorError::ReadError(format!(
-            "Hive partitions property exceeds {limit} bytes"
-        )));
-    }
-
-    let Some(payload) = encoded.strip_prefix(COMPRESSED_PARTITIONS) else {
-        return Ok(Cow::Borrowed(encoded.as_bytes()));
-    };
-
-    let bytes = STANDARD.decode(payload).map_err(|e: base64::DecodeError| {
-        ConnectorError::ReadError(format!("invalid Hive partitions property: {e}"))
-    })?;
-
-    zstd::bulk::decompress(&bytes, limit)
-        .map(Cow::Owned)
-        .map_err(|e: std::io::Error| {
-            ConnectorError::ReadError(format!(
-                "cannot decompress Hive partitions property (limit {limit} bytes): {e}"
-            ))
-        })
+struct ListedPartition<'a> {
+    index: usize,
+    location: Cow<'a, str>,
+    store: Arc<dyn ObjectStore>,
+    paths: Vec<ObjectPath>,
 }
 
 /// One data file and the values of the table's partition columns for it.
@@ -233,7 +193,7 @@ struct HiveFile {
 pub struct HiveDataSource {
     /// Column schema from the metastore: data columns, then partition columns.
     column_schema: Vec<ColumnInfo>,
-    /// Only present when some visible columns have shifted positions.
+    /// Set only if skipping unsupported fields shifted the remaining columns.
     data_ordinals: Option<Vec<usize>>,
     /// Number of trailing partition columns in `column_schema`.
     partition_column_count: usize,
@@ -330,13 +290,12 @@ impl HiveDataSource {
             };
             let partition_values = typed_partition_values(&raw, partition_columns, &path)?;
             files.push(HiveFile {
-                format,
+                format: format.clone(),
                 store: store.clone(),
                 path,
                 partition_values,
             });
         }
-
         Ok(Self::with_files(
             column_schema,
             partition_column_count,
@@ -349,9 +308,8 @@ impl HiveDataSource {
     /// table. Files under the table location that belong to no registered
     /// partition are never read.
     ///
-    /// Each partition inherits the table format unless it declares its own.
-    /// A partition without a location falls back to Hive's default layout,
-    /// `<table location>/<key>=<value>/...`.
+    /// HMS partitions without a location use Hive's default layout.
+    /// Listings run concurrently and yield files in metastore order.
     pub async fn open_partitions(
         registry: &StorageRegistry,
         table_location: &str,
@@ -362,18 +320,24 @@ impl HiveDataSource {
     ) -> Result<Self, ConnectorError> {
         let partition_columns = partition_columns(&column_schema, partition_column_count)
             .map_err(|e: ExecutionError| ConnectorError::ReadError(e.to_string()))?;
-        let mut files = Vec::new();
 
-        for partition in partitions {
+        let listings = (0..partitions.len()).map(|index: usize| async move {
+            let partition = &partitions[index];
             partition.validate_key_count(partition_columns.len())?;
 
             let location = if partition.location.is_empty() {
-                default_partition_location(table_location, partition_columns, &partition.values)
+                Cow::Owned(format!(
+                    "{}/{}",
+                    table_location.trim_end_matches('/'),
+                    partition_name(partition_columns, &partition.values),
+                ))
             } else {
-                partition.location.clone()
+                Cow::Borrowed(partition.location.as_str())
             };
+
             let uri = StorageUri::parse(&location)?;
             let store = registry.get_store(&uri)?;
+
             // An escaped partition directory (`ds=a%2Fb`) is a literal key,
             // and the location names it with the same `%`.
             let prefix = uri.object_path();
@@ -381,17 +345,55 @@ impl HiveDataSource {
                 .await
                 .map_err(|e: ExecutionError| ConnectorError::ReadError(e.to_string()))?;
 
-            if paths.is_empty() {
-                continue;
+            Ok::<_, ConnectorError>(ListedPartition {
+                index,
+                location,
+                store,
+                paths,
+            })
+        });
+
+        // Refill a slot whenever any directory completes. Keep only nonempty
+        // results, then restore metastore order for stable split numbering.
+        let mut directories = Vec::new();
+        let mut listings =
+            futures::stream::iter(listings).buffer_unordered(PARTITION_LIST_CONCURRENCY);
+
+        while let Some(result) = listings.next().await {
+            let directory = result?;
+
+            if !directory.paths.is_empty() {
+                directories.push(directory);
+            }
+        }
+
+        drop(listings);
+        directories.sort_unstable_by_key(|directory: &ListedPartition<'_>| directory.index);
+
+        let mut files = Vec::new();
+
+        for ListedPartition {
+            index,
+            location,
+            store,
+            paths,
+        } in directories
+        {
+            let partition = &partitions[index];
+
+            let mut file_format = partition.format.as_ref().unwrap_or(&format).clone();
+
+            if let HiveFileFormat::Unsupported(reason) = &mut file_format {
+                reason.push_str(" in partition ");
+                reason.push_str(&partition_name(partition_columns, &partition.values));
             }
 
             let partition_values =
                 typed_partition_values(&partition.values, partition_columns, &location)
                     .map_err(|e: ExecutionError| ConnectorError::ReadError(e.to_string()))?;
-            let format = partition.format.unwrap_or(format);
 
             files.extend(paths.into_iter().map(|path: ObjectPath| HiveFile {
-                format,
+                format: file_format.clone(),
                 store: store.clone(),
                 path,
                 partition_values: partition_values.clone(),
@@ -602,7 +604,10 @@ impl DataSource for HiveDataSource {
             }
         }
 
-        match file.format {
+        match &file.format {
+            HiveFileFormat::Unsupported(reason) => {
+                Err(ExecutionError::InvalidOperation(reason.clone()))
+            }
             HiveFileFormat::Orc => {
                 let n_data = self.column_schema.len() - self.partition_column_count;
                 orc::scan(orc::OrcScan {
@@ -821,20 +826,21 @@ fn escape_path_name(s: &str) -> String {
     out
 }
 
-/// Hive's default location of a partition: `<table>/<k1>=<v1>/<k2>=<v2>`.
-fn default_partition_location(
-    table_location: &str,
-    partition_columns: &[ColumnInfo],
-    values: &[String],
-) -> String {
-    let mut location = table_location.trim_end_matches('/').to_string();
+/// Hive's escaped partition name, shared by default locations and errors.
+fn partition_name(partition_columns: &[ColumnInfo], values: &[String]) -> String {
+    let mut name = String::new();
+
     for (col, value) in partition_columns.iter().zip(values) {
-        location.push('/');
-        location.push_str(&escape_path_name(&col.name.to_ascii_lowercase()));
-        location.push('=');
-        location.push_str(&escape_path_name(value));
+        if !name.is_empty() {
+            name.push('/');
+        }
+
+        name.push_str(&escape_path_name(&col.name.to_ascii_lowercase()));
+        name.push('=');
+        name.push_str(&escape_path_name(value));
     }
-    location
+
+    name
 }
 
 /// The root column of a Parquet file each of the table's `data_columns` is
@@ -969,7 +975,7 @@ impl ConnectorFactory for HiveConnectorFactory {
     fn prune_scan(&self, scan: &ScanPath<'_>) -> Option<HashMap<String, String>> {
         // Only registered Hive partitions carry both properties. Redirects and
         // directory discovery use their own scan properties.
-        let json = scan.properties.get(props::PARTITIONS)?;
+        let encoded = scan.properties.get(props::PARTITIONS)?;
         let count = scan
             .properties
             .get(props::PARTITION_COLUMNS)?
@@ -979,40 +985,39 @@ impl ConnectorFactory for HiveConnectorFactory {
         let first = scan.schema.len() - count;
 
         let filters = scan.partition_filters(first);
+
         if filters.is_empty() {
             return None;
         }
 
-        let ctx = ScanContext::default().with_skip_filters(filters);
-        let partitions = decode_partitions(json).ok()?;
-        let total = partitions.len();
-        let mut kept = Vec::new();
-
-        for partition in partitions {
-            // Leave malformed metadata to open_partitions. It validates arity
-            // before listing but casts values only for nonempty directories.
-            partition.validate_key_count(count).ok()?;
-
-            let values =
-                typed_partition_values(&partition.values, columns, &partition.location).ok()?;
-            if !ConstantColumns::new(first, &values)?.rule_out(&ctx) {
-                kept.push(partition);
-            }
-        }
+        let pruned = partitions::prune(encoded, columns, first, &filters)?;
 
         tracing::info!(
             target: "arneb::profile",
             op = "HivePartitionPruning",
             table = %scan.table,
-            partitions_total = total,
-            partitions_kept = kept.len(),
-            partitions_pruned = total - kept.len(),
+            partitions_total = pruned.total,
+            partitions_kept = pruned.kept,
+            partitions_pruned = pruned.total - pruned.kept,
             "Hive partition pruning"
         );
 
-        // An explicit [] prevents a fallback to directory discovery.
-        (kept.len() < total)
-            .then(|| HashMap::from([(props::PARTITIONS.into(), encode_partitions(&kept))]))
+        Some(HashMap::from([(
+            props::PARTITIONS.into(),
+            pruned.replacement?,
+        )]))
+    }
+
+    fn validate_scan(
+        &self,
+        table: &TableReference,
+        properties: &HashMap<String, String>,
+    ) -> Result<(), ConnectorError> {
+        if let Some(encoded) = properties.get(props::PARTITIONS) {
+            partitions::validate_size(table, encoded)?;
+        }
+
+        Ok(())
     }
 
     async fn create_data_source(
@@ -1034,21 +1039,24 @@ impl ConnectorFactory for HiveConnectorFactory {
         }
 
         let prop = |key: &str| properties.get(key).map(String::as_str).unwrap_or_default();
+
         if prop(props::TRANSACTIONAL).eq_ignore_ascii_case("true") {
             return Err(ConnectorError::UnsupportedOperation(format!(
                 "Hive table '{table}' is transactional (ACID); reading Hive ACID tables \
                  is not supported"
             )));
         }
+
         let format = HiveFileFormat::detect(prop(props::INPUT_FORMAT), prop(props::SERDE_LIB))?;
         let partition_column_count: usize = match prop(props::PARTITION_COLUMNS) {
             "" => 0,
-            n => n.parse().map_err(|_| {
+            n => n.parse().map_err(|_: std::num::ParseIntError| {
                 ConnectorError::ReadError(format!(
                     "Hive table '{table}': invalid partition column count '{n}'"
                 ))
             })?,
         };
+
         let location = properties.get(props::LOCATION).ok_or_else(|| {
             ConnectorError::TableNotFound(format!(
                 "Hive table '{table}' has no location in its properties"
@@ -1081,7 +1089,8 @@ impl ConnectorFactory for HiveConnectorFactory {
             .get(props::PARTITIONS)
             .filter(|_: &&String| partition_column_count > 0)
         {
-            let partitions = decode_partitions(encoded)?;
+            let partitions = partitions::decode(encoded)?;
+
             HiveDataSource::open_partitions(
                 &self.storage_registry,
                 location,
@@ -1093,6 +1102,7 @@ impl ConnectorFactory for HiveConnectorFactory {
             .await
         } else {
             let store = self.storage_registry.get_store(&uri)?;
+
             HiveDataSource::open(
                 store,
                 uri.object_path(),
@@ -1150,44 +1160,6 @@ mod tests {
         writer.write(&batch).unwrap();
         writer.close().unwrap();
         buf
-    }
-
-    #[test]
-    fn partition_json_limit_applies_to_plain_and_compressed_properties() {
-        let json = format!(r#"[{{"values":["1"],"location":"{}"}}]"#, "a".repeat(1024));
-        let bytes = zstd::bulk::compress(json.as_bytes(), 1).unwrap();
-        let encoded = format!("{COMPRESSED_PARTITIONS}{}", STANDARD.encode(bytes));
-        assert!(encoded.len() < json.len() - 1);
-
-        for input in [&json, &encoded] {
-            assert_eq!(
-                partition_json(input, json.len()).unwrap().as_ref(),
-                json.as_bytes()
-            );
-            assert!(partition_json(input, json.len() - 1).is_err());
-        }
-    }
-
-    #[test]
-    fn large_partition_lists_round_trip_in_task_properties() {
-        let partitions: Vec<_> = (0..100_000)
-            .map(|index: usize| HivePartition {
-                format: None,
-                values: vec![index.to_string()],
-                location: format!("s3://warehouse/db/table/part={index}/"),
-            })
-            .collect();
-
-        let json = serde_json::to_string(&partitions).unwrap();
-        let encoded = encode_partitions(&partitions);
-        assert!(encoded.starts_with(COMPRESSED_PARTITIONS));
-        assert!(encoded.len() < json.len());
-        assert_eq!(decode_partitions(&encoded).unwrap(), partitions);
-        assert_eq!(decode_partitions(&json).unwrap(), partitions);
-
-        assert!(decode_partitions("zstd:bad!").is_err());
-        assert!(decode_partitions(&encoded[..encoded.len() / 2]).is_err());
-        assert_eq!(encode_partitions(&[]), "[]");
     }
 
     fn test_column_schema() -> Vec<ColumnInfo> {

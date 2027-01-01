@@ -294,8 +294,7 @@ impl HmsClient {
         }
     }
 
-    /// Fetch every registered partition of a table: its values (one per
-    /// partition column, in order) and its storage location.
+    /// Fetch each partition's ordered values, storage location and format.
     ///
     /// Uses `get_partitions_req`, the request form HMS 4.x serves, and skips
     /// the per-partition column schema to keep the response small.
@@ -348,29 +347,26 @@ impl HmsClient {
             }
         };
 
-        partitions
-            .into_iter()
-            .map(|partition: hive_metastore::Partition| {
-                let descriptor = partition.sd.unwrap_or_default();
-                let serde_lib = descriptor
-                    .serde_info
-                    .as_ref()
-                    .and_then(|info: &hive_metastore::SerDeInfo| info.serialization_lib.as_deref());
-                let format =
-                    HiveFileFormat::declared_format(descriptor.input_format.as_deref(), serde_lib)?;
+        Ok(partitions.into_iter().map(hive_partition).collect())
+    }
+}
 
-                Ok(HivePartition {
-                    format,
-                    values: partition
-                        .values
-                        .unwrap_or_default()
-                        .into_iter()
-                        .map(|v: FastStr| v.to_string())
-                        .collect(),
-                    location: descriptor.location.unwrap_or_default().to_string(),
-                })
-            })
-            .collect()
+fn hive_partition(partition: hive_metastore::Partition) -> HivePartition {
+    let descriptor = partition.sd.unwrap_or_default();
+    let serde_lib = descriptor
+        .serde_info
+        .as_ref()
+        .and_then(|info: &hive_metastore::SerDeInfo| info.serialization_lib.as_deref());
+
+    HivePartition {
+        values: partition
+            .values
+            .unwrap_or_default()
+            .into_iter()
+            .map(|value: FastStr| value.to_string())
+            .collect(),
+        location: descriptor.location.unwrap_or_default().to_string(),
+        format: HiveFileFormat::declared_format(descriptor.input_format.as_deref(), serde_lib),
     }
 }
 
@@ -664,6 +660,42 @@ mod tests {
         );
         assert_eq!(stored_database_name(&returned(None)), None);
         assert_eq!(stored_database_name(&returned(Some(""))), None);
+    }
+
+    #[test]
+    fn hms_partition_preserves_format_and_default_location() {
+        let partition = hive_partition(hive_metastore::Partition::default());
+        assert!(partition.location.is_empty());
+        assert_eq!(partition.format, None);
+
+        let descriptor = hive_metastore::StorageDescriptor {
+            location: Some("s3://lake/custom".into()),
+            serde_info: Some(hive_metastore::SerDeInfo {
+                serialization_lib: Some("OrcSerde".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let partition = hive_partition(hive_metastore::Partition {
+            values: Some(vec!["1".into()]),
+            sd: Some(descriptor),
+            ..Default::default()
+        });
+
+        assert_eq!(partition.values, ["1"]);
+        assert_eq!(partition.location, "s3://lake/custom");
+        assert_eq!(partition.format, Some(HiveFileFormat::Orc));
+
+        let text = hive_partition(hive_metastore::Partition {
+            sd: Some(hive_metastore::StorageDescriptor {
+                input_format: Some("TextInputFormat".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        assert!(matches!(text.format, Some(HiveFileFormat::Unsupported(_))));
     }
 
     #[test]

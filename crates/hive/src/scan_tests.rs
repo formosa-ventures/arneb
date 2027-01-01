@@ -56,7 +56,7 @@ fn orc_bytes(batches: &[RecordBatch]) -> Vec<u8> {
     buf
 }
 
-fn parquet_bytes(batch: &RecordBatch) -> Vec<u8> {
+pub(crate) fn parquet_bytes(batch: &RecordBatch) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
     w.write(batch).unwrap();
@@ -171,9 +171,9 @@ async fn put(store: &Arc<dyn ObjectStore>, path: &str, bytes: Vec<u8>) {
 
 fn partition(values: &[&str], location: &str) -> HivePartition {
     HivePartition {
-        format: None,
-        values: values.iter().map(|v| v.to_string()).collect(),
+        values: values.iter().map(|v: &&str| v.to_string()).collect(),
         location: location.to_string(),
+        format: None,
     }
 }
 
@@ -210,11 +210,11 @@ async fn try_scan_rows(ds: &Arc<dyn DataSource>, ctx: ScanContext) -> Result<Vec
     Ok(rows)
 }
 
-async fn scan_rows(ds: &Arc<dyn DataSource>, ctx: ScanContext) -> Vec<String> {
+pub(crate) async fn scan_rows(ds: &Arc<dyn DataSource>, ctx: ScanContext) -> Vec<String> {
     try_scan_rows(ds, ctx).await.unwrap()
 }
 
-fn eq(index: usize, name: &str, value: ScalarValue) -> PlanExpr {
+pub(crate) fn eq(index: usize, name: &str, value: ScalarValue) -> PlanExpr {
     PlanExpr::BinaryOp {
         left: Box::new(PlanExpr::Column {
             index,
@@ -414,7 +414,7 @@ async fn partition_format_overrides_the_table_format() {
 
     let first = partition(&["1"], "s3://lake/w/a");
     let mut second = partition(&["2"], "s3://lake/w/b");
-    second.format = HiveFileFormat::declared_format(None, Some(ORC_SERDE)).unwrap();
+    second.format = HiveFileFormat::declared_format(None, Some(ORC_SERDE));
 
     let table = HiveTableProvider::new(
         vec![col("id", DataType::Int32)],
@@ -433,17 +433,20 @@ async fn partition_format_overrides_the_table_format() {
 
 #[test]
 fn partition_format_can_be_inherited_but_not_guessed() {
-    assert_eq!(HiveFileFormat::declared_format(None, None).unwrap(), None);
+    assert_eq!(HiveFileFormat::declared_format(None, None), None);
     assert_eq!(
         HiveFileFormat::detect(" ", "").unwrap(),
         HiveFileFormat::Parquet
     );
 
     assert_eq!(
-        HiveFileFormat::declared_format(Some(ORC_INPUT), None).unwrap(),
+        HiveFileFormat::declared_format(Some(ORC_INPUT), None),
         Some(HiveFileFormat::Orc)
     );
-    assert!(HiveFileFormat::declared_format(Some("TextInputFormat"), None).is_err());
+    assert!(matches!(
+        HiveFileFormat::declared_format(Some("TextInputFormat"), None),
+        Some(HiveFileFormat::Unsupported(_))
+    ));
 
     let legacy: HivePartition =
         serde_json::from_str(r#"{"values":["a"],"location":"s3://lake/a"}"#).unwrap();
@@ -582,8 +585,45 @@ async fn files_of_partitions_the_filter_excludes_are_not_opened() {
     }
 }
 
+#[tokio::test]
+async fn unsupported_partition_format_fails_only_after_scan_filters() {
+    let t = Table::new();
+    t.put("data/a/f", parquet_bytes(&people(&[7]))).await;
+    t.put("data/b/f", b"bad".to_vec()).await;
+    t.put("data/c/f", orc_bytes(&[people(&[9])])).await;
+
+    let mut text = partition(&["2"], "s3://lake/data/b");
+    text.format = HiveFileFormat::declared_format(Some("TextInputFormat"), None);
+    let mut orc = partition(&["3"], "s3://lake/data/c");
+    orc.format = HiveFileFormat::declared_format(None, Some(ORC_SERDE));
+
+    let table = HiveTableProvider::new(
+        vec![col("id", DataType::Int32)],
+        "s3://lake/data".into(),
+        PARQUET_INPUT.into(),
+    )
+    .with_partition_columns(vec![col("p", DataType::Int32)])
+    .with_partitions(vec![partition(&["1"], "s3://lake/data/a"), text, orc]);
+
+    let ds = t.open("mixed", table).await;
+    let filter =
+        |p: i32| ScanContext::default().with_filters(vec![eq(1, "p", ScalarValue::Int32(p))]);
+
+    assert_eq!(scan_rows(&ds, filter(1)).await, ["7|1"]);
+    assert_eq!(scan_rows(&ds, filter(3)).await, ["9|3"]);
+
+    for ctx in [filter(2), ScanContext::default()] {
+        let error = try_scan_rows(&ds, ctx).await.unwrap_err();
+
+        assert!(
+            error.contains("TextInputFormat") && error.contains("p=2"),
+            "{error}"
+        );
+    }
+}
+
 /// A batch of INTEGER columns.
-fn ints(columns: &[(&str, &[i32])]) -> RecordBatch {
+pub(crate) fn ints(columns: &[(&str, &[i32])]) -> RecordBatch {
     let fields: Vec<Field> = columns
         .iter()
         .map(|(name, _)| Field::new(*name, ArrowDataType::Int32, true))

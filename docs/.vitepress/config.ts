@@ -17,7 +17,7 @@ export default defineConfig({
       { text: 'Architecture', link: '/architecture/overview' },
       { text: 'Performance', link: '/guide/performance' },
       {
-        text: 'v0.3.9', // x-release-please-version
+        text: 'v0.3.10', // x-release-please-version
         items: [
           { text: 'Release notes', link: 'https://github.com/formosa-ventures/arneb/releases' },
           { text: 'Changelog', link: 'https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md' },
@@ -106,12 +106,14 @@ export default defineConfig({
             { text: 'Hive', link: '/connectors/hive' },
             { text: 'Iceberg', link: '/connectors/iceberg' },
             { text: 'Delta Lake', link: '/connectors/delta' },
+            { text: 'Hudi', link: '/connectors/hudi' },
             { text: 'PostgreSQL', link: '/connectors/postgresql' },
             { text: 'MySQL', link: '/connectors/mysql' },
             { text: 'ClickHouse', link: '/connectors/clickhouse' },
             { text: 'SQL Server', link: '/connectors/sqlserver' },
             { text: 'Kafka', link: '/connectors/kafka' },
-            { text: 'MongoDB', link: '/connectors/mongodb' }
+            { text: 'MongoDB', link: '/connectors/mongodb' },
+            { text: 'Elasticsearch and OpenSearch', link: '/connectors/elasticsearch' }
           ]
         }
       ],

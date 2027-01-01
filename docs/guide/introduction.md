@@ -35,7 +35,7 @@ Start here: [Quickstart](/guide/quickstart), [Configuration](/guide/configuratio
 - **Trino's client protocol** — the `trino` CLI, Trino JDBC,
   `trino-python-client`, Superset's SQLAlchemy dialect and dbt-trino.
 - **Measured against Trino** on the same hardware: TPC-H 2.3× faster at SF10
-  at 0.14× the memory, and 4.3× faster at SF30 cold; TPC-DS 6.1× faster at
+  at 0.14× the memory, and 4.6× faster at SF30 cold; TPC-DS 6.7× faster at
   SF30 cold.
 
 Read: [Distributed Mode](/guide/distributed), [SQL Reference](/sql/overview),
@@ -53,11 +53,12 @@ partitions), [Iceberg](/connectors/iceberg) tables through the same
 metastore or a REST catalog, [object stores](/connectors/object-store), and
 [PostgreSQL](/connectors/postgresql) catalogs with filter, aggregate, TopN
 and join pushdown, [MySQL](/connectors/mysql) catalogs with filter,
-aggregate, TopN and (off by default) join pushdown, and
+aggregate, TopN and (off by default) join pushdown,
 [ClickHouse](/connectors/clickhouse) and [SQL Server](/connectors/sqlserver)
-catalogs with filter pushdown, and
-[Kafka](/connectors/kafka) topics and [MongoDB](/connectors/mongodb)
-collections — joined in one statement.
+catalogs with filter pushdown,
+[Elasticsearch and OpenSearch](/connectors/elasticsearch) indices with filter,
+aggregate and TopN pushdown, and [Kafka](/connectors/kafka) topics and
+[MongoDB](/connectors/mongodb) collections — joined in one statement.
 
 **Operable.** Workers that fail are reported by name, or their queries re-run
 with query retry on; workers drain for rolling upgrades;
@@ -98,15 +99,16 @@ an audit record
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
 | MariaDB, StarRocks, Apache Doris | Tables and views | Read-only, through the MySQL connector. See [MySQL](/connectors/mysql#mariadb-starrocks-and-doris) |
-| ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
+| ClickHouse | Tables and views | Read-only, with filter, aggregate and TopN pushdown. See [ClickHouse](/connectors/clickhouse) |
 | SQL Server | Tables and views | Read-only, with filter pushdown and parallel key-range reads. See [SQL Server](/connectors/sqlserver) |
-| Kafka | Topics | Read-only; text, JSON and Avro messages (with a schema registry). See [Kafka](/connectors/kafka) |
+| Kafka | Topics | Read-only; text and JSON messages, and Avro and Protobuf with a schema registry. See [Kafka](/connectors/kafka) |
 | MongoDB | Collections and views | Read-only, with filter pushdown and parallel `_id`-range reads. See [MongoDB](/connectors/mongodb) |
+| Elasticsearch 7.10+, OpenSearch | Indices, aliases, data streams | Read-only, with filter, aggregate and TopN pushdown and parallel slices. See [Elasticsearch and OpenSearch](/connectors/elasticsearch) |
 | Memory | Arrow | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`; Arrow batches registered by the embedded crate |
 
 ## Current status
 
-The latest release is **v0.3.9** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
+The latest release is **v0.3.10** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
 
 Phases 1, 2 and 2.5 are complete. Phase 3 is in progress: what is left is on
 the [Roadmap](/story/roadmap).

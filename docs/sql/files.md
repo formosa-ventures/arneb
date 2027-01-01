@@ -170,6 +170,7 @@ and its type. Queries on the file's other columns work.
 | `quote` | `"` | The quote character |
 | `escape` | none | The escape character inside quotes; without one, a quote is escaped by doubling it |
 | `sample_size` | `20480` | Rows of the first file the column types are inferred from |
+| `types` | none | The types of some columns, instead of the inferred ones: `'zip VARCHAR, price DECIMAL(10,2)'` |
 | `union_by_name` | `false` | Match files' columns by header name ([Files with different columns](#files-with-different-columns)) |
 
 ```sql
@@ -185,8 +186,28 @@ the postal code `01234`, is `VARCHAR`, so the zeros are kept (`0`, `0.5` and
 `-0.25` are numbers). With `union_by_name => true`, one file with such a value
 makes the column `VARCHAR` in all of them. Without it, the first 10
 files count, each up to `sample_size` rows (and, after the first file, the
-first 1 MiB). A leading zero that first appears after that is lost, so raise
-`sample_size` or use `union_by_name => true` if the samples may miss it.
+first 1 MiB). A leading zero that first appears after that is lost, so give
+the column's type with `types` if the samples may miss it.
+
+`types` is a list of column names and SQL types, separated by commas. The
+columns it does not name keep their inferred types:
+
+```sql
+SELECT zip, sum("Unit Price")
+FROM read_csv('sales/*.csv', types => 'zip VARCHAR, "Unit Price" DECIMAL(10,2)')
+GROUP BY zip
+```
+
+- Names match ignoring case, and a name with a space or another special
+  character goes in double quotes. Without a header, the names are
+  `column_1`, `column_2`, ... A name that no file has is an error.
+- The types are `BOOLEAN`, `TINYINT`, `SMALLINT`, `INTEGER`, `BIGINT`, `REAL`,
+  `DOUBLE`, `DECIMAL(p,s)`, `VARCHAR` (without a length), `DATE`, `TIMESTAMP`
+  and `TIMESTAMP WITH TIME ZONE`.
+- A value that does not fit its type fails the query. `BOOLEAN` takes only
+  `true` and `false`, in any case; for `t`, `1` or `yes`, read the column as
+  `VARCHAR` and use `CAST`. A decimal with more
+  digits after the point than the type has is rounded.
 
 ### JSON options
 

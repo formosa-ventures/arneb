@@ -31,7 +31,7 @@ after `sh -s --`:
 ```bash
 # A given release, into another directory
 curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh \
-  | sh -s -- --version v0.3.9 --dir /usr/local/bin
+  | sh -s -- --version v0.3.10 --dir /usr/local/bin
 ```
 <!-- x-release-please-end -->
 
@@ -75,12 +75,12 @@ unit. They need the same glibc as the archives above.
 <!-- x-release-please-start-version -->
 ```bash
 # Debian, Ubuntu
-v=0.3.9 arch=$(dpkg --print-architecture)      # amd64 or arm64
+v=0.3.10 arch=$(dpkg --print-architecture)      # amd64 or arm64
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb_$v-1_$arch.deb"
 sudo apt install "./arneb_$v-1_$arch.deb"
 
 # RHEL, AlmaLinux, Rocky Linux, Fedora
-v=0.3.9 arch=$(uname -m)                       # x86_64 or aarch64
+v=0.3.10 arch=$(uname -m)                       # x86_64 or aarch64
 sudo dnf install "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb-$v-1.$arch.rpm"
 ```
 <!-- x-release-please-end -->
@@ -143,7 +143,7 @@ Every [release](https://github.com/formosa-ventures/arneb/releases) has
 
 <!-- x-release-please-start-version -->
 ```bash
-tag=v0.3.9 target=aarch64-apple-darwin
+tag=v0.3.10 target=aarch64-apple-darwin
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz"
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz.sha256"
 shasum -a 256 -c "arneb-$tag-$target.tar.gz.sha256"   # or sha256sum -c on Linux
@@ -184,6 +184,50 @@ supported.
 
 `ghcr.io/formosa-ventures/arneb` runs a server; see
 [Kubernetes](./kubernetes.md) for the image and the Helm chart.
+
+## Upgrading to v0.3.10
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+The changelog lists a breaking change to structs, maps and arrays over the
+PostgreSQL protocol. It came with v0.3.9 and is in the notes below; nothing
+about it changes when you upgrade from there.
+
+**String functions count bytes on `VARBINARY`** ([#767](https://github.com/formosa-ventures/arneb/pull/767)):
+
+- `length`, `substring`, `reverse`, `lpad`, `rpad` and `||` work on the bytes of
+  a `VARBINARY` value, as in Trino. `length(X'c3a9')` is 2; it was 1. The others
+  return `VARBINARY` instead of `VARCHAR`.
+- Some tools write text into Parquet files without marking it as text, and such
+  a column is `VARBINARY`. Use `CAST(col AS VARCHAR)` there to count characters.
+- The other string functions, such as `upper`, still read the value as text.
+  Bytes that are not UTF-8 are an error there; the result was `NULL`.
+
+**Results that earlier releases got wrong without an error:**
+
+- A query parameter sent as text lost a quote where it had two in a row: `it''s`
+  was stored and compared as `it's` ([#789](https://github.com/formosa-ventures/arneb/pull/789)). psycopg 3 and
+  node-postgres send strings that way. Values that are already stored do not
+  change; if your data can contain two single quotes in a row, write it again.
+- NaNs could count as several values in `GROUP BY`, `DISTINCT`, set operations
+  and `ORDER BY`. They are one value there now, above every number
+  ([#787](https://github.com/formosa-ventures/arneb/pull/787)).
+- `CREATE TABLE AS` over a PostgreSQL catalog table could report success for a
+  table that then did not exist, and a failed `INSERT ... SELECT` could return
+  rows. Both fail now ([#702](https://github.com/formosa-ventures/arneb/pull/702)).
+
+**Other changes that a query or an operator can notice:**
+
+- `SELECT *` on a Delta Lake table can return more columns: `array`, `map` and
+  `struct` columns are listed now ([#766](https://github.com/formosa-ventures/arneb/pull/766)).
+- The scan budget of the agent API (`max_scan_bytes`) counts the tables of
+  scalar subqueries, and it applies to `DELETE`. A statement that passed before
+  can be refused ([#763](https://github.com/formosa-ventures/arneb/pull/763)).
+- Arneb removes the spill files of a process that was killed, but only files
+  written by v0.3.10 or later. To free the space of older ones, delete
+  `arneb-*.arrow` from the temporary directory while no Arneb process runs
+  ([#783](https://github.com/formosa-ventures/arneb/pull/783)).
 
 ## Upgrading to v0.3.9
 

@@ -167,23 +167,27 @@ impl GlueClient {
         }
     }
 
-    pub(super) async fn pages<T: serde::de::DeserializeOwned>(
+    /// Visit rows in service order. A visitor error stops pagination immediately.
+    pub(super) async fn visit_pages<T: serde::de::DeserializeOwned>(
         &self,
         operation: &str,
         mut request: Value,
         key: &str,
-    ) -> Result<Vec<T>, ConnectorError> {
-        let mut output = Vec::new();
+        mut visit: impl FnMut(T) -> Result<(), ConnectorError> + Send,
+    ) -> Result<(), ConnectorError> {
         let mut seen = HashSet::new();
 
         loop {
             let mut page = self.call(operation, request.clone()).await?;
             let rows: Vec<T> = take_field(&mut page, key, operation)?;
-            output.extend(rows);
+
+            for row in rows {
+                visit(row)?;
+            }
 
             match page.get("NextToken") {
-                None | Some(Value::Null) => return Ok(output),
-                Some(Value::String(token)) if token.is_empty() => return Ok(output),
+                None | Some(Value::Null) => return Ok(()),
+                Some(Value::String(token)) if token.is_empty() => return Ok(()),
                 Some(Value::String(token)) if seen.insert(token.clone()) => {
                     request["NextToken"] = json!(token)
                 }
@@ -198,8 +202,17 @@ impl GlueClient {
         request: Value,
         key: &str,
     ) -> Result<Vec<String>, ConnectorError> {
-        match self.pages(operation, request, key).await {
-            Ok(rows) => Ok(rows.into_iter().map(|row: Named| row.name).collect()),
+        let mut names = Vec::new();
+        let result = self
+            .visit_pages(operation, request, key, |row: Named| {
+                names.push(row.name);
+
+                Ok(())
+            })
+            .await;
+
+        match result {
+            Ok(()) => Ok(names),
             Err(ConnectorError::TableNotFound(_)) => Ok(vec![]),
             Err(e) => Err(e),
         }
@@ -240,6 +253,7 @@ fn service_failure(operation: &str, response: &Response<Bytes>) -> (ConnectorErr
 
     let denied = (status == StatusCode::FORBIDDEN && code.is_empty())
         || matches!(code, "AccessDeniedException" | "AccessDenied");
+
     if denied {
         warn!(operation, %status, aws_code = code, "Glue access denied");
     }
@@ -262,6 +276,7 @@ fn service_failure(operation: &str, response: &Response<Bytes>) -> (ConnectorErr
         );
 
     let mut message = format!("Glue {operation} returned {status}");
+
     if !code.is_empty() {
         message.push_str(&format!(" ({code})"));
     }

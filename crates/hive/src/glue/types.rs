@@ -136,18 +136,16 @@ impl Partition {
                 ConnectorError::ReadError("Glue partition lacks a storage location".into())
             })?;
 
-        let format = HiveFileFormat::declared_format(
-            descriptor.input_format.as_deref(),
-            descriptor
-                .serde_info
-                .as_ref()
-                .and_then(|info: &SerdeInfo| info.library.as_deref()),
-        )?;
-
         Ok(HivePartition {
-            format,
             values: self.values,
             location,
+            format: HiveFileFormat::declared_format(
+                descriptor.input_format.as_deref(),
+                descriptor
+                    .serde_info
+                    .as_ref()
+                    .and_then(|s: &SerdeInfo| s.library.as_deref()),
+            ),
         })
     }
 }

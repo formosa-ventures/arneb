@@ -16,7 +16,7 @@
 mod producer;
 
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arneb_catalog::{CatalogManager, CatalogProvider, SchemaProvider, TableProvider};
 use arneb_common::memory_pool::{MemoryPool, UnboundedMemoryPool};
@@ -453,11 +453,20 @@ async fn splits_cover_the_topic_once() {
     }
     assert_eq!(rows, 8_000);
 
-    // Created again under the same name, it is another topic.
+    // Created again under the same name, it is another topic. A broker that
+    // has just started can take a moment to hear of it, and still sends the
+    // messages of the old one.
     p.delete(&topic).await;
     p.create(&topic, 3, &[]).await;
-    let mut stream = source.scan(&ScanContext::default(), 0).await.unwrap();
-    let error = stream.next().await.unwrap().unwrap_err().to_string();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let error = loop {
+        let mut stream = source.scan(&ScanContext::default(), 0).await.unwrap();
+        match stream.next().await.unwrap() {
+            Err(error) => break error.to_string(),
+            Ok(_) => assert!(Instant::now() < deadline, "still the old topic"),
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
     assert!(error.contains("created again"), "{error}");
 }
 
@@ -913,5 +922,130 @@ async fn schemas_that_use_others_and_json() {
         ))
         .await,
         ["1|false|13", "1|false|8"]
+    );
+}
+
+#[tokio::test]
+async fn protobuf_fields_are_columns() {
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct Order {
+        #[prost(int64, tag = "1")]
+        id: i64,
+        #[prost(string, tag = "2")]
+        note: String,
+        #[prost(string, repeated, tag = "3")]
+        tags: Vec<String>,
+        #[prost(message, optional, tag = "4")]
+        to: Option<To>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct To {
+        #[prost(string, tag = "1")]
+        city: String,
+    }
+    let (url, schemas) = require_registry!();
+    let mut p = Producer::connect(&url).await;
+    let topic = unique("protobuf");
+    p.create(&topic, 1, &[]).await;
+    let register = |subject: String, text: &str, references: serde_json::Value| {
+        let body = serde_json::json!({
+            "schemaType": "PROTOBUF", "schema": text, "references": references});
+        let schemas = &schemas;
+        async move { schemas.register(&subject, body).await }
+    };
+    let to = r#"syntax = "proto3"; package shop; message To { string city = 1; }"#;
+    register(format!("{topic}-to"), to, serde_json::json!([])).await;
+    let references =
+        serde_json::json!([{"name": "to.proto", "subject": format!("{topic}-to"), "version": 1}]);
+    let v1 = r#"syntax = "proto3"; import "to.proto";
+        message Order { int64 id = 1; string note = 2; repeated string tags = 3; shop.To to = 4; }
+        message Other { int64 x = 1; }"#;
+    // `note` has another name, and `paid` is new.
+    let v2 = v1.replace("note = 2;", "remark = 2; optional bool paid = 5;");
+    let one = register(format!("{topic}-value"), v1, references.clone()).await;
+    let two = register(format!("{topic}-value"), &v2, references).await;
+    assert_ne!(one, two);
+
+    let order = |id, city: Option<&str>| Order {
+        id,
+        note: format!("n{id}"),
+        tags: vec!["a".into(), "b".into()],
+        to: city.map(|c| To { city: c.into() }),
+    };
+    let write = |schema, order: Order, more: &[u8]| {
+        let mut body = vec![0];
+        prost::Message::encode(&order, &mut body).unwrap();
+        body.extend_from_slice(more);
+        message(DAY, None, Some(&framed(schema, &body)))
+    };
+    p.send(
+        &topic,
+        0,
+        &[
+            write(one, order(1, Some("Taipei")), &[]),
+            // With field 5 set.
+            write(two, order(2, None), &[0x28, 1]),
+            message(DAY, None, Some(b"text")),
+            message(DAY, None, None),
+        ],
+    )
+    .await;
+    let e = with_registry(&url, &schemas).await;
+    let select = format!(
+        "SELECT id, remark, paid, tags, \"to\", _message_corrupt FROM \"{topic}\" \
+         ORDER BY _partition_offset"
+    );
+    assert_eq!(
+        e.run(&select).await,
+        [
+            "1|n1|NULL|[a, b]|{city: Taipei}|false",
+            "2|n2|true|[a, b]|NULL|false",
+            "NULL|NULL|NULL|NULL|NULL|true",
+            "NULL|NULL|NULL|NULL|NULL|false",
+        ]
+    );
+    // The second message type of the schema.
+    p.send(
+        &topic,
+        0,
+        &[message(DAY, None, Some(&framed(two, &[2, 2, 8, 1])))],
+    )
+    .await;
+    let error = e.try_run(&select).await.unwrap_err();
+    assert!(
+        error.contains("offset 4") && error.contains("'Other'"),
+        "{error}"
+    );
+}
+
+/// The registry lets `int64` become `int32`. A number that does not fit is an
+/// error, not another number.
+#[tokio::test(flavor = "multi_thread")]
+async fn protobuf_numbers_must_fit_the_latest_type() {
+    let (url, schemas) = require_registry!();
+    let mut p = Producer::connect(&url).await;
+    let topic = unique("protobuf-narrow");
+    p.create(&topic, 1, &[]).await;
+    let mut ids = Vec::new();
+    for kind in ["int64", "int32"] {
+        let text = format!("syntax = \"proto3\"; message M {{ {kind} id = 1; }}");
+        let body = serde_json::json!({"schemaType": "PROTOBUF", "schema": text});
+        ids.push(schemas.register(&format!("{topic}-value"), body).await);
+    }
+    let write = |number: &[u8]| {
+        let body = [&[0, 0x08], number].concat();
+        message(DAY, None, Some(&framed(ids[0], &body)))
+    };
+    p.send(&topic, 0, &[write(&[7])]).await;
+    let e = with_registry(&url, &schemas).await;
+    let select = format!("SELECT id, _message_corrupt FROM \"{topic}\"");
+    assert_eq!(e.run(&select).await, ["7|false"]);
+    // 5,000,000,000
+    p.send(&topic, 0, &[write(&[0x80, 0xe4, 0x97, 0xd0, 0x12])])
+        .await;
+    let error = e.try_run(&select).await.unwrap_err();
+    assert!(
+        error.contains("offset 1") && error.contains("5000000000 in field 'M.id'"),
+        "{error}"
     );
 }

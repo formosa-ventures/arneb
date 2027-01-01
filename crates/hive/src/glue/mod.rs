@@ -93,15 +93,37 @@ impl Metastore for GlueClient {
         db: &str,
         table: &str,
     ) -> Result<Vec<HivePartition>, ConnectorError> {
+        let mut partitions = Vec::new();
+
+        self.visit_partitions(db, table, &mut |partition: HivePartition| {
+            partitions.push(partition);
+
+            Ok(())
+        })
+        .await?;
+
+        Ok(partitions)
+    }
+
+    async fn visit_partitions(
+        &self,
+        db: &str,
+        table: &str,
+        visit: &mut (dyn FnMut(HivePartition) -> Result<(), ConnectorError> + Send),
+    ) -> Result<(), ConnectorError> {
         let request = json!({
             "DatabaseName": db,
             "TableName": table.to_ascii_lowercase(),
             "ExcludeColumnSchema": true,
         });
 
-        let partitions: Vec<Partition> = self.pages("GetPartitions", request, "Partitions").await?;
-
-        partitions.into_iter().map(Partition::into_hive).collect()
+        self.visit_pages(
+            "GetPartitions",
+            request,
+            "Partitions",
+            |partition: Partition| visit(partition.into_hive()?),
+        )
+        .await
     }
 
     async fn get_table_column_stats(

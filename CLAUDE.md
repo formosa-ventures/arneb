@@ -68,8 +68,10 @@ cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-sql
 docker compose up -d --wait kafka                           # Kafka 4.4 on :9094 (SASL :9095, SASL+TLS :9096) for the kafka connector
 docker compose up -d --wait schema-registry                 # Confluent schema registry on :8085 for its Avro topics
 docker compose up -d --wait mongodb                         # MongoDB 8.0 on :27018 (arneb / arneb-dev), empty, for the mongodb connector
+docker compose up -d elasticsearch opensearch              # Elasticsearch 9.2 on :9200 (elastic / arneb-dev), OpenSearch 3.4 on :9201, both empty
 psql -h 127.0.0.1 -p 5432 -c "SELECT COUNT(*) FROM datalake.tpch.nation;"
-docker compose down                                         # tear down
+docker compose --profile '*' down                           # tear down (a plain `down` leaves servers with a profile, such as mysql, running)
+./scripts/test-connector.sh mysql                           # a connector's live tests: starts its server, runs them, removes it (--keep to leave it up)
 ```
 
 ### Build artifact housekeeping
@@ -211,6 +213,11 @@ crates/
 │                  # `delta_kernel` reads the log (snapshot.rs), the shared Parquet scan the
 │                  # files (datasource.rs). The version travels in the plan. `delta_kernel` is
 │                  # pinned: from 0.31 it needs a newer Rust than `rust-version`.
+├── hudi/          # Read-only Hudi copy-on-write tables by path (`[[tables]] format = "hudi"`):
+│                  # own reader of `hoodie.properties` and the timeline (timeline.rs, commit.rs);
+│                  # the files of completed commits are listed, not taken from the metadata table
+│                  # (snapshot.rs). The last commit, those still pending and a fingerprint of the
+│                  # files travel in the plan. Merge-on-read tables are refused.
 ├── rdbms/         # Remote-SQL connector framework: Dialect trait, conservative
 │                  # PlanExpr→SQL filter translation (unsafe conjuncts stay
 │                  # local), SELECT building, PK-range SplitPlan carried in
@@ -229,7 +236,7 @@ crates/
 ├── clickhouse/    # Read-only ClickHouse catalog (`type = "clickhouse"`) on arneb-rdbms:
 │                  # HTTP interface with FORMAT ArrowStream (decode.rs accepts only a
 │                  # stream with its end marker), type mapping from system.columns,
-│                  # projection/filter/aggregate pushdown, one stream per table.
+│                  # projection/filter/aggregate/TopN pushdown, one stream per table.
 │                  # Live tests need ARNEB_TEST_CLICKHOUSE_URL (docker compose up -d clickhouse).
 ├── sqlserver/     # Read-only SQL Server catalog (`type = "sqlserver"`, one database) on
 │                  # arneb-rdbms: TDS through `tiberius`, discovery from `sys.*`, filters
@@ -240,8 +247,9 @@ crates/
 │                  # Trino's `_message`, `_partition_offset`, ... columns. Own client over the
 │                  # message encodings of `kafka-protocol` (client.rs); offset ranges are fixed
 │                  # at planning and carried in the plan (split.rs); committed messages only
-│                  # (records.rs). With a schema registry (registry.rs), Avro fields are columns:
-│                  # own decoder (avro.rs), the latest schemas travel in the plan (decode.rs).
+│                  # (records.rs). With a schema registry (registry.rs), the fields of Avro
+│                  # (avro.rs, own decoder) and Protobuf (proto.rs, `protox` for the schema) messages
+│                  # are columns; the latest schemas travel in the plan (decode.rs).
 │                  # Live tests need ARNEB_TEST_KAFKA_URL and ARNEB_TEST_SCHEMA_REGISTRY_URL
 │                  # (docker compose up -d kafka schema-registry).
 ├── mongodb/       # Read-only MongoDB catalog (`type = "mongodb"`): columns from a sample of the
@@ -249,6 +257,13 @@ crates/
 │                  # does not fit is an error (decode.rs), filters as query documents that may
 │                  # match too much but never too little (query.rs), `_id` ranges as partitions
 │                  # (catalog.rs). Live tests need ARNEB_TEST_MONGODB_URL.
+├── elasticsearch/ # Read-only Elasticsearch / OpenSearch catalog (`type = "elasticsearch"` or
+│                  # `"opensearch"`): columns from index mappings (mapping.rs), filters as query
+│                  # DSL that may match too much but never too little (query.rs), one sliced
+│                  # scroll per partition (source.rs). Exact aggregates and TopN pushed, redone
+│                  # in Arneb when the answer shows they were not exact (pushdown.rs). Live tests write
+│                  # their own indices; need
+│                  # ARNEB_TEST_ELASTICSEARCH_URL / ARNEB_TEST_OPENSEARCH_URL.
 ├── hive-metastore/# Auto-generated Thrift bindings from Hive 4.2.0 IDL via volo-build.
 │                  # Rebuild with `cargo run -p hive-metastore-thrift-build` after
 │                  # editing `thrift_idl/hive_metastore.thrift`.
@@ -327,7 +342,7 @@ CASE WHEN, COALESCE, NULLIF, CAST (strict at run time, as in Trino), TRY_CAST, B
 SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, column lists), DELETE FROM [WHERE] on the memory catalog (all but DELETE also on Iceberg REST catalogs with `writes_enabled`, `write_table.rs`), run in `arneb-engine` (`command.rs`; pgwire command tags, Trino `updateType`). CREATE [OR REPLACE] VIEW / DROP VIEW on the same catalogs: expanded by the planner (`planner/views.rs`), kept in a database's manifest, `SECURITY INVOKER`
 
 ### Advanced DQL
-CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP / CUBE / GROUPING SETS with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
+CTEs (WITH), `WITH RECURSIVE` (unrolled while planning up to `max_recursion_depth`, as in Trino: `planner/recursion.rs`), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE/NTH_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP / CUBE / GROUPING SETS with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
 
 Also MAX_BY, MIN_BY, ARBITRARY / ANY_VALUE (`max_by.rs`), APPROX_PERCENTILE (`approx_percentile.rs`), COUNT_IF and LISTAGG (rewritten in the parser, the latter to `ARRAY_JOIN(ARRAY_AGG(...))`)
 
@@ -337,7 +352,7 @@ Aggregates take `FILTER (WHERE ...)` (rewritten to CASE in the parser), also as 
 `read_parquet('glob')`, `read_csv('glob', header => true, delim => ',')` and `FROM 'path'` query Parquet and CSV files (local or object store) without registering a table; off on a server unless `[files] enabled = true` (`docs/sql/files.md`, v0.3 E3). `read_delta('dir')` reads a Delta Lake table, on a server only (`crates/delta/src/files.rs`)
 
 ### Arrays
-`ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with ORDER BY), UNNEST in FROM (`planner/unnest.rs`: a `ProjectSet` over what is left of it; also maps, arrays of structs, `WITH ORDINALITY`), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)
+`ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, ARRAY_AGG (with DISTINCT and ORDER BY), UNNEST in FROM (`planner/unnest.rs`: a `ProjectSet` over what is left of it; also maps, arrays of structs, `WITH ORDINALITY`), UNNEST and GENERATE_SUBSCRIPTS in the SELECT list, array parameters and results over pgwire (`docs/sql/advanced.md#arrays`)
 
 ### APPROX_DISTINCT
 Trino's HyperLogLog aggregate with the optional maximum error (`crates/execution/src/approx_distinct.rs`); workers send mergeable sketches (`docs/sql/advanced.md#approx_distinct`)
@@ -386,9 +401,9 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.7: the rest of A4 (read-only API tokens #623, query tags from Trino and pgwire clients #624, `[agent_api] audit_statements` #625); A6 read-only Arrow Flight SQL endpoint, off by default (#566, #675, #681); `.deb`/`.rpm` packages (#592) and Python wheels (#588) on each release; Iceberg REST catalogs (#642), v2 delete files (#643), file pruning (#645) and `INSERT`, off by default (#656, #664, #678, #686, #692; #640); Hive files skipped by partition filters (#641); ClickHouse connector (#662); views (#660), CUBE / GROUPING SETS (#658), LAG/LEAD/FIRST_VALUE/LAST_VALUE/NTILE (#657), `FILTER (WHERE ...)` (#663, #688), JSON functions and `approx_distinct` (#661); `DISTINCT` aggregates and set operations spill (#620, #621), top-k for `ORDER BY ... LIMIT` (#618, #677); planner (#585, #628); wrong results fixed: Hive Parquet columns by name (#627), INT96 dates (#650), `VARCHAR(n)` casts (#648), `-0.0` (#654), NaN (#674), group keys past 4 GiB (#676), `random()` sort keys (#691); pgwire parameters (#577, #582, #679, #682, #683)
 - v0.3.8: Iceberg REST catalogs: `CREATE TABLE AS` (#694, refs #640; check with `scripts/iceberg-write-smoke.py`), branch retention settings kept and lost races as `40001` (#709), whole manifests skipped by partition summaries (#699, closes #639); Parquet columns of types SQL does not have (#718, refs #708; left: a file with a `time64` or `duration` column); `arneb mcp --db` (#706, refs #371); the embedded engine on Windows, built from source, tests in `windows.yml` (#717); scalar subqueries in every operator (#703); wrong values fixed: `INSERT` (#696) and array casts (#715) convert as `CAST`, CSV codes with leading zeros are text (#716), text that is no number is an error (#697); `CREATE TABLE` refuses the clauses it ignored (#713, breaking); zoned literals next to nanosecond columns (#714); Describe over `system.runtime.queries` (#701)
 - v0.3.9: Iceberg writes (refs #640): `INSERT` into partitioned tables (#719), `CREATE TABLE` and `DROP TABLE` in REST catalogs (#734), workers write the files (#738; `remote_write.rs`, `write_stages.rs`); Iceberg time travel, `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF` (the clause is cut out of the tokens before sqlparser, `sql-parser/table_version.rs`; `TableProvider::at_version`; scans are told apart by `arneb_planner::scan_name`, never by the table's name alone) (#747); connectors: Delta Lake by path (#726, #736) and in HMS (#739), SQL Server (#752, #635), Kafka (#754), MariaDB / StarRocks / Doris (#750), ClickHouse aggregate pushdown (#732), `ssl_mode` for PostgreSQL and MySQL (#725); array, map and struct columns (#741, #751, #753), `UNNEST` in FROM (#756), array and map functions (#757); ROWS frames and the WINDOW clause (#728), `max_by` / `approx_percentile` / `listagg` (#730), `IS DISTINCT FROM` (#759), `VARBINARY` keys and `X'...'` (#749); ignored clauses are errors (#724, breaking); equal stages of a query run once (#735); hyper 1.13 against hanging Flight calls (#758); a lost worker found behind a lost reader (#764; some cases left); window keys by value (#765); bytea text with `\x` (#768)
-- on main since v0.3.9, not released yet: `INSERT` into Iceberg tables of a Hive Metastore (`crates/hive/src/writes.rs`, refs #640); Iceberg metadata tables `"t$snapshots"`, `$history`, `$refs` (`iceberg/metadata_tables.rs`)
+- v0.3.10: `INSERT` into Iceberg tables of a Hive Metastore (`crates/hive/src/writes.rs`, #769, refs #640) and Iceberg metadata tables `"t$snapshots"`, `$history`, `$refs` (`iceberg/metadata_tables.rs`, #772, #788); connectors: MongoDB (#780, #743), Elasticsearch / OpenSearch (#755, #748) with aggregate and TopN pushdown (#793), Kafka Avro (#774) and Protobuf (#790) with a schema registry (#773), Delta nested columns (#766) and `read_delta()` (#760); `typeof` and `VARBINARY` conversions (#781), `VARBINARY` string functions count bytes (#767, changes results), bytes as parameters (#779), `types` for `read_csv` (#792); column pruning below RIGHT and FULL joins (#786), Hive partitions pruned before listing (#776); a lost worker looked for behind a lost reader (#784, #794), spill files of killed processes removed (#783), annotated Parquet columns in a cluster (#785), all NaNs one group (#787), doubled quotes in text parameters (#789), catalog snapshots read-only (#702), scalar subqueries in the agent scan budget (#763). The "BREAKING" line in its changelog repeats #741, which v0.3.9 had
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
-- later: the rest of E6 (compaction, #371), publishing the TS client
+- later: the rest of E6 (registered files and catalog definitions in a database on disk, #371), publishing the TS client
 
 ### OpenSpec Structure
 

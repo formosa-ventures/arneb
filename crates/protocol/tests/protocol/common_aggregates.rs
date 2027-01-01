@@ -86,6 +86,36 @@ async fn listagg_joins_text_in_order() {
 }
 
 #[tokio::test]
+async fn distinct_lists_and_booleans() {
+    assert_eq!(
+        rows(
+            "SELECT a, listagg(DISTINCT CAST(b AS VARCHAR), ',') \
+               WITHIN GROUP (ORDER BY CAST(b AS VARCHAR) DESC), \
+             array_join(array_agg(DISTINCT CAST(b IS NULL AS VARCHAR) \
+               ORDER BY CAST(b IS NULL AS VARCHAR)), ','), \
+             min(v > 3), max(v > 3), max(v > 3) FILTER (WHERE v < 4) \
+             FROM s GROUP BY a ORDER BY a"
+        )
+        .await,
+        table(&[
+            &["1", "20,10", "false", "true", "true", "NULL"],
+            &["2", "10", "false,true", "false", "true", "false"],
+            &["NULL", "30", "false", "false", "false", "false"],
+        ])
+    );
+    assert_eq!(
+        rows("SELECT v, min(v < 5) OVER (ORDER BY v) FROM s ORDER BY v").await,
+        table(&[
+            &["1", "true"],
+            &["3", "true"],
+            &["4", "true"],
+            &["5", "false"],
+            &["7", "false"]
+        ])
+    );
+}
+
+#[tokio::test]
 async fn calls_that_cannot_run_are_refused() {
     for (sql, needle) in [
         ("max_by(a, b, 2)", "takes two arguments"),

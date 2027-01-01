@@ -28,6 +28,34 @@ Schemas and messages come from outside. A schema has a limit of types (types tha
 use each other twice grow exponentially) and of nesting, a message cannot
 allocate more than its bytes allow, and items without bytes are counted.
 
+## Protobuf schemas with `protox`, messages with a decoder of our own
+
+The registry gives the text of a `.proto` file. `protox` compiles it without
+`protoc`, and `prost-reflect` gives access to its types. Its `DynamicMessage`
+could also decode the messages, but looks up the type of each field again and
+took about twenty times as long as the Avro decoder, so how to read each field is
+worked out once here too. The tests compare the two on messages with every type
+and every single-byte change of them.
+
+Messages are decoded with the latest schema, as Protobuf's compatibility rests on field
+numbers; the writer's schema says which of its message types a message is, and is
+compared with the latest once, so that a type that changed is an error rather
+than a damaged message.
+
+The registry allows any change between number types with the same encoding, also from
+`int64` to `int32`. Generated code cuts a number off that does not fit, and reads -1 as
+a large unsigned number. In a query nobody would see that, so such a number is an error.
+It is decoded as the type it was written with, since the bytes alone do not tell -1 from
+the largest `uint64`.
+
+Registries know some files without a reference (`google/type`, `confluent`), so
+the connector brings a copy of them.
+
+The columns are those of the first message, as in Trino: the subject does not say
+which one a topic holds.
+
+`uint64` is DECIMAL(20,0) because BIGINT cannot hold all of it.
+
 ## Errors and NULL
 
 Trino's semantics: a message that is not what its schema says is `_corrupt` with

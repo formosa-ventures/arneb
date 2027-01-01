@@ -9,6 +9,7 @@ mod handler;
 mod metadata;
 mod parameter_literal;
 mod pg_catalog;
+mod recursion_depth;
 mod server;
 mod session;
 mod statement;

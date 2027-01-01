@@ -67,7 +67,7 @@ dependencies = [
 
 [[package]]
 name = "arneb"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -84,11 +84,12 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
 name = "arneb-catalog"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arneb-common",
  "arrow",
@@ -102,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-common"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arrow",
  "async-trait",
@@ -121,7 +122,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-connectors"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -146,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-engine"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -156,7 +157,6 @@ dependencies = [
  "arneb-scheduler",
  "arneb-sql-parser",
  "arrow",
- "async-recursion",
  "async-trait",
  "futures",
  "serde",
@@ -167,7 +167,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-execution"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "ahash",
  "arneb-common",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-planner"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -205,7 +205,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-python"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arneb",
  "arneb-engine",
@@ -219,7 +219,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-scheduler"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arneb-common",
  "thiserror",
@@ -230,7 +230,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-sql-parser"
-version = "0.3.9"
+version = "0.3.10"
 dependencies = [
  "arneb-common",
  "chrono",

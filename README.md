@@ -12,7 +12,8 @@
 **Arneb is a SQL query engine written in Rust. It speaks Trino's SQL and
 runs the same engine at four sizes: inside your program, as a command on
 your laptop, as one server, or as a cluster that federates a data lake with
-PostgreSQL, MySQL, ClickHouse, SQL Server, Kafka and MongoDB.**
+PostgreSQL, MySQL, ClickHouse, SQL Server, Kafka, MongoDB and
+Elasticsearch.**
 
 It started as a single question: what would Trino look like without the JVM?
 It got its answer in three phases.
@@ -154,12 +155,12 @@ Metastore:
 |---|---|
 | **TPC-H SF10, warm** | **2.3× faster** (geomean), faster on **all 22** |
 | **TPC-H SF10, peak memory** | **0.14×** on average — about a seventh — lower on all 22 |
-| **TPC-H SF30, cold** | **4.3× faster** at **0.20×** the memory, faster on all 22 |
-| **TPC-DS SF30, cold** | **6.1× faster** at **0.16×** the memory, faster on all 103 |
+| **TPC-H SF30, cold** | **4.6× faster** at **0.21×** the memory, faster on all 22 |
+| **TPC-DS SF30, cold** | **6.7× faster** at **0.14×** the memory, faster on all 103 |
 | **Idle cluster** | 0.07 GB vs Trino's 1.99 GB of committed heap |
 | **Footprint** | One self-contained binary. No JVM, no heap tuning, no GC pauses |
 
-![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](docs/public/perf/tpch-sf30-cold-2026-12-26.svg)
+![Arneb vs Trino, TPC-H SF30 cold: latency and peak memory per query](docs/public/perf/tpch-sf30-cold-2026-12-31.svg)
 
 Per-query numbers, both protocols, the benchmark method and what is *not*
 claimed are on the [Performance](https://arneb.io/guide/performance) page.
@@ -214,19 +215,22 @@ database in one statement*.
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
   It also reads MariaDB, StarRocks and Doris.
 - **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
-  with filter and aggregate pushdown.
+  with filter, aggregate and TopN pushdown.
 - **A read-only SQL Server connector** with Trino's type mapping, filter pushdown,
   parallel key-range reads and, where the database allows it, snapshot isolation.
 - **A read-only Kafka connector**: each topic is a table, read up to where it
-  ends when the query is planned.
+  ends when the query is planned. With a schema registry, the fields of Avro and
+  Protobuf messages are columns.
 - **A read-only MongoDB connector**: columns come from a sample of the documents,
   and a value that does not fit its column is an error, never a silent NULL.
+- **A read-only Elasticsearch and OpenSearch connector** that reads indices in
+  parallel slices, with filter, aggregate and TopN pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
-  table redirection or in an Iceberg REST catalog, which also takes `INSERT`,
-  `CREATE TABLE` and `DROP TABLE` when turned on; earlier snapshots with
-  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; read-only Delta Lake tables; S3,
-  GCS and Azure through one storage layer.
+  table redirection or in an Iceberg REST catalog. Both take `INSERT` when turned
+  on, and a REST catalog also `CREATE TABLE` and `DROP TABLE`; earlier snapshots with
+  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; read-only Delta Lake and copy-on-write Hudi
+  tables; S3, GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 
@@ -392,7 +396,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT count(*) FROM datalake.tpch.nation"
                                        arneb-engine  <---------------  arneb serve
                    parse → plan → optimize → execute (Arrow streams)       |
                                              |                     coordinator ⇄ workers
-                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse · SQL Server · Kafka · MongoDB   (Arrow Flight)
+                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · Hudi · PostgreSQL · MySQL · ClickHouse · SQL Server · Kafka · MongoDB · Elasticsearch   (Arrow Flight)
 ```
 
 ```
@@ -410,6 +414,7 @@ crates/
 ├── hive-metastore/  Thrift bindings for HMS 4.x                           Phase 2–3
 ├── iceberg/         Iceberg (HMS or REST catalog; writes with REST)       Phase 3
 ├── delta/           Read-only Delta Lake tables, by path or in HMS        Phase 3
+├── hudi/            Read-only Hudi copy-on-write tables, by path           Phase 3
 ├── rdbms/           Remote-SQL connector framework                        Phase 3
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
 ├── mysql/           Read-only MySQL catalogs                              Phase 3
@@ -417,6 +422,7 @@ crates/
 ├── sqlserver/       Read-only SQL Server catalogs                         Phase 3
 ├── kafka/           Read-only Kafka catalogs (topics as tables)           Phase 3
 ├── mongodb/         Read-only MongoDB catalogs (collections as tables)    Phase 3
+├── elasticsearch/   Read-only Elasticsearch and OpenSearch catalogs       Phase 3
 ├── state/           Query history, runtime catalogs and settings          Phase 3
 ├── engine/          The one query pipeline every entry point shares       Phase 3 (v0.3)
 ├── arneb/           The embedding crate: no network listeners             Phase 3 (v0.3)
@@ -427,14 +433,14 @@ More in [Architecture](https://arneb.io/architecture/overview).
 
 ## Releases
 
-The latest release is **v0.3.9** <!-- x-release-please-version --> — see the
+The latest release is **v0.3.10** <!-- x-release-please-version --> — see the
 [release notes](https://github.com/formosa-ventures/arneb/releases/latest) and
 [`CHANGELOG.md`](CHANGELOG.md). Each release carries prebuilt `arneb`
 binaries for macOS and Linux on x86_64 and arm64, with SHA-256 checksums
 ([Install](https://arneb.io/guide/install)). To build one from its tag:
 
 ```bash
-git clone --branch v0.3.9 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
+git clone --branch v0.3.10 https://github.com/formosa-ventures/arneb.git  # x-release-please-version
 cd arneb && cargo build --release
 ```
 

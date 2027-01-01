@@ -135,6 +135,15 @@ fn start_statement(
     (statement, switch)
 }
 
+/// The connection's `max_recursion_depth`.
+fn recursion_depth<C: ClientInfo>(client: &C) -> crate::recursion_depth::SessionDepth {
+    client
+        .session_extensions()
+        .get::<crate::recursion_depth::SessionDepth>()
+        .map(|depth| *depth)
+        .unwrap_or_default()
+}
+
 /// The query tags `client` has `SET`.
 fn session_tags<C: ClientInfo>(client: &C) -> crate::client_tags::SessionTags {
     client
@@ -196,6 +205,12 @@ impl ConnectionHandler {
         use crate::client_tags::{Command, SessionTags};
         if crate::timeout::is_reset_all(sql) {
             client.session_extensions().insert(SessionTags::default());
+            client
+                .session_extensions()
+                .insert(crate::recursion_depth::SessionDepth::default());
+        }
+        if let Some(response) = self.recursion_depth_command(client, sql, format) {
+            return Some(response);
         }
         let command = match crate::client_tags::parse(sql) {
             None => return self.timeout_command(client, sql, format),
@@ -215,6 +230,30 @@ impl ConnectionHandler {
             }
         };
         Some(metadata_to_response(response, format))
+    }
+
+    /// Handle `SET` / `SHOW` / `RESET max_recursion_depth`. An invalid value
+    /// is `ERROR 22023`.
+    fn recursion_depth_command<C: ClientInfo>(
+        &self,
+        client: &C,
+        sql: &str,
+        format: &Format,
+    ) -> Option<PgWireResult<Response>> {
+        use crate::recursion_depth::{parse, Command, SessionDepth};
+        let response = match parse(sql)? {
+            Err(message) => return Some(Err(invalid_parameter(message))),
+            Ok(Command::Show) => recursion_depth(client).show(),
+            Ok(Command::Set(depth, tag)) => {
+                client.session_extensions().insert(SessionDepth(depth));
+                Ok(crate::metadata::MetadataResponse::Command(tag.to_owned()))
+            }
+        };
+        Some(
+            response
+                .map_err(invalid_operation)
+                .and_then(|resp| metadata_to_response(resp, format)),
+        )
     }
 
     /// Handle `SET` / `SHOW` / `RESET statement_timeout`, and reset it on
@@ -432,6 +471,7 @@ impl ConnectionHandler {
         let session = arneb_engine::Session::new(user)
             .with_catalog(catalog)
             .with_schema(schema)
+            .with_max_recursion_depth(recursion_depth(client).0)
             .with_read_only(
                 client
                     .session_extensions()
@@ -700,6 +740,23 @@ impl ConnectionHandler {
             None => {}
         }
 
+        match crate::recursion_depth::parse(sql) {
+            Some(Ok(crate::recursion_depth::Command::Show)) => {
+                return Some(recursion_depth(client).show().map_err(invalid_operation))
+            }
+            // As above.
+            Some(command) => {
+                let tag = match command {
+                    Ok(crate::recursion_depth::Command::Set(_, tag)) => tag,
+                    _ => "SET",
+                };
+                return Some(Ok(crate::metadata::MetadataResponse::Command(
+                    tag.to_owned(),
+                )));
+            }
+            None => {}
+        }
+
         match crate::timeout::parse(sql) {
             Some(Ok(command)) => {
                 return Some(match command.tag() {
@@ -951,9 +1008,14 @@ fn param_literal(
             }
         });
     }
-    let Some(value) = get!(String, &Type::TEXT) else {
+    // Not `portal.parameter::<String>`: it reads the text as the inside of a SQL
+    // literal and turns `''` into `'`.
+    let Some(raw) = portal.parameters[i].as_deref() else {
         return Ok(None);
     };
+    let value = std::str::from_utf8(raw)
+        .map_err(|e| parameter_error("22021", format!("parameter ${}: {e}", i + 1)))?
+        .to_owned();
 
     let text = value.trim();
 
@@ -3143,7 +3205,7 @@ mod tests {
                 "window frame",
             ),
             (
-                "SELECT percent_rank() OVER (ORDER BY id) FROM w",
+                "SELECT max_by(v, id) OVER (ORDER BY id) FROM w",
                 "not supported",
             ),
             ("SELECT id FROM w WHERE row_number() OVER () > 1", "window"),

@@ -107,16 +107,8 @@ async fn refused_writes_leave_the_table_alone() {
 }
 
 #[tokio::test]
-async fn a_recursive_query_does_not_read_a_table_of_its_name() {
+async fn recursive_does_not_change_other_with_queries() {
     let conn = connection().await;
-    let error = conn
-        .sql("WITH RECURSIVE t AS (SELECT 7 AS x UNION ALL SELECT x + 1 FROM t WHERE x < 9) SELECT * FROM t")
-        .await
-        .map(|_| ())
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("WITH RECURSIVE"), "{error}");
-
     // The keyword alone changes nothing.
     assert_eq!(
         rows(

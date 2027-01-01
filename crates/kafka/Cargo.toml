@@ -23,6 +23,9 @@ bytes.workspace = true
 futures.workspace = true
 # The encoding of Kafka's messages and record batches; the client is ours.
 kafka-protocol = "0.19"
+# Compiles the Protobuf schemas of the registry, and decodes with them.
+prost-reflect = { version = "0.16", default-features = false }
+protox = { version = "0.10", default-features = false }
 # For the schema registry.
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
 rustls.workspace = true
@@ -34,6 +37,8 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+# Writes Protobuf messages for the tests.
+prost = "0.14"
 # A schema registry that fails in the ways a test asks for.
 axum.workspace = true
 # Writes the messages that the tests decode with our own reader.

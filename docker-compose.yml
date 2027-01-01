@@ -21,8 +21,17 @@
 #   docker compose run --rm sqlserver-tpch-seed # TPC-H dimensions into sqlserver.tpch_mixed
 #   docker compose up -d kafka              # Kafka for the kafka connector
 #   docker compose up -d mongodb            # MongoDB for the mongodb connector
-#   docker compose down                     # tear down (keeps seeded data)
-#   docker compose down -v                  # tear down AND delete seeded data
+#   docker compose up -d elasticsearch opensearch # for the elasticsearch connector
+#   docker compose --profile '*' down       # tear down (keeps seeded data)
+#   docker compose --profile '*' down -v    # tear down AND delete seeded data
+#
+# A plain `up` starts only what the Hive environment needs. Every other server
+# has a profile with its own name, so it starts when it is named, as above;
+# --profile is not needed for that. List the profile of each seed service that
+# depends on the server too, or the seed cannot start it. A plain `down` or
+# `stop` leaves servers with a profile running.
+#
+# scripts/test-connector.sh starts a server for a connector's live tests only.
 #
 # Seeded data lives in two named volumes so that `down` / container recreate
 # never loses it: `s3-data` (RustFS objects) and `hms-db` (HMS embedded Derby).
@@ -316,6 +325,9 @@ services:
       interval: 5s
       timeout: 5s
       retries: 12
+    profiles:
+      - postgres
+      - pg-tpch-seed
 
   # TPC-H dimension tables in MySQL (mysql.tpch_mixed) for the mixed layout
   # with MySQL in place of PostgreSQL. Run the Hive seed at the same TPCH_SF /
@@ -362,6 +374,9 @@ services:
       timeout: 5s
       retries: 24
       start_period: 30s
+    profiles:
+      - mysql
+      - mysql-tpch-seed
 
   # MariaDB, StarRocks and Doris: servers Arneb's `mysql` catalog reads too
   # (crates/mysql/tests/compat.rs). MariaDB loads docker/mariadb/init once,
@@ -386,6 +401,8 @@ services:
       timeout: 5s
       retries: 24
       start_period: 30s
+    profiles:
+      - mariadb
 
   # Opt-in, because the images are about 3 GB each. Nothing is kept in a
   # volume; the seed service creates the fixture, and tries again until
@@ -468,6 +485,9 @@ services:
       timeout: 5s
       retries: 24
       start_period: 30s
+    profiles:
+      - clickhouse
+      - clickhouse-tpch-seed
 
   # TPC-H dimension tables in SQL Server (sqlserver.tpch_mixed) for the mixed
   # layout with SQL Server in place of PostgreSQL. Run the Hive seed at the
@@ -517,6 +537,9 @@ services:
       timeout: 5s
       retries: 36
       start_period: 60s
+    profiles:
+      - sqlserver
+      - sqlserver-tpch-seed
 
   # Kafka for Arneb's `kafka` catalog (crates/kafka): one node, no volume.
   # Plaintext on 9094, SASL on 9095 and SASL with TLS on 9096; see
@@ -543,6 +566,9 @@ services:
       timeout: 3s
       retries: 40
       start_period: 30s
+    profiles:
+      - kafka
+      - schema-registry
 
   # Schema registry for the Avro topics of the `kafka` connector and its live
   # tests. Keeps the schemas in a topic of the `kafka` service, so they go when
@@ -566,11 +592,12 @@ services:
       timeout: 3s
       retries: 40
       start_period: 30s
+    profiles:
+      - schema-registry
 
   # MongoDB for Arneb's `mongodb` catalog (crates/mongodb). It starts empty and
   # keeps nothing: the connector's live tests write the collections they read.
   # DEV ONLY: the password is public.
-  # Opt-in, by name or with `--profile mongodb`.
   mongodb:
     image: mongo:8.0
     profiles:
@@ -588,6 +615,46 @@ services:
       timeout: 10s
       retries: 24
       start_period: 30s
+
+  # Elasticsearch and OpenSearch for Arneb's `elasticsearch` and `opensearch`
+  # catalogs (crates/elasticsearch). They start empty and keep nothing: the
+  # connector's live tests write the indices they read. Only started by name.
+  # DEV ONLY: OpenSearch runs without its security plugin.
+  elasticsearch:
+    image: elasticsearch:9.2.3
+    environment:
+      discovery.type: single-node
+      ELASTIC_PASSWORD: arneb-dev
+      xpack.security.http.ssl.enabled: "false"
+      ES_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "127.0.0.1:${ELASTICSEARCH_HOST_PORT:-9200}:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf -u elastic:arneb-dev 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow'"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 30s
+    profiles:
+      - elasticsearch
+
+  opensearch:
+    image: opensearchproject/opensearch:3.4.0
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: -Xms512m -Xmx512m
+    ports:
+      - "127.0.0.1:${OPENSEARCH_HOST_PORT:-9201}:9200"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow'"]
+      interval: 5s
+      timeout: 10s
+      retries: 24
+      start_period: 30s
+    profiles:
+      - opensearch
 
   # Keycloak for the MCP OAuth Tier 2 test (scripts/mcp-oauth-smoke.sh). Opt-in:
   # `docker compose --profile oauth up -d keycloak`. DEV ONLY: the admin login

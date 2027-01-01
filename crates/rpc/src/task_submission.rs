@@ -5,6 +5,7 @@
 //! [`crate::task_descriptor`] and [`crate::dynamic_filter`].
 
 use arrow_flight::Action;
+use prost::Message;
 
 use crate::dynamic_filter::{NotifyDynamicFilterRequest, ReportDynamicFilterRequest};
 use crate::security::{cluster_security, ClusterSecurity, FlightClient};
@@ -46,17 +47,33 @@ pub async fn submit_task_with(
     descriptor: &TaskDescriptor,
     security: &ClusterSecurity,
 ) -> Result<(), String> {
-    let mut client = connect(worker_address, security).await?;
     let action = Action {
         r#type: "submit_task".to_string(),
         body: descriptor.encode().into(),
     };
+
+    check_task_size(&action, crate::MAX_FLIGHT_MESSAGE_BYTES)?;
+
+    let mut client = connect(worker_address, security).await?;
     let stream = client
         .do_action(action)
         .await
         .map_err(|e| format!("submit_task RPC failed: {e}"))?
         .into_inner();
     drain_ack(stream, "submit_task").await
+}
+
+// Include the protobuf envelope and the JSON escaping of the entire fragment.
+fn check_task_size(action: &Action, limit: usize) -> Result<(), String> {
+    let bytes = action.encoded_len();
+
+    if bytes > limit {
+        return Err(format!(
+            "encoded task is {bytes} bytes, exceeding the Flight message limit of {limit} bytes"
+        ));
+    }
+
+    Ok(())
 }
 
 /// Worker → coord: report one partition's partial dynamic filter Domain.
@@ -203,4 +220,25 @@ async fn query_action(
         .map_err(|e| format!("{kind} RPC failed: {e}"))?
         .into_inner();
     drain_ack(stream, kind).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn task_size_includes_the_action_envelope() {
+        let action = Action {
+            r#type: "submit_task".into(),
+            body: vec![0; 1024].into(),
+        };
+
+        let bytes = action.encode_to_vec().len();
+
+        check_task_size(&action, bytes).unwrap();
+        let error = check_task_size(&action, bytes - 1).unwrap_err();
+
+        assert!(error.contains(&format!("{bytes} bytes")));
+        assert!(error.contains(&format!("{} bytes", bytes - 1)));
+    }
 }

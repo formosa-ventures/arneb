@@ -18,18 +18,20 @@
 //! passes) should use [`Span::empty()`].
 
 pub mod ast;
+mod bare_values;
 mod clauses;
 mod convert;
 mod nesting;
+mod recursion;
 mod table_version;
 
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use arneb_common::error::ParseError;
 use arneb_common::stack::with_parser_stack;
-use arneb_common::types::TableReference;
+use arneb_common::types::{DataType, TableReference};
 
 pub use ast::*;
 /// Re-export of sqlparser's [`Span`] and [`Location`] so downstream
@@ -56,6 +58,42 @@ pub fn parse(sql: &str) -> Result<Statement, ParseError> {
     })
 }
 
+/// Parse a list of columns with their types, `code VARCHAR, "unit price"
+/// DECIMAL(10,2)`, as `read_csv` takes it in its `types` option.
+///
+/// # Errors
+///
+/// Returns [`ParseError::InvalidSyntax`] for text that is no such list, a
+/// column given twice (names match ignoring case) or a precision or scale out
+/// of range, and [`ParseError::UnsupportedFeature`] for a type Arneb does not
+/// have or a `VARCHAR` with a length, which would not be applied.
+pub fn parse_column_types(text: &str) -> Result<Vec<(String, DataType)>, ParseError> {
+    with_tokens(text, |tokens: Vec<TokenWithSpan>| {
+        let mut parser = Parser::new(&GenericDialect {})
+            .with_recursion_limit(nesting::PARSER_RECURSION)
+            .with_tokens_with_locations(tokens);
+        let mut columns: Vec<(String, DataType)> = Vec::new();
+        loop {
+            let name = parser.parse_identifier().map_err(syntax_error)?.value;
+            let data_type = parser.parse_data_type().map_err(syntax_error)?;
+            if columns
+                .iter()
+                .any(|(other, _)| other.to_lowercase() == name.to_lowercase())
+            {
+                return Err(ParseError::InvalidSyntax(format!(
+                    "column {name} is given twice"
+                )));
+            }
+            columns.push((name, convert::convert_column_type(data_type)?));
+            if !parser.consume_token(&Token::Comma) {
+                break;
+            }
+        }
+        parser.expect_token(&Token::EOF).map_err(syntax_error)?;
+        Ok(columns)
+    })
+}
+
 fn with_tokens<T>(
     sql: &str,
     consume: impl FnOnce(Vec<TokenWithSpan>) -> Result<T, ParseError>,
@@ -78,10 +116,19 @@ fn syntax_error(e: ParserError) -> ParseError {
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement, ParseError> {
     let (tokens, versions) = table_version::take(tokens).map_err(syntax_error)?;
-    let statements = Parser::new(&GenericDialect {})
-        .with_recursion_limit(nesting::PARSER_RECURSION)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
+    let parse = |tokens| {
+        Parser::new(&GenericDialect {})
+            .with_recursion_limit(nesting::PARSER_RECURSION)
+            .with_tokens_with_locations(tokens)
+            .parse_statements()
+    };
+    // Only text that does not parse as it is: `values` can also be a name.
+    let bare = bare_values::may_have(&tokens).then(|| tokens.clone());
+    let statements = parse(tokens)
+        .or_else(|error| match bare.and_then(bare_values::with_parentheses) {
+            Some(tokens) => parse(tokens),
+            None => Err(error),
+        })
         .map_err(syntax_error)?;
 
     if statements.is_empty() {
@@ -347,13 +394,42 @@ fn byte_offset(sql: &str, line_starts: &[usize], at: Location) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arneb_common::types::{DataType, ScalarValue};
+    use arneb_common::types::ScalarValue;
 
     /// Helper to extract the SelectBody from a query (panics if it's a set operation).
     fn select_body(query: &Query) -> &SelectBody {
         match &query.body {
             QueryBody::Select(body) => body,
             other => panic!("expected Select body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn column_types_are_a_list_of_names_and_types() {
+        let decimal = |precision, scale| DataType::Decimal128 { precision, scale };
+        assert_eq!(
+            parse_column_types("code VARCHAR, \"Unit Price\" decimal(10, 2),d NUMERIC(38)")
+                .unwrap(),
+            [
+                ("code".to_string(), DataType::Utf8),
+                ("Unit Price".to_string(), decimal(10, 2)),
+                ("d".to_string(), decimal(38, 0)),
+            ]
+        );
+        for text in [
+            "",
+            "a",
+            "a INT,",
+            "a INT b INT",
+            "a INT DEFAULT 1",
+            "a INT, A INT",
+            "a VARCHAR(5)",
+            "a DECIMAL(257, 2)",
+            "a DECIMAL(5, 6)",
+            "a DECIMAL(5, -1)",
+            "a nosuchtype",
+        ] {
+            assert!(parse_column_types(text).is_err(), "{text}");
         }
     }
 

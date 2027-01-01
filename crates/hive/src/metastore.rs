@@ -32,7 +32,7 @@ pub struct HiveTableMeta {
     /// `org.apache.hadoop.hive.ql.io.orc.OrcSerde`).
     pub serde_lib: String,
     /// Partition key columns (`PARTITIONED BY`), in declaration order.
-    /// The partitions themselves (values and locations) are fetched
+    /// The partition values, locations and optional formats are fetched
     /// separately with [`Metastore::get_partitions`].
     pub partition_columns: Vec<ColumnInfo>,
     /// Approximate row count, parsed from `Table.parameters["numRows"]`
@@ -78,12 +78,27 @@ pub trait Metastore: fmt::Debug + Send + Sync {
     /// Fetch a table including its stored database and table names.
     async fn get_table(&self, db: &str, table: &str) -> Result<HiveTableMeta, ConnectorError>;
 
-    /// Fetch registered partition values and locations.
+    /// Fetch registered partition values, locations and optional formats.
     async fn get_partitions(
         &self,
         db: &str,
         table: &str,
     ) -> Result<Vec<HivePartition>, ConnectorError>;
+
+    /// Visit registered partitions in metastore order. Stop on the first
+    /// error. Paged metastores can release each page before fetching more.
+    async fn visit_partitions(
+        &self,
+        db: &str,
+        table: &str,
+        visit: &mut (dyn FnMut(HivePartition) -> Result<(), ConnectorError> + Send),
+    ) -> Result<(), ConnectorError> {
+        for partition in self.get_partitions(db, table).await? {
+            visit(partition)?;
+        }
+
+        Ok(())
+    }
 
     /// Fetch optional planner statistics.
     async fn get_table_column_stats(

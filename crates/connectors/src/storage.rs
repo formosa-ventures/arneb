@@ -16,6 +16,9 @@ use object_store::ObjectStore;
 
 use arneb_common::error::ConnectorError;
 
+use crate::read_limit::limited;
+pub use crate::read_limit::storage_max_reads;
+
 /// Default for [`storage_io_threads`]: off. On 2-CPU SF30 nodes a
 /// separate runtime made the execution runtime stall about five times as
 /// often, with 1, 2 or 4 threads alike (#549's review), so S3 requests run
@@ -490,7 +493,7 @@ impl StorageRegistry {
     pub fn new() -> Self {
         Self {
             stores: RwLock::new(HashMap::new()),
-            local: Arc::new(LocalFileSystem::new()),
+            local: limited(Arc::new(LocalFileSystem::new()), true),
             config: CloudStorageConfig::default(),
         }
     }
@@ -502,7 +505,7 @@ impl StorageRegistry {
     pub fn with_config(config: CloudStorageConfig) -> Self {
         Self {
             stores: RwLock::new(HashMap::new()),
-            local: Arc::new(LocalFileSystem::new()),
+            local: limited(Arc::new(LocalFileSystem::new()), true),
             config,
         }
     }
@@ -596,7 +599,7 @@ impl StorageRegistry {
             ))
         })?;
 
-        Ok(Arc::new(store))
+        Ok(limited(Arc::new(store), false))
     }
 }
 

@@ -219,15 +219,16 @@ database in one statement*.
 - **A read-only SQL Server connector** with Trino's type mapping, filter pushdown,
   parallel key-range reads and, where the database allows it, snapshot isolation.
 - **A read-only Kafka connector**: each topic is a table, read up to where it
-  ends when the query is planned.
+  ends when the query is planned. With a schema registry, the fields of Avro and
+  Protobuf messages are columns.
 - **A read-only MongoDB connector**: columns come from a sample of the documents,
   and a value that does not fit its column is an error, never a silent NULL.
 - **A read-only Elasticsearch and OpenSearch connector** that reads indices in
   parallel slices, with filter, aggregate and TopN pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
   partitioned tables, and Apache Iceberg tables in the same metastore through
-  table redirection or in an Iceberg REST catalog, which also takes `INSERT`,
-  `CREATE TABLE` and `DROP TABLE` when turned on; earlier snapshots with
+  table redirection or in an Iceberg REST catalog. Both take `INSERT` when turned
+  on, and a REST catalog also `CREATE TABLE` and `DROP TABLE`; earlier snapshots with
   `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; read-only Delta Lake tables; S3,
   GCS and Azure through one storage layer.
 

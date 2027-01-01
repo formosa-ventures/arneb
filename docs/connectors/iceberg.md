@@ -407,10 +407,11 @@ filters on a field do not skip files. See
 | Iceberg tables in a Hive Metastore (via a `hive` catalog) | ✅ |
 | Iceberg REST catalogs (via an `iceberg` catalog) | ✅ OAuth2 client credentials, bearer token or no authentication |
 | Format v1 and v2 metadata | ✅ |
-| Format v3 tables, read-only | ⚠️ Without [default values of columns](#format-v3) |
+| Format v3 tables, read-only | ✅ See [below](#format-v3) |
 | Current-snapshot reads, pinned per query (consistent across workers) | ✅ |
 | Parquet data files | ✅ |
 | Schema evolution resolved by field ID | ✅ |
+| Default values of columns (format v3, `initial-default`) | ✅ Rows written before the column was added have the default. Not for `list` and `map` columns, where the query fails with an error |
 | Row-group pruning and predicate pushdown inside files | ✅ (same Parquet scan as Hive tables) |
 | Table statistics for the planner (`total-records`, `total-files-size`) | ✅ |
 | File pruning from manifest column bounds / partition values, and manifest pruning from partition summaries | ✅ See [below](#file-pruning) |
@@ -496,12 +497,6 @@ manifest entry, is an error too.
 Arneb reads format v3 tables but does not write them. Columns of the types
 that are new in v3 and that Arneb does not know, such as `variant`, are hidden
 and a warning is logged.
-
-::: warning
-Default values of columns are not applied yet. If a column was added with a
-default (such as Trino's `ALTER TABLE t ADD COLUMN c integer DEFAULT 42`), rows
-written before that read as `NULL` instead of the default.
-:::
 
 ## Local Walkthrough
 

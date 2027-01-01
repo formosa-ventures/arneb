@@ -2,7 +2,8 @@
 //! in-memory object store.
 //!
 //! The table has `id long` (files may store it as `int`), `name string`
-//! (files call it `old_name`), `region long` and `note string`. Spec 0 does
+//! (files call it `old_name`), `region long`, `note string` and `level int`,
+//! which is 42 in files without it. Spec 0 does
 //! not partition; spec 1 partitions by `region`.
 
 use std::collections::HashMap;
@@ -322,7 +323,9 @@ impl Table {
                   {{"id": 1, "name": "id", "type": "long"}},
                   {{"id": 2, "name": "name", "type": "string"}},
                   {{"id": 3, "name": "region", "type": "long"}},
-                  {{"id": 4, "name": "note", "type": "string"}}]}}],
+                  {{"id": 4, "name": "note", "type": "string"}},
+                  {{"id": 5, "name": "level", "required": true, "type": "int",
+                    "initial-default": 42}}]}}],
               "partition-specs": [
                 {{"spec-id": 0, "fields": [{{"name": "x", "transform": "void"}}]}},
                 {{"spec-id": 1, "fields": [{{"name": "region", "source-id": 3, "transform": "identity"}}]}}],
@@ -517,6 +520,37 @@ async fn equality_compares_nulls_renamed_and_missing_columns() {
             ];
             assert_eq!(rows(&files).await.len(), left, "field {id}, {null}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_column_the_file_does_not_have_is_its_default() {
+    let with_level = File {
+        bytes: Some(parquet(vec![
+            ("id", 1, longs([7, 8])),
+            ("level", 5, Arc::new(Int32Array::from(vec![1, 42]))),
+        ])),
+        ..data("b", 1, &[])
+    };
+    let level = |level: i32| ScanContext {
+        filters: vec![eq(4, ScalarValue::Int32(level))],
+        ..ScanContext::default().with_projection(vec![0, 4])
+    };
+    let files = [data("a", 1, &ABC), with_level];
+    let source = Table::new(&files).await.source(1).await.unwrap();
+    // The filters run again above the scan, so it may return more.
+    let all = scan_rows(&source, ScanContext::default().with_projection(vec![0, 4]));
+    assert_eq!(all.await, ["1|42", "2|42", "3|42", "7|1", "8|42"]);
+    let found = scan_rows(&source, level(42)).await;
+    for row in ["1|42", "2|42", "3|42", "8|42"] {
+        assert!(found.contains(&row.to_string()), "{row}: {found:?}");
+    }
+    // Equality deletes compare the default.
+    for (deleted, left) in [(42, 1), (1, 4)] {
+        let value: ArrayRef = Arc::new(Int32Array::from(vec![deleted]));
+        let delete = equality("e", 2, vec![("level", 5, value)]);
+        let files = [&files[..], &[delete]].concat();
+        assert_eq!(rows(&files).await.len(), left, "{deleted}");
     }
 }
 

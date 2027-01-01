@@ -17,6 +17,7 @@ use super::statements::{bind_placeholders, like_match, parse_control, ControlSta
 use super::types::{trino_type_of, OutputColumn, TrinoType};
 use crate::agent::explain::ScanEstimate;
 use crate::handler::{execute_query_capped, BatchSink, DistributedExecutor, RowCap};
+use crate::recursion_depth::MAX_RECURSION_DEPTH;
 
 /// The result of one statement, before paging.
 #[derive(Debug, Default)]
@@ -80,6 +81,21 @@ fn engine_session(session: &ClientSession) -> arneb_engine::Session {
         .with_catalog(session.catalog.clone())
         .with_schema(session.schema.clone())
         .with_read_only(session.read_only)
+}
+
+/// The session's `max_recursion_depth` property; `None` when it is not set.
+fn max_recursion_depth(session: &ClientSession) -> Result<Option<usize>, TrinoError> {
+    session
+        .properties
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case(MAX_RECURSION_DEPTH))
+        .map(|(_, value)| {
+            arneb_planner::parse_max_recursion_depth(value).map_err(|e| {
+                TrinoError::invalid_session_property(format!("{MAX_RECURSION_DEPTH}: {e}"))
+            })
+        })
+        .transpose()
 }
 
 fn filter_like(names: Vec<String>, like: &Option<String>) -> Vec<String> {
@@ -243,9 +259,10 @@ impl Engine {
                 metadata::build_virtual_catalogs(&root, &catalog, sql).await,
             ));
         }
+        let depth = max_recursion_depth(session)?;
         let catalogs = self
             .core
-            .session_catalogs(&engine_session(session))
+            .session_catalogs(&engine_session(session).with_max_recursion_depth(depth))
             .map_err(|e| TrinoError::from_arneb(&e, None))?;
         Ok(StatementScope {
             catalogs,
@@ -437,10 +454,12 @@ impl Engine {
                         Cell::Str(Some(value.clone())),
                         Cell::Str(Some(String::new())),
                         Cell::Str(Some("varchar".to_string())),
-                        Cell::Str(Some(
+                        Cell::Str(Some(if name.eq_ignore_ascii_case(MAX_RECURSION_DEPTH) {
+                            "Maximum number of steps of a recursive query".to_string()
+                        } else {
                             "Accepted by Arneb for client compatibility; not interpreted"
-                                .to_string(),
-                        )),
+                                .to_string()
+                        })),
                     ]);
                 }
                 Ok(QueryOutput::table(b))

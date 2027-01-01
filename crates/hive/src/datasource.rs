@@ -39,6 +39,7 @@ use arneb_connectors::storage::{StorageRegistry, StorageUri};
 use arneb_connectors::{ConnectorFactory, TableWriteProvider};
 use arneb_delta::DeltaTables;
 use arneb_execution::{ConstantColumns, DataSource, DynamicFilterDomain, ScanContext};
+use arneb_hudi::HudiTables;
 use arneb_iceberg::write_provider::IcebergWriteProvider;
 use arneb_planner::pushdown::ScanPath;
 use arneb_planner::PlanExpr;
@@ -793,6 +794,22 @@ fn column_info_to_arrow_schema(columns: &[ColumnInfo]) -> Arc<arrow::datatypes::
 // HiveConnectorFactory
 // ---------------------------------------------------------------------------
 
+/// The Delta and Hudi tables of a metastore, with what was read of them.
+#[derive(Debug, Clone)]
+pub(crate) struct LakeTables {
+    pub(crate) delta: Arc<DeltaTables>,
+    pub(crate) hudi: Arc<HudiTables>,
+}
+
+impl LakeTables {
+    pub(crate) fn new(storage: Arc<StorageRegistry>) -> Self {
+        Self {
+            delta: Arc::new(DeltaTables::new(storage.clone())),
+            hudi: Arc::new(HudiTables::new(storage)),
+        }
+    }
+}
+
 /// Connector factory for Hive tables.
 ///
 /// Creates [`HiveDataSource`] instances from the HMS `location` that
@@ -807,25 +824,25 @@ fn column_info_to_arrow_schema(columns: &[ColumnInfo]) -> Arc<arrow::datatypes::
 pub struct HiveConnectorFactory {
     /// Storage registry for resolving object stores.
     storage_registry: Arc<StorageRegistry>,
-    delta: Arc<DeltaTables>,
+    lake: LakeTables,
     writes: Option<Arc<dyn TableWriteProvider>>,
 }
 
 impl HiveConnectorFactory {
     /// Create a new Hive connector factory.
     pub fn new(storage_registry: Arc<StorageRegistry>) -> Self {
-        let delta = Arc::new(DeltaTables::new(storage_registry.clone()));
-        Self::with_delta_tables(storage_registry, delta)
+        let lake = LakeTables::new(storage_registry.clone());
+        Self::with_lake_tables(storage_registry, lake)
     }
 
-    /// [`Self::new`], with what `delta` has read already.
-    pub(crate) fn with_delta_tables(
+    /// [`Self::new`], with what `lake` has read already.
+    pub(crate) fn with_lake_tables(
         storage_registry: Arc<StorageRegistry>,
-        delta: Arc<DeltaTables>,
+        lake: LakeTables,
     ) -> Self {
         Self {
             storage_registry,
-            delta,
+            lake,
             writes: None,
         }
     }
@@ -923,8 +940,11 @@ impl ConnectorFactory for HiveConnectorFactory {
                 .await;
         }
 
-        // Likewise the planned version of a Delta table.
-        if let Some(source) = self.delta.data_source(properties).await {
+        // Likewise the planned version of a Delta or Hudi table.
+        if let Some(source) = self.lake.delta.data_source(properties).await {
+            return source;
+        }
+        if let Some(source) = self.lake.hudi.data_source(properties).await {
             return source;
         }
 
@@ -1541,6 +1561,43 @@ mod tests {
             rows += batches.unwrap().iter().map(|b| b.num_rows()).sum::<usize>();
         }
         assert_eq!(rows, 4);
+    }
+
+    /// Likewise a Hudi table, whose directory also has earlier versions of its
+    /// files.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn factory_reads_the_planned_hudi_commit() {
+        let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../hudi/tests/data/v9");
+        let storage = Arc::new(StorageRegistry::new());
+        let tables = HudiTables::new(storage.clone());
+        let name = ("db".to_string(), "t".to_string());
+        let path = data.join("maintained");
+        let provider = tables
+            .provider(path.to_str().unwrap(), name.clone())
+            .await
+            .unwrap();
+        assert_eq!(provider.canonical_name(), Some(name.clone()));
+
+        // As on a worker, which has only the plan.
+        let source = HiveConnectorFactory::new(storage)
+            .create_data_source(
+                &TableReference::table("t"),
+                &provider.schema(),
+                &provider.properties(),
+            )
+            .await
+            .unwrap();
+        let mut rows = 0;
+        for partition in 0..source.partition_count() {
+            let stream = source.scan(&ScanContext::default(), partition).await;
+            let batches = arneb_common::stream::collect_stream(stream.unwrap()).await;
+            rows += batches.unwrap().iter().map(|b| b.num_rows()).sum::<usize>();
+        }
+        assert_eq!(rows, 4);
+
+        let path = data.join("merge_on_read");
+        let refused = tables.provider(path.to_str().unwrap(), name).await;
+        assert!(refused.unwrap_err().to_string().contains("MERGE_ON_READ"));
     }
 
     #[tokio::test]

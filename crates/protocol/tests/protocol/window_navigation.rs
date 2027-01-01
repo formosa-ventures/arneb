@@ -1,5 +1,5 @@
-//! LAG, LEAD, FIRST_VALUE, LAST_VALUE and NTILE, with IGNORE NULLS and the
-//! frame of the whole partition, from SQL to result.
+//! LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE, NTILE, PERCENT_RANK and
+//! CUME_DIST, with IGNORE NULLS and the frame of the whole partition, from SQL to result.
 
 use arrow::array::Array;
 use arrow::util::display::array_value_to_string;
@@ -120,6 +120,54 @@ async fn ntile_puts_the_larger_buckets_first() {
     );
 }
 
+#[tokio::test]
+async fn nth_value_reads_the_frame() {
+    assert_eq!(
+        run(
+            "SELECT id, nth_value(id, 2) OVER (PARTITION BY p ORDER BY d), \
+             nth_value(v, 2) IGNORE NULLS OVER (PARTITION BY p ORDER BY id \
+               ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING), \
+             nth_value(id, d) OVER (PARTITION BY p), \
+             nth_value(id, NULL) OVER (ORDER BY id), \
+             nth_value(id, 0) OVER (ORDER BY id ROWS BETWEEN 9 PRECEDING AND 8 PRECEDING) \
+             FROM t ORDER BY id"
+        )
+        .await
+        .unwrap(),
+        table(&[
+            &["1", "NULL", "20", "1", "NULL", "NULL"],
+            &["2", "2", "5", "2", "NULL", "NULL"],
+            &["3", "2", "7", "2", "NULL", "NULL"],
+            &["4", "2", "NULL", "3", "NULL", "NULL"],
+            &["5", "2", "NULL", "4", "NULL", "NULL"],
+            &["6", "7", "4", "6", "NULL", "NULL"],
+            &["7", "7", "NULL", "6", "NULL", "NULL"],
+        ])
+    );
+}
+
+#[tokio::test]
+async fn percent_rank_and_cume_dist_count_ties_together() {
+    assert_eq!(
+        run(
+            "SELECT id, percent_rank() OVER (PARTITION BY p ORDER BY d), \
+             cume_dist() OVER (PARTITION BY p ORDER BY d), \
+             percent_rank() OVER (PARTITION BY id), cume_dist() OVER () FROM t ORDER BY id"
+        )
+        .await
+        .unwrap(),
+        table(&[
+            &["1", "0.0", "0.2", "0.0", "1.0"],
+            &["2", "0.25", "0.6", "0.0", "1.0"],
+            &["3", "0.25", "0.6", "0.0", "1.0"],
+            &["4", "0.75", "0.8", "0.0", "1.0"],
+            &["5", "1.0", "1.0", "0.0", "1.0"],
+            &["6", "0.0", "1.0", "0.0", "1.0"],
+            &["7", "0.0", "1.0", "0.0", "1.0"],
+        ])
+    );
+}
+
 /// Over a GROUP BY, inside an expression, and repeated in ORDER BY: the
 /// change against the previous group.
 #[tokio::test]
@@ -161,6 +209,24 @@ async fn invalid_calls_are_rejected() {
         ("lag(v, -1) OVER (ORDER BY id)", "must be at least 0"),
         ("lag(v, NULL) OVER (ORDER BY id)", "must not be NULL"),
         ("ntile(0) OVER (ORDER BY id)", "greater than 0"),
+        ("nth_value(v, 0) OVER (ORDER BY id)", "must be at least 1"),
+        ("nth_value(v, 1.5) OVER (ORDER BY id)", "must be an integer"),
+        (
+            "nth_value(v) OVER (ORDER BY id)",
+            "wrong number of arguments",
+        ),
+        (
+            "percent_rank(v) OVER (ORDER BY id)",
+            "wrong number of arguments",
+        ),
+        (
+            "cume_dist() IGNORE NULLS OVER (ORDER BY id)",
+            "does not take IGNORE NULLS",
+        ),
+        (
+            "percent_rank() OVER (ORDER BY id ROWS 2 PRECEDING)",
+            "does not take a frame clause",
+        ),
         ("ntile('a') OVER (ORDER BY id)", "must be an integer"),
         (
             "sum(v) IGNORE NULLS OVER (ORDER BY id)",
@@ -193,7 +259,13 @@ async fn wrong_argument_values_are_data_errors() {
     let (cm, cr) = setup();
     let pool: std::sync::Arc<dyn arneb_execution::memory_pool::MemoryPool> =
         std::sync::Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
-    for call in ["ntile(0)", "ntile(-1)", "lag(v, -1)", "lead(v, NULL)"] {
+    for call in [
+        "ntile(0)",
+        "ntile(-1)",
+        "lag(v, -1)",
+        "lead(v, NULL)",
+        "nth_value(v, 0)",
+    ] {
         let sql = format!("SELECT {call} OVER (ORDER BY id) FROM t");
         let result = arneb_protocol::__private::execute_query(&sql, &cm, &cr, None, &pool).await;
         let Err(ArnebError::Execution(ExecutionError::Data { kind, .. })) = result else {

@@ -12,7 +12,7 @@
 **Arneb is a SQL query engine written in Rust. It speaks Trino's SQL and
 runs the same engine at four sizes: inside your program, as a command on
 your laptop, as one server, or as a cluster that federates a data lake with
-PostgreSQL, MySQL, ClickHouse, SQL Server, Kafka, MongoDB and
+PostgreSQL, MySQL, ClickHouse, SQL Server, Oracle, Kafka, MongoDB and
 Elasticsearch.**
 
 It started as a single question: what would Trino look like without the JVM?
@@ -215,9 +215,11 @@ database in one statement*.
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
   It also reads MariaDB, StarRocks and Doris.
 - **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
-  with filter and aggregate pushdown.
+  with filter, aggregate and TopN pushdown.
 - **A read-only SQL Server connector** with Trino's type mapping, filter pushdown,
   parallel key-range reads and, where the database allows it, snapshot isolation.
+- **A read-only Oracle connector** on Oracle's own Rust driver, so no Oracle client
+  has to be installed, with filter pushdown and parallel key-range reads.
 - **A read-only Kafka connector**: each topic is a table, read up to where it
   ends when the query is planned. With a schema registry, the fields of Avro and
   Protobuf messages are columns.
@@ -229,8 +231,8 @@ database in one statement*.
   partitioned tables, and Apache Iceberg tables in the same metastore through
   table redirection or in an Iceberg REST catalog. Both take `INSERT` when turned
   on, and a REST catalog also `CREATE TABLE` and `DROP TABLE`; earlier snapshots with
-  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; read-only Delta Lake tables; S3,
-  GCS and Azure through one storage layer.
+  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; read-only Delta Lake and copy-on-write Hudi
+  tables; S3, GCS and Azure through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 
@@ -396,7 +398,7 @@ psql -h 127.0.0.1 -p 5432 -c "SELECT count(*) FROM datalake.tpch.nation"
                                        arneb-engine  <---------------  arneb serve
                    parse → plan → optimize → execute (Arrow streams)       |
                                              |                     coordinator ⇄ workers
-                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · PostgreSQL · MySQL · ClickHouse · SQL Server · Kafka · MongoDB · Elasticsearch   (Arrow Flight)
+                connectors: memory · files · S3/GCS/Azure · Hive/Iceberg · Delta · Hudi · PostgreSQL · MySQL · ClickHouse · SQL Server · Oracle · Kafka · MongoDB · Elasticsearch   (Arrow Flight)
 ```
 
 ```
@@ -414,11 +416,13 @@ crates/
 ├── hive-metastore/  Thrift bindings for HMS 4.x                           Phase 2–3
 ├── iceberg/         Iceberg (HMS or REST catalog; writes with REST)       Phase 3
 ├── delta/           Read-only Delta Lake tables, by path or in HMS        Phase 3
+├── hudi/            Read-only Hudi copy-on-write tables, by path or HMS    Phase 3
 ├── rdbms/           Remote-SQL connector framework                        Phase 3
 ├── postgresql/      Read-only PostgreSQL catalogs                         Phase 3
 ├── mysql/           Read-only MySQL catalogs                              Phase 3
 ├── clickhouse/      Read-only ClickHouse catalogs                         Phase 3
 ├── sqlserver/       Read-only SQL Server catalogs                         Phase 3
+├── oracle/          Read-only Oracle catalogs                             Phase 3
 ├── kafka/           Read-only Kafka catalogs (topics as tables)           Phase 3
 ├── mongodb/         Read-only MongoDB catalogs (collections as tables)    Phase 3
 ├── elasticsearch/   Read-only Elasticsearch and OpenSearch catalogs       Phase 3

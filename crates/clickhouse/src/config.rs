@@ -33,6 +33,9 @@ pub struct ClickhouseConfig {
     /// Whether aggregates ClickHouse computes exactly as Arneb does run
     /// there (default true).
     pub aggregation_pushdown_enabled: bool,
+    /// Whether `ORDER BY ... LIMIT` over one table is sorted in ClickHouse
+    /// when it can be (default true).
+    pub topn_pushdown_enabled: bool,
 }
 
 impl ClickhouseConfig {
@@ -47,6 +50,7 @@ impl ClickhouseConfig {
             pool_wait_timeout_secs: DEFAULT_POOL_WAIT_TIMEOUT_SECS,
             domain_compaction_threshold: arneb_rdbms::DEFAULT_DOMAIN_COMPACTION_THRESHOLD,
             aggregation_pushdown_enabled: true,
+            topn_pushdown_enabled: true,
         }
     }
 
@@ -117,6 +121,7 @@ impl fmt::Debug for ClickhouseConfig {
                 "aggregation_pushdown_enabled",
                 &self.aggregation_pushdown_enabled,
             )
+            .field("topn_pushdown_enabled", &self.topn_pushdown_enabled)
             .finish()
     }
 }

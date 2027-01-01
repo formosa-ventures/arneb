@@ -256,6 +256,7 @@ fn data_error_code(kind: DataErrorKind) -> (i64, &'static str) {
         DataErrorKind::DivisionByZero => (8, "DIVISION_BY_ZERO"),
         DataErrorKind::NotNullViolation => (16, "CONSTRAINT_VIOLATION"),
         DataErrorKind::InvalidFunctionArgument => (7, "INVALID_FUNCTION_ARGUMENT"),
+        DataErrorKind::RecursionLimit => (13, "NOT_SUPPORTED"),
         _ => (0, "GENERIC_USER_ERROR"),
     }
 }

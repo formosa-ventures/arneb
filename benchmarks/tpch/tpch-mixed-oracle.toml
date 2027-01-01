@@ -1,0 +1,40 @@
+# TPC-H mixed (federated) layout with Oracle in place of PostgreSQL:
+# dimensions in Oracle, facts in Hive.
+#
+# Prerequisites (same TPCH_SF / TPCH_DECIMAL for both seeds):
+#   docker compose up -d                         # RustFS + HMS + Trino
+#   docker compose up -d oracle
+#   docker compose run --rm tpch-seed            # facts (and dims) into hive.tpch
+#   docker compose run --rm oracle-tpch-seed     # dims into oracle.tpch_mixed
+#
+# Usage (standalone):
+#   cargo run --release --bin arneb -- serve --config benchmarks/tpch/tpch-mixed-oracle.toml
+#   python3 benchmarks/tpch/scripts/blast_radius_oracle.py --layout mixed-oracle \
+#       --arneb-host-run --runs 2
+#
+# The catalogs are named like the bundled Trino's (`hive`, `oracle`), so
+# benchmarks/tpch/queries-mixed-oracle runs unchanged on both engines.
+
+bind_address = "127.0.0.1"
+port = 5432
+
+[storage.s3]
+region = "us-east-1"
+endpoint = "http://localhost:9000"
+allow_http = true
+access_key_id = "s3admin"
+secret_access_key = "s3adminsecret"
+
+[[catalogs]]
+name = "hive"
+type = "hive"
+metastore_uri = "127.0.0.1:9083"
+default_schema = "tpch"
+
+[[catalogs]]
+name = "oracle"
+type = "oracle"
+connection_url = "oracle://127.0.0.1:1522/FREEPDB1"
+user = "arneb"
+password = "arneb"
+default_schema = "tpch_mixed"

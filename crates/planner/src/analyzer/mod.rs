@@ -689,7 +689,8 @@ pub(crate) fn function_return_type(
         | "PG_IS_OTHER_TEMP_SCHEMA"
         | "PG_COLLATION_IS_VISIBLE"
         | "__HAS_PRIVILEGE"
-        | "__IS_DISTINCT_FROM" => Some(DataType::Boolean),
+        | "__IS_DISTINCT_FROM"
+        | "__RECURSION_LIMIT" => Some(DataType::Boolean),
         "TO_REGTYPE" | "__REGCLASS_OID" => Some(DataType::Int64),
         "JSON_EXTRACT" | "__JSON_EXTRACT" | "JSON_PARSE" => Some(DataType::Json),
         "__JSON_TO_BIGINT" => Some(DataType::Int64),

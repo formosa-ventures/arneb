@@ -492,6 +492,9 @@ pub enum DataErrorKind {
     /// A function argument outside its domain, such as `NTILE(0)`. pgwire
     /// `22023`, Trino `INVALID_FUNCTION_ARGUMENT`.
     InvalidFunctionArgument,
+    /// A recursive query did not end within the allowed number of steps.
+    /// pgwire `54001`, Trino `NOT_SUPPORTED`.
+    RecursionLimit,
 }
 
 impl DataErrorKind {
@@ -546,6 +549,7 @@ impl DataErrorKind {
             Self::DivisionByZero => "22012",
             Self::NotNullViolation => "23502",
             Self::InvalidFunctionArgument => "22023",
+            Self::RecursionLimit => "54001",
         }
     }
 
@@ -559,6 +563,7 @@ impl DataErrorKind {
             Self::NanToInteger => "NaN cast to an integer",
             Self::NotNullViolation => "NULL in a NOT NULL column",
             Self::InvalidFunctionArgument => "invalid function argument",
+            Self::RecursionLimit => "recursion depth limit exceeded",
         }
     }
 
@@ -572,6 +577,7 @@ impl DataErrorKind {
             Self::NanToInteger => "nan-to-integer",
             Self::NotNullViolation => "not-null-violation",
             Self::InvalidFunctionArgument => "invalid-function-argument",
+            Self::RecursionLimit => "recursion-limit",
         }
     }
 
@@ -585,6 +591,7 @@ impl DataErrorKind {
             Self::NanToInteger,
             Self::NotNullViolation,
             Self::InvalidFunctionArgument,
+            Self::RecursionLimit,
         ]
         .into_iter()
         .find(|kind| kind.tag() == tag)

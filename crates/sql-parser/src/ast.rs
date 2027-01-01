@@ -184,8 +184,8 @@ pub struct CTEDefinition {
     pub column_aliases: Vec<String>,
     /// The CTE subquery.
     pub query: Box<Query>,
-    /// Whether it follows `WITH RECURSIVE`, so its name in its own query is
-    /// the CTE and not a table of that name.
+    /// Whether it follows `WITH RECURSIVE` and reads itself. Its query is
+    /// then `base UNION [ALL] step`, and `step` reads its name once.
     pub recursive: bool,
 }
 

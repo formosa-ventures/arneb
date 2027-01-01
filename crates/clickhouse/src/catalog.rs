@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use crate::client::HttpClient;
 use crate::config::ClickhouseConfig;
 use crate::dialect::quote_string;
+use crate::pushdown::write_topn_properties;
 use crate::source::ClickhouseConnectorFactory;
 use crate::types::map_type;
 
@@ -209,6 +210,8 @@ pub struct ClickhouseTable {
     columns: Vec<ColumnInfo>,
     remote: RemoteTable,
     row_count: Option<u64>,
+    /// Whether to offer the planner columns to sort by.
+    topn: bool,
 }
 
 impl TableProvider for ClickhouseTable {
@@ -226,6 +229,9 @@ impl TableProvider for ClickhouseTable {
         let mut props = HashMap::new();
         self.remote.write_properties(&mut props);
         SplitPlan::single().write_properties(&mut props);
+        if self.topn {
+            write_topn_properties(self.columns.len(), &mut props);
+        }
         props
     }
 
@@ -345,6 +351,7 @@ async fn load_table(
             columns: remote_columns,
         },
         row_count,
+        topn: state.config.topn_pushdown_enabled,
     })))
 }
 

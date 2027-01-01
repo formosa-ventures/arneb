@@ -21,6 +21,14 @@
 //! again (`DELETE ... WHERE` writes the rows that stay as a new file),
 //! grows the directory until it is closed or the database is reopened.
 //!
+//! **Small files.** Every `INSERT` adds a file, so a table filled a few rows
+//! at a time would come to have one file per statement. When the last
+//! [`SMALL_FILES`] files of a table are all small, the `INSERT` that added
+//! the last one also merges files of that run into one, in the same commit
+//! and keeping the order of the rows ([`files_to_merge`]). The merged files
+//! are then files no manifest names, as above. A merge that fails is logged
+//! and left out of the commit: the `INSERT` does not fail because of it.
+//!
 //! **Concurrency.** One read-write connection at a time, holding an
 //! exclusive lock on `lock`; or any number of read-only connections, each
 //! holding a shared lock. Opening fails at once, rather than waiting, when
@@ -39,6 +47,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -46,7 +55,9 @@ use arneb_catalog::{TableProvider, TableStatistics, ViewDefinition};
 use arneb_common::error::ConnectorError;
 use arneb_common::types::{ColumnInfo, TableReference};
 use arneb_connectors::relation_errors::{is_a_table, is_a_view, view_exists, view_not_found};
+use arrow::datatypes::SchemaRef;
 use arrow::record_batch::RecordBatch;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::WriterProperties;
@@ -72,6 +83,14 @@ const FORMAT_VERSION_WITHOUT_VIEWS: u32 = 1;
 /// array of their paths relative to the database): what `DELETE ... WHERE`
 /// read, checked when it commits.
 const FILES_PROPERTY: &str = "arneb.database.files";
+
+/// How many small files at the end of a table make an `INSERT` merge them.
+const SMALL_FILES: usize = 16;
+/// A file is small below both of these: a file of either size is worth
+/// reading on its own, and rewriting it again would cost more than it saves.
+const SMALL_FILE_BYTES: u64 = 8 << 20;
+/// As many rows as a row group of the files written here takes.
+const SMALL_FILE_ROWS: u64 = 1 << 20;
 
 /// `manifest.json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,12 +172,58 @@ impl TableEntry {
 }
 
 /// One Parquet file of a table.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 struct DataFile {
     /// Relative to the database directory, with `/` separators.
     path: String,
     rows: u64,
     bytes: u64,
+}
+
+impl DataFile {
+    fn is_small(&self) -> bool {
+        self.bytes < SMALL_FILE_BYTES && self.rows < SMALL_FILE_ROWS
+    }
+}
+
+/// Which files of a table, whose last file is new, to merge into one: a
+/// range of adjacent ones, or `None` while fewer than [`SMALL_FILES`] small
+/// files end it.
+///
+/// The range starts at the first file of that run with at most twice the
+/// rows of all files after it. So a file that holds most of the run's rows
+/// waits until enough rows follow it, and a row is rewritten a number of
+/// times that grows with the logarithm of the rows, not with the number of
+/// statements. It ends where the merged file would no longer be small, which
+/// bounds the work of one statement; the next `INSERT` takes the files after
+/// it.
+fn files_to_merge(files: &[DataFile]) -> Option<Range<usize>> {
+    let run = files.iter().rev().take_while(|f| f.is_small()).count();
+    if run < SMALL_FILES {
+        return None;
+    }
+    let mut start = None;
+    let mut after = 0;
+    for (i, file) in files.iter().enumerate().rev().take(run) {
+        if file.rows <= 2 * after {
+            start = Some(i);
+        }
+        after += file.rows;
+    }
+    // There is one: otherwise each file would have more than twice the rows
+    // of all after it, and the first more than a small file can have.
+    let start = start?;
+    let (mut rows, mut bytes) = (0, 0);
+    let count = files[start..]
+        .iter()
+        .take_while(|file| {
+            let room = rows < SMALL_FILE_ROWS && bytes < SMALL_FILE_BYTES;
+            rows += file.rows;
+            bytes += file.bytes;
+            room
+        })
+        .count();
+    Some(start..start + count)
 }
 
 /// An open database.
@@ -483,8 +548,43 @@ impl Database {
         if rows == 0 {
             return Ok(None);
         }
+        self.write_rows(manifest, dir, columns, batches.into_iter().map(Ok))
+            .map(Some)
+    }
+
+    /// Writes `batches`, which have the columns' Arrow schema, as a new data
+    /// file of the table in `dir`, and syncs it. On failure it leaves no
+    /// file.
+    fn write_rows(
+        &self,
+        manifest: &mut Manifest,
+        dir: &str,
+        columns: &[ColumnInfo],
+        batches: impl Iterator<Item = Result<RecordBatch, ConnectorError>>,
+    ) -> Result<DataFile, ConnectorError> {
         let relative = format!("{DATA}/{dir}/{}.parquet", manifest.take_id());
-        let path = self.dir.join(&relative);
+        let written = self.write_rows_to(&relative, columns, batches);
+        if written.is_err() {
+            self.discard(&relative);
+        }
+        written
+    }
+
+    /// Deletes the data file `relative`, which no manifest names. Best
+    /// effort: the next [`Self::sweep`] deletes it otherwise.
+    fn discard(&self, relative: &str) {
+        let _ = fs::remove_file(self.dir.join(relative));
+    }
+
+    /// [`Self::write_rows`] to the file `relative`, which a failure leaves
+    /// partly written.
+    fn write_rows_to(
+        &self,
+        relative: &str,
+        columns: &[ColumnInfo],
+        batches: impl Iterator<Item = Result<RecordBatch, ConnectorError>>,
+    ) -> Result<DataFile, ConnectorError> {
+        let path = self.dir.join(relative);
         let failed = |e: &dyn std::fmt::Display| {
             ConnectorError::WriteError(format!("writing {}: {e}", path.display()))
         };
@@ -505,8 +605,11 @@ impl Database {
         let schema = arneb_execution::column_info_to_arrow_schema(columns);
         let mut writer =
             ArrowWriter::try_new(file, schema, Some(properties)).map_err(|e| failed(&e))?;
-        for batch in &batches {
-            writer.write(batch).map_err(|e| failed(&e))?;
+        let mut rows = 0;
+        for batch in batches {
+            let batch = batch?;
+            rows += batch.num_rows() as u64;
+            writer.write(&batch).map_err(|e| failed(&e))?;
         }
         #[cfg(test)]
         if self
@@ -520,11 +623,53 @@ impl Database {
         file.sync_all().map_err(|e| failed(&e))?;
         sync_dir(parent);
         let bytes = fs::metadata(&path).map_err(|e| failed(&e))?.len();
-        Ok(Some(DataFile {
-            path: relative,
+        Ok(DataFile {
+            path: relative.to_string(),
             rows,
             bytes,
-        }))
+        })
+    }
+
+    /// Merges the small files at the end of `table`, if there are enough of
+    /// them, in `manifest`. On failure the table keeps its files.
+    fn merge_small_files(&self, manifest: &mut Manifest, table: &str) {
+        let Some(entry) = manifest.tables.get(table) else {
+            return;
+        };
+        let Some(range) = files_to_merge(&entry.files) else {
+            return;
+        };
+        let (dir, columns) = (entry.dir.clone(), entry.columns.clone());
+        let files = entry.files[range.clone()].to_vec();
+        let expected: u64 = files.iter().map(|f| f.rows).sum();
+        let schema = arneb_execution::column_info_to_arrow_schema(&columns);
+        let batches = files
+            .iter()
+            .flat_map(|file| read_rows(&self.dir.join(&file.path), &schema));
+        let merged = self
+            .write_rows(manifest, &dir, &columns, batches)
+            .and_then(|merged| {
+                if merged.rows == expected {
+                    return Ok(merged);
+                }
+                self.discard(&merged.path);
+                Err(ConnectorError::ReadError(format!(
+                    "the files have {} rows, the manifest says {expected}",
+                    merged.rows
+                )))
+            });
+        match merged {
+            Ok(merged) => {
+                let entry = manifest.tables.get_mut(table).expect("read above");
+                entry.files.splice(range, [merged]);
+            }
+            Err(error) => tracing::warn!(
+                database = %self.dir.display(),
+                table,
+                %error,
+                "could not merge the table's small files; it keeps them"
+            ),
+        }
     }
 
     /// A new table's entry, with a directory of its own.
@@ -645,6 +790,7 @@ impl Database {
                 .expect("checked above")
                 .files
                 .push(file);
+            db.merge_small_files(manifest, &table.table);
             Ok(rows)
         })
     }
@@ -759,6 +905,32 @@ fn conform(
                 .map_err(|e| ConnectorError::WriteError(format!("table {table}: {e}")))
         })
         .collect()
+}
+
+/// The rows of the data file `path`, which must have the types of `schema`.
+fn read_rows(
+    path: &Path,
+    schema: &SchemaRef,
+) -> Box<dyn Iterator<Item = Result<RecordBatch, ConnectorError>>> {
+    let shown = path.display().to_string();
+    let failed = move |e: String| ConnectorError::ReadError(format!("reading {shown}: {e}"));
+    let reader = File::open(path)
+        .map_err(|e| e.to_string())
+        .and_then(|file| {
+            ParquetRecordBatchReaderBuilder::try_new(file)
+                .and_then(|builder| builder.build())
+                .map_err(|e| e.to_string())
+        });
+    let reader = match reader {
+        Ok(reader) => reader,
+        Err(e) => return Box::new(std::iter::once(Err(failed(e)))),
+    };
+    let schema = Arc::clone(schema);
+    Box::new(reader.map(move |batch| {
+        batch
+            .and_then(|batch| RecordBatch::try_new(Arc::clone(&schema), batch.columns().to_vec()))
+            .map_err(|e| failed(e.to_string()))
+    }))
 }
 
 /// Writes `manifest` to [`MANIFEST_TMP`], syncs it and renames it over
@@ -877,7 +1049,9 @@ mod tests {
 
     use arneb_common::types::{ColumnInfo, DataType};
 
-    use super::Manifest;
+    use super::{
+        files_to_merge, DataFile, Manifest, SMALL_FILES, SMALL_FILE_BYTES, SMALL_FILE_ROWS,
+    };
     use crate::Connection;
 
     async fn count(conn: &Connection, table: &str) -> Option<i64> {
@@ -952,6 +1126,127 @@ mod tests {
             conn.sql("INSERT INTO t VALUES (3)").await.unwrap();
             assert_eq!(count(&conn, "t").await, Some(3));
         }
+    }
+
+    fn file(rows: u64, bytes: u64) -> DataFile {
+        DataFile {
+            path: String::new(),
+            rows,
+            bytes,
+        }
+    }
+
+    /// Inserts of `rows` each into an empty table, merging as `insert_into`
+    /// does: the files left, and how many rows were rewritten.
+    fn insert_all(rows: impl Iterator<Item = u64>) -> (Vec<DataFile>, u64) {
+        let mut files: Vec<DataFile> = Vec::new();
+        let mut rewritten = 0;
+        for rows in rows {
+            files.push(file(rows, rows * 8));
+            if let Some(range) = files_to_merge(&files) {
+                assert!(range.len() > 1, "{range:?}");
+                let rows = files[range.clone()].iter().map(|f| f.rows).sum();
+                rewritten += rows;
+                files.splice(range, [file(rows, rows * 8)]);
+            }
+        }
+        (files, rewritten)
+    }
+
+    #[test]
+    fn few_small_files_are_left_alone() {
+        assert_eq!(files_to_merge(&vec![file(1, 500); SMALL_FILES - 1]), None);
+        assert_eq!(
+            files_to_merge(&vec![file(1, 500); SMALL_FILES]),
+            Some(0..SMALL_FILES)
+        );
+        // A large file, by size or by rows, ends the run.
+        for large in [file(1, SMALL_FILE_BYTES), file(SMALL_FILE_ROWS, 500)] {
+            let mut files = vec![file(1, 500); SMALL_FILES + 5];
+            files[6] = large;
+            assert_eq!(files_to_merge(&files), None);
+            files.push(file(1, 500));
+            files.push(file(1, 500));
+            assert_eq!(files_to_merge(&files), Some(7..files.len()));
+        }
+    }
+
+    /// However large the inserts, the files stay few and a row is rewritten
+    /// few times.
+    #[test]
+    fn repeated_inserts_keep_few_files_and_rewrite_little() {
+        let growing = (0..20_000).map(|i| i % 97 + 1);
+        let shrinking = (0..21).rev().map(|i| (1 << i) - 1).filter(|n| *n > 0);
+        for inserts in [
+            vec![1; 100_000],
+            growing.collect(),
+            shrinking.cycle().take(2_000).collect::<Vec<u64>>(),
+            vec![SMALL_FILE_ROWS - 1; 100],
+        ] {
+            let total: u64 = inserts.iter().sum();
+            let (files, rewritten) = insert_all(inserts.into_iter());
+            assert_eq!(files.iter().map(|f| f.rows).sum::<u64>(), total);
+            let large = files.iter().filter(|f| !f.is_small()).count();
+            assert!(files.len() - large < SMALL_FILES * (large + 1), "{files:?}");
+            assert!(files.iter().all(|f| f.rows < 2 * SMALL_FILE_ROWS));
+            assert!(rewritten < total * 12, "{rewritten} of {total}");
+        }
+    }
+
+    /// A database from before files were merged: each insert merges up to a
+    /// file's worth, until the run is short.
+    #[test]
+    fn a_long_run_is_merged_in_steps() {
+        let mut files = vec![file(SMALL_FILE_ROWS / 4, 500); 1_000];
+        assert_eq!(files_to_merge(&files), Some(0..4));
+        let mut inserts = 0;
+        while let Some(range) = files_to_merge(&files) {
+            let rows = files[range.clone()].iter().map(|f| f.rows).sum();
+            files.splice(range, [file(rows, 500)]);
+            files.push(file(1, 500));
+            inserts += 1;
+        }
+        assert!(inserts < 400, "{inserts}");
+        assert!(files.len() < 300, "{}", files.len());
+    }
+
+    /// A file that cannot be read does not fail the insert that would have
+    /// merged it.
+    #[tokio::test]
+    async fn an_insert_survives_a_merge_that_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db");
+        let conn = Connection::open(&path).unwrap();
+        conn.sql("CREATE TABLE t (x INTEGER)").await.unwrap();
+        for i in 1..SMALL_FILES {
+            conn.sql(&format!("INSERT INTO t VALUES ({i})"))
+                .await
+                .unwrap();
+        }
+        let files = || {
+            let db = conn.inner.tables.db.as_ref().unwrap();
+            let files = db.state().tables["t"].files.clone();
+            files
+        };
+        let broken = path.join(&files()[3].path);
+        let good = std::fs::read(&broken).unwrap();
+        std::fs::write(&broken, b"not parquet").unwrap();
+        conn.sql("INSERT INTO t VALUES (100)").await.unwrap();
+        assert_eq!(files().len(), SMALL_FILES);
+        // The merge wrote the rows of the files before the damaged one; what
+        // it wrote is gone.
+        let on_disk = || {
+            let dir = broken.parent().unwrap();
+            std::fs::read_dir(dir).unwrap().count()
+        };
+        assert_eq!(on_disk(), SMALL_FILES);
+
+        std::fs::write(&broken, good).unwrap();
+        assert_eq!(count(&conn, "t").await, Some(SMALL_FILES as i64));
+        // The next one merges them.
+        conn.sql("INSERT INTO t VALUES (101)").await.unwrap();
+        assert_eq!(files().len(), 1);
+        assert_eq!(count(&conn, "t").await, Some(SMALL_FILES as i64 + 1));
     }
 
     /// The columns of `every_type` in `tests/fixtures/manifest-v1.json`:
@@ -1130,7 +1425,7 @@ mod tests {
     }
 
     /// A failure while the new data file is being written: the statement
-    /// fails, nothing is committed, and the partial file is swept.
+    /// fails, nothing is committed, and the partial file is deleted.
     #[tokio::test]
     async fn a_failure_writing_a_data_file_leaves_the_previous_state() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1156,11 +1451,11 @@ mod tests {
             assert_eq!(version(&conn), committed, "{statement}");
             assert_eq!(count(&conn, "t").await, Some(2), "{statement}");
             assert_eq!(count(&conn, "u").await, None, "{statement}");
+            assert_eq!(files_under(&path), files, "{statement}");
         }
-        assert!(files_under(&path).len() > files.len(), "partial files stay");
         drop(conn);
         let conn = Connection::open(&path).unwrap();
-        assert_eq!(files_under(&path), files, "and are swept");
+        assert_eq!(files_under(&path), files);
         assert_eq!(count(&conn, "t").await, Some(2));
     }
 

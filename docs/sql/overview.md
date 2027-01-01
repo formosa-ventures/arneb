@@ -109,12 +109,12 @@ SELECT count(*) FROM memory.default.big_orders;
 Arneb supports the following query features:
 
 - **Joins**: INNER, LEFT, RIGHT, FULL OUTER, CROSS, and semi-joins
-- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, `FILTER (WHERE ...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with ORDER BY, APPROX_DISTINCT, APPROX_PERCENTILE, MAX_BY, MIN_BY, ARBITRARY, COUNT_IF, LISTAGG, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
+- **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, `FILTER (WHERE ...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with DISTINCT and ORDER BY, APPROX_DISTINCT, APPROX_PERCENTILE, MAX_BY, MIN_BY, ARBITRARY, COUNT_IF, LISTAGG, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
 - **Subqueries**: Scalar, IN, and EXISTS subqueries
 - **Arrays**: `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, `UNNEST` in `FROM` (also of maps and arrays of structs) and in the SELECT list, `GENERATE_SUBSCRIPTS`, and array parameters and results over pgwire — see [Arrays](/sql/advanced#arrays)
-- **CTEs**: Common Table Expressions via `WITH` clauses
+- **CTEs**: Common Table Expressions via `WITH` clauses, also [recursive](/sql/advanced#recursive-queries) ones
 - **Set Operations**: UNION ALL, UNION, INTERSECT, EXCEPT, and `VALUES` lists
-- **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus `ROWS` frames (`6 PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`, ...) and the `WINDOW` clause — see [Window Functions](/sql/advanced#window-functions)
+- **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus `ROWS` frames (`6 PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`, ...) and the `WINDOW` clause — see [Window Functions](/sql/advanced#window-functions)
 - **Time travel**: `FROM orders FOR VERSION AS OF 123` and `FROM orders FOR TIMESTAMP AS OF TIMESTAMP '2026-12-01 09:00:00'` read an earlier state of an Iceberg table — see [Time Travel](/connectors/iceberg#time-travel)
 - **Reading files**: `read_parquet('data/*.parquet')`, `read_csv('x.csv', delim => ';')` and `FROM 'data/x.parquet'` query Parquet and CSV files on local disk or an object store without registering a table — see [Reading Files](/sql/files)
 - **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column), and `FETCH FIRST n ROWS ONLY`, which is `LIMIT n`
@@ -122,8 +122,7 @@ Arneb supports the following query features:
 A clause of another SQL dialect that Arneb does not run is an error
 (`0A000`), never ignored: `QUALIFY`, `TABLESAMPLE`, `SELECT TOP`,
 `SELECT * EXCEPT` / `EXCLUDE` / `REPLACE`, `LIMIT ... BY`, `LIMIT 5, 10`,
-`FETCH FIRST ... WITH TIES`, `FOR UPDATE`, `SELECT INTO`, a recursive
-`WITH RECURSIVE` query and others. Hints (`/*+ ... */`) are ignored.
+`FETCH FIRST ... WITH TIES`, `FOR UPDATE`, `SELECT INTO` and others. Hints (`/*+ ... */`) are ignored.
 
 `EXPLAIN` prints the plan as text. It takes `ANALYZE`, also as
 `EXPLAIN (ANALYZE)`, and `VERBOSE`, which changes nothing; other options,
@@ -193,7 +192,7 @@ evaluates it. [`TRY`](/sql/functions#try) turns any of these into `NULL`.
 | `22P02` | `INVALID_CAST_ARGUMENT` (9) | `CAST('abc' AS INTEGER)`, `int_col = 'abc'`, `sqrt('abc')`, and a numeric string too large for the type, `CAST('99999999999' AS INTEGER)` (see below) |
 | `22007` | `INVALID_CAST_ARGUMENT` (9) | `CAST('2024-13-45' AS DATE)`, `year('2024-13-45')` |
 | `22012` | `DIVISION_BY_ZERO` (8) | `x / 0`, `x % 0` on integers |
-| `22023` | `INVALID_FUNCTION_ARGUMENT` (7) | `NTILE(0)`, a negative or NULL `offset` of `LAG` / `LEAD` |
+| `22023` | `INVALID_FUNCTION_ARGUMENT` (7) | `NTILE(0)`, `NTH_VALUE(x, 0)`, a negative or NULL `offset` of `LAG` / `LEAD` |
 
 A string that is a number too large for the target type is `22P02` here,
 where PostgreSQL reports `22003`. The cast library gives the same error for a

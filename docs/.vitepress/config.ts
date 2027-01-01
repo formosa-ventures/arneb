@@ -106,10 +106,12 @@ export default defineConfig({
             { text: 'Hive', link: '/connectors/hive' },
             { text: 'Iceberg', link: '/connectors/iceberg' },
             { text: 'Delta Lake', link: '/connectors/delta' },
+            { text: 'Hudi', link: '/connectors/hudi' },
             { text: 'PostgreSQL', link: '/connectors/postgresql' },
             { text: 'MySQL', link: '/connectors/mysql' },
             { text: 'ClickHouse', link: '/connectors/clickhouse' },
             { text: 'SQL Server', link: '/connectors/sqlserver' },
+            { text: 'Oracle', link: '/connectors/oracle' },
             { text: 'Kafka', link: '/connectors/kafka' },
             { text: 'MongoDB', link: '/connectors/mongodb' },
             { text: 'Elasticsearch and OpenSearch', link: '/connectors/elasticsearch' }

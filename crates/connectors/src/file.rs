@@ -361,8 +361,8 @@ impl TableProvider for FileTable {
 // ---------------------------------------------------------------------------
 
 /// A table in a directory whose own metadata says which files it has, and so
-/// may have others for the next query: a Delta Lake table. A connector that
-/// reads such a format implements it, to be registered next to plain files
+/// may have others for the next query: a Delta Lake or Hudi table. A connector
+/// that reads such a format implements it, to be registered next to plain files
 /// ([`FileConnectorFactory::register_format_table`]).
 #[async_trait]
 pub trait FormatTable: Send + Sync + fmt::Debug {

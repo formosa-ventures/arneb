@@ -527,3 +527,10 @@ listed (#776, refs #638). For M3, the coordinator calls the workers of a query
 that lost a reader, to find the one that is gone (#784). Left for M1: the SF100
 spill smoke. Task-level retry (#248) and walking the production checklist on a
 real deployment are unchanged.
+
+**Status (2027-01-01, v0.3.11):** for M4, read-only connectors for Oracle (#810)
+and for copy-on-write Hudi tables (#798, #808), TopN pushdown to ClickHouse
+(#799), deletion vectors and default values of Iceberg v3 tables (#803, #807),
+and a fix for inserts lost next to Trino in tables without locks (#815). Left
+for M1: the SF100 spill smoke. Task-level retry (#248) and walking the
+production checklist on a real deployment are unchanged.

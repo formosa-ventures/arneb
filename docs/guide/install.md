@@ -214,7 +214,8 @@ earlier** ([#814](https://github.com/formosa-ventures/arneb/pull/814)):
   A database without registered files keeps its version. Upgrade every program
   that opens the directory, or copy the directory first if you may have to go back.
 - The name stays taken until `DROP TABLE`, which forgets the file and does not
-  delete it.
+  delete it. `arneb sql --db` and `arneb mcp --db` refuse another file that
+  would get the same name ([#817](https://github.com/formosa-ventures/arneb/pull/817)).
 
 **Results that earlier releases got wrong without an error:**
 

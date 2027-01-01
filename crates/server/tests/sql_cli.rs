@@ -364,6 +364,45 @@ fn db_keeps_files_registered() {
     assert!(orders.exists());
 }
 
+/// Another file whose name gives the same table is refused: it would take
+/// the kept one's place, and views over it would change their rows.
+#[test]
+fn db_refuses_another_file_for_a_kept_name() {
+    let dir = tempfile::tempdir().unwrap();
+    for (sub, row) in [("a", "1"), ("b", "5")] {
+        std::fs::create_dir(dir.path().join(sub)).unwrap();
+        std::fs::write(dir.path().join(sub).join("data.csv"), format!("x\n{row}\n")).unwrap();
+    }
+    let a = dir.path().join("a").join("data.csv");
+    let b = dir.path().join("b").join("data.csv");
+    let json = dir.path().join("b").join("data.json");
+    std::fs::write(&json, "{\"x\": 9}\n").unwrap();
+    let db = dir.path().join("db");
+    let run = |file: Option<&Path>, sql: &str| {
+        let mut args = vec!["--db", path(&db), "--format", "csv"];
+        args.extend(file.map(path));
+        arneb_sql(&args, Some(sql))
+    };
+    let view = "CREATE VIEW v AS SELECT sum(x) AS s FROM data;";
+    let out = run(Some(&a), view);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    for other in [&b, &json] {
+        let out = run(Some(other), "SELECT 1;");
+        assert!(!out.status.success());
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("DROP TABLE data"), "{stderr}");
+    }
+    // The same file, written another way, is no other file.
+    let same = dir.path().join("b").join("..").join("a").join("data.csv");
+    let out = run(Some(&same), "SELECT s FROM v;");
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout), "s\n1\n");
+    // Once dropped, the name is free for the other one.
+    assert!(run(None, "DROP TABLE data;").status.success());
+    let out = run(Some(&b), "SELECT s FROM v;");
+    assert_eq!(text(&out.stdout), "s\n5\n", "{}", text(&out.stderr));
+}
+
 #[test]
 fn stdin_runs_statements_and_meta_commands() {
     let dir = tempfile::tempdir().unwrap();

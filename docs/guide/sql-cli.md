@@ -80,7 +80,9 @@ manifest lists.
 - **Registered files stay where they are.** The database keeps their
   absolute paths, not their rows, so a query reads the file as it is then. A
   file that is gone fails only the queries that read it. `DROP TABLE` on
-  such a table forgets the file and does not delete it.
+  such a table forgets the file and does not delete it. Opening another file
+  that would be a table of the same name (`b/data.csv` after `a/data.csv`)
+  is refused until then.
 - **Not kept.** Settings, and tables of JSON files (`.json`, `.ndjson`,
   `.jsonl`), which are loaded into memory. To keep a JSON file as a table,
   use `CREATE TABLE ... AS SELECT * FROM read_json('...')`.

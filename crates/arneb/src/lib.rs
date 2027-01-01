@@ -251,6 +251,22 @@ impl Connection {
         self.inner.tables.db.as_ref().map(|db| db.dir())
     }
 
+    /// The path of the file the open database keeps registered as `name`,
+    /// when that is another file than `path`: registering `path` would put
+    /// it in place of that one. For the `arneb` commands, which name tables
+    /// after files. Not a stable API.
+    #[doc(hidden)]
+    pub fn kept_for_another_file(&self, name: &str, path: &str) -> Option<String> {
+        let kept = self.inner.tables.db.as_ref()?.file(name)?.path;
+        let leads_to = |path: &str| {
+            StorageUri::parse(path)
+                .and_then(StorageUri::follow_symlinks)
+                .map(|uri| (uri.cache_key(), uri.object_path()))
+                .ok()
+        };
+        (kept != path && leads_to(&kept) != leads_to(path)).then_some(kept)
+    }
+
     fn build(options: OpenOptions, db: Option<Arc<database::Database>>) -> Result<Self> {
         let storage = Arc::new(StorageRegistry::new());
         let roots = match &options.file_roots {

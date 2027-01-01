@@ -1050,6 +1050,13 @@ pub(crate) async fn register_file(conn: &arneb::Connection, path: &str) -> Resul
         std::fs::metadata(path).map_err(|e| format!("cannot open {path}: {e}"))?;
     }
     let name = table_name(path);
+    if let Some(kept) = conn.kept_for_another_file(&name, path) {
+        return Err(format!(
+            "cannot open {path}: the database keeps {kept} registered as table {name}. Run DROP \
+             TABLE {name} on the database first (the file stays), or query {path} with \
+             read_parquet / read_csv / read_json"
+        ));
+    }
     let extension = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())

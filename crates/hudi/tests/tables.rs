@@ -155,9 +155,8 @@ async fn hudis_own_columns_come_first() {
             ..Default::default()
         };
         let rows = self::rows(&scan(source.as_ref(), &ctx).await);
-        let nothing = if version == "v6" { "" } else { "NULL" };
-        let expected = ["1|x", "2|y"].map(|row| format!("{nothing}|{row}"));
-        assert_eq!(rows, expected, "{version}");
+        // What bulk inserts write there.
+        assert_eq!(rows, ["|1|x", "|2|y"], "{version}");
     }
 }
 

@@ -10,7 +10,7 @@ use arneb_common::types::{ColumnInfo, DataType, TimeUnit};
 use crate::config::TableConfig;
 
 /// The columns Hudi adds to every table. They come first, as in Spark and
-/// Trino; a table written without them has NULL there.
+/// Trino, and are NULL in a file that does not have them.
 const META_COLUMNS: [&str; 5] = [
     "_hoodie_commit_time",
     "_hoodie_commit_seqno",

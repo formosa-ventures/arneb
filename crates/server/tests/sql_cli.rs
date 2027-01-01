@@ -342,6 +342,28 @@ fn db_keeps_tables_across_runs() {
     assert_eq!(text(&out.stdout), "name\ns\nt\nname\na\nb\ntotal\n30\n");
 }
 
+/// A file named on the command line is a table of the database afterwards,
+/// whatever directory the next run starts in.
+#[test]
+fn db_keeps_files_registered() {
+    let dir = tempfile::tempdir().unwrap();
+    data(dir.path());
+    let db = dir.path().join("analytics.arneb");
+    let orders = dir.path().join("orders.csv");
+    let run = |args: &[&str], sql: &str| {
+        let mut all = vec!["--db", path(&db), "--format", "csv"];
+        all.extend(args);
+        let out = arneb_sql(&all, Some(sql));
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        text(&out.stdout).to_string()
+    };
+    let count = "SELECT count(*) AS n FROM orders;";
+    let named = run(&[path(&orders)], count);
+    assert_eq!(run(&[], count), named);
+    assert_eq!(run(&[], "DROP TABLE orders;\n.tables\n"), "name\n");
+    assert!(orders.exists());
+}
+
 #[test]
 fn stdin_runs_statements_and_meta_commands() {
     let dir = tempfile::tempdir().unwrap();

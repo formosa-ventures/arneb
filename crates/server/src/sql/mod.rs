@@ -41,7 +41,8 @@ pub(crate) struct SqlArgs {
     /// Open the database in this directory, creating it when nothing is
     /// there: the tables CREATE TABLE, CTAS, INSERT, DELETE and DROP TABLE
     /// change are kept there (Parquet files plus a manifest) and are there
-    /// the next time. One `arneb sql` may write a database at a time.
+    /// the next time, as are the Parquet and CSV files opened as tables
+    /// (by their path; DROP TABLE forgets them). One `arneb sql` may write a database at a time.
     /// Local mode only; without it, tables live in memory.
     #[arg(long, value_name = "DIR", conflicts_with_all = ["server", "profile"])]
     db: Option<PathBuf>,

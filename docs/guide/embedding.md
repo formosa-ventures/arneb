@@ -34,7 +34,7 @@ async fn demo() -> arneb::Result<()> {
   - Memory is unlimited by default. `open_in_memory_with(OpenOptions::default().with_memory_limit(bytes))` caps it: joins, aggregations and sorts spill to stay under it.
   - Queries can read any file the process can with `read_parquet('...')` or `FROM 'path'`, and write one with `COPY (SELECT ...) TO 'out.parquet'` (refused on a read-only connection). `OpenOptions::default().with_file_roots(["./data", "s3://bucket/prefix"])` limits both to paths under those roots; one outside them, through `..` or a symlink included, fails with an access-denied error, as does a wildcard that matches a file outside them through a symlink.
 - **`Connection::open(dir)`** opens the database in the directory `dir`, creating it when nothing is there (`open_with(dir, options)` takes `OpenOptions`). `CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` change its tables, and each change is on disk when the statement returns. See [Databases on disk](#databases-on-disk).
-- **`register_batches`, `register_parquet` and `register_csv`** add tables. A Parquet or CSV table is read-only: `INSERT`, `DELETE` and `DROP TABLE` on it fail naming the file, and `CREATE TABLE` with its name fails as already existing. `register_batches_with_schema` also takes an empty table, such as a zero-row result.
+- **`register_batches`, `register_parquet` and `register_csv`** add tables. A Parquet or CSV table is read-only: `INSERT`, `DELETE` and `DROP TABLE` on it fail naming the file (in a [database](#databases-on-disk), `DROP TABLE` forgets the file), and `CREATE TABLE` with its name fails as already existing. `register_batches_with_schema` also takes an empty table, such as a zero-row result.
   - Parquet and CSV files are read when queried; Parquet gets row-group pruning and predicate pushdown.
   - CSV columns are inferred from the header and the first 8 MiB.
   - Paths are local, or `s3://` URIs, with credentials from the standard AWS environment variables.
@@ -99,13 +99,22 @@ analytics.arneb/
   row-group pruning and predicate pushdown, as registered Parquet files are.
   Every column type a table can have is kept, decimals, dates, timestamps
   and arrays included.
-- **Not kept.** Tables from `register_batches` and the files from
-  `register_parquet` and `register_csv` last as long as the connection; they
-  share names with the database's tables.
+- **Registered files.** A file added with `register_parquet` or
+  `register_csv` stays registered, unless the connection is read-only. The
+  manifest keeps its absolute path and format, never its rows or any
+  credentials. Each connection reads the file's columns again when a
+  statement first uses the table, so a file that is gone fails only the
+  statements that read it. `DROP TABLE` forgets the file and does not delete
+  it. With `with_file_roots`, a file registered by an earlier connection is
+  read only under the roots.
+- **Not kept.** Tables from `register_batches` last as long as the
+  connection; they share names with the database's tables.
 - **Views.** `CREATE VIEW` is kept in the manifest. A view over a table that
   is not kept (above) fails after a reopen until that table is registered
-  again. A database with views has format version 2, which Arneb 0.3.6
-  refuses to open; without views it stays at version 1.
+  again. A relative path in a view's query (`FROM 'data/x.csv'`) stays as
+  written, and starts in the current directory of whoever reads the view. A database with views has format version 2, which Arneb 0.3.6
+  refuses to open. One with registered files has version 3, which Arneb
+  0.3.10 refuses; without either it stays at version 1.
 - **Refused.** A path that is a file, a non-empty directory without a
   manifest, and a manifest from a newer database format. A read-only open
   never creates a database.

@@ -7,18 +7,21 @@ use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arneb_catalog::{CatalogProvider, SchemaProvider, TableProvider, ViewDefinition};
-use arneb_common::error::ConnectorError;
+use arneb_catalog::{
+    CatalogProvider, SchemaProvider, TableGate, TableLookup, TableProvider, ViewDefinition,
+};
+use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::{ColumnInfo, TableReference};
-use arneb_connectors::file::{FileConnectorFactory, FileSchema};
-use arneb_connectors::files::FilesConnectorFactory;
+use arneb_connectors::file::{FileConnectorFactory, FileFormat, FileSchema};
+use arneb_connectors::files::{file_uri, FilesConnectorFactory};
 use arneb_connectors::memory::{MemoryCatalog, MemoryConnectorFactory, MemorySchema};
 use arneb_connectors::relation_errors::is_a_table;
-use arneb_connectors::{ConnectorFactory, DDLProvider, StorageRegistry};
+use arneb_connectors::{ConnectorFactory, DDLProvider, StorageRegistry, StorageUri};
 use arneb_execution::DataSource;
 use async_trait::async_trait;
 
-use crate::database::Database;
+use crate::database::{Database, RegisteredFile, RegisteredFormat};
+use crate::roots::Roots;
 
 /// The catalog every embedded connection resolves unqualified names in.
 pub(crate) const CATALOG: &str = "memory";
@@ -36,6 +39,10 @@ pub(crate) struct LocalTables {
     pub(crate) db: Option<Arc<Database>>,
     /// Scans the database's Parquet files.
     db_reader: FilesConnectorFactory,
+    storage: Arc<StorageRegistry>,
+    /// Where files the database keeps registered may be read, when that is
+    /// limited: another session registered them, not this one's caller.
+    roots: Option<Arc<Roots>>,
 }
 
 impl LocalTables {
@@ -43,6 +50,7 @@ impl LocalTables {
         storage: &Arc<StorageRegistry>,
         files: Arc<FileConnectorFactory>,
         db: Option<Arc<Database>>,
+        roots: Option<Arc<Roots>>,
     ) -> Self {
         let memory = Arc::new(MemorySchema::new());
         let memory_catalog = Arc::new(MemoryCatalog::new());
@@ -53,6 +61,8 @@ impl LocalTables {
             files,
             db,
             db_reader: FilesConnectorFactory::new(Arc::clone(storage)),
+            storage: Arc::clone(storage),
+            roots,
         }
     }
 
@@ -88,11 +98,88 @@ impl LocalTables {
         self.memory.has_view(name) || self.db.as_ref().is_some_and(|db| db.has_view(name))
     }
 
-    pub(crate) async fn has_file_table(&self, name: &str) -> bool {
-        FileSchema::new(Arc::clone(&self.files))
-            .table(name)
+    /// The path of the file registered as `name`, in this session or kept
+    /// by the database.
+    pub(crate) fn file_path(&self, name: &str) -> Option<String> {
+        self.files
+            .table_path(name)
+            .or_else(|| Some(self.db.as_ref()?.file(name)?.path))
+    }
+
+    /// Registers the file at `path` as `name`, and keeps it registered in
+    /// the database when one is open for writing.
+    pub(crate) async fn register_file(
+        &self,
+        name: &str,
+        path: &str,
+        format: RegisteredFormat,
+    ) -> Result<(), String> {
+        self.open_file(name, path, format).await?;
+        let Some(db) = self.db.as_ref().filter(|db| !db.is_read_only()) else {
+            return Ok(());
+        };
+        // Absolute: the next session may start in another directory.
+        let uri = StorageUri::parse(path).map_err(|e| e.to_string())?;
+        let path = file_uri(&uri, &uri.object_path());
+        db.register_file(name, RegisteredFile { path, format })
+            .map_err(|e| {
+                self.files.unregister_table(name);
+                e.to_string()
+            })
+    }
+
+    /// Reads the columns of the file at `path` and adds it as `name` to this
+    /// session.
+    async fn open_file(
+        &self,
+        name: &str,
+        path: &str,
+        format: RegisteredFormat,
+    ) -> Result<(), String> {
+        let (format, columns) = match format {
+            RegisteredFormat::Parquet => (FileFormat::Parquet, None),
+            RegisteredFormat::Csv => {
+                let columns = crate::csv_columns(&self.storage, path).await?;
+                (FileFormat::Csv, Some(columns))
+            }
+        };
+        self.files
+            .register_table(name, path, format, columns)
             .await
-            .is_some()
+            .map_err(|e| e.to_string())
+    }
+
+    /// Opens the file the database keeps registered as `name`, unless this
+    /// session has done so or has registered another one. Not when the
+    /// database opens: a file that is gone fails only the statements that
+    /// read it.
+    async fn open_kept_file(&self, name: &str) -> Result<(), CatalogError> {
+        if self.files.table_path(name).is_some() {
+            return Ok(());
+        }
+        let Some((db, kept)) = self.db.as_ref().and_then(|db| Some((db, db.file(name)?))) else {
+            return Ok(());
+        };
+        let path = match &self.roots {
+            Some(roots) => {
+                let uri = roots.check(&kept.path, "read")?;
+                file_uri(&uri, &uri.object_path())
+            }
+            None => kept.path.clone(),
+        };
+        self.open_file(name, &path, kept.format)
+            .await
+            .map_err(|e| {
+                CatalogError::TableUnreadable(format!(
+                    "{name}: cannot read the registered file {}: {e}",
+                    kept.path
+                ))
+            })?;
+        // Dropped meanwhile by a clone of the connection.
+        if db.file(name).is_none() {
+            self.files.unregister_table(name);
+        }
+        Ok(())
     }
 }
 
@@ -141,16 +228,35 @@ impl SchemaProvider for LocalSchema {
     }
 
     async fn table(&self, name: &str) -> Option<Arc<dyn TableProvider>> {
+        match self.table_if_allowed(name, &|_, _| true).await {
+            Ok(table) => table.found(),
+            Err(e) => {
+                tracing::warn!("{e}");
+                None
+            }
+        }
+    }
+
+    /// A registered file that cannot be read says why, instead of looking
+    /// like a missing table.
+    async fn table_if_allowed(
+        &self,
+        name: &str,
+        allowed: TableGate<'_>,
+    ) -> Result<TableLookup, CatalogError> {
         if let Some(table) = self.0.memory.table(name).await {
-            return Some(table);
+            return Ok(TableLookup::Found(table));
         }
         if let Some(table) = self.0.db.as_ref().and_then(|db| db.table(name)) {
-            return Some(table);
+            return Ok(TableLookup::Found(table));
         }
         if let Some(view) = self.0.db.as_ref().and_then(|db| db.view(name)) {
-            return Some(view);
+            return Ok(TableLookup::Found(view));
         }
-        FileSchema::new(Arc::clone(&self.0.files)).table(name).await
+        self.0.open_kept_file(name).await?;
+        FileSchema::new(Arc::clone(&self.0.files))
+            .table_if_allowed(name, allowed)
+            .await
     }
 
     async fn views(&self) -> HashMap<String, Arc<ViewDefinition>> {
@@ -255,7 +361,7 @@ impl LocalDdl {
     /// Fails when `table` is a registered file: it can be read, not
     /// written, dropped or replaced.
     fn writable(&self, table: &TableReference) -> Result<(), ConnectorError> {
-        let Some(path) = self.tables.files.table_path(&table.table) else {
+        let Some(path) = self.tables.file_path(&table.table) else {
             return Ok(());
         };
         let file = path.rsplit('/').next().unwrap_or(&path);
@@ -269,7 +375,7 @@ impl LocalDdl {
     /// Fails when `table` names a registered file, which a new table would
     /// hide, or (with a database open) an in-memory table.
     fn free(&self, table: &TableReference) -> Result<(), ConnectorError> {
-        if let Some(path) = self.tables.files.table_path(&table.table) {
+        if let Some(path) = self.tables.file_path(&table.table) {
             return Err(ConnectorError::TableAlreadyExists(format!(
                 "{} (a file table, {})",
                 table.table,
@@ -319,7 +425,7 @@ impl DDLProvider for LocalDdl {
     }
 
     fn drop_view(&self, name: &TableReference) -> Result<(), ConnectorError> {
-        if self.tables.files.table_path(&name.table).is_some() {
+        if self.tables.file_path(&name.table).is_some() {
             return Err(is_a_table(name));
         }
         match self.target(name)? {
@@ -339,7 +445,16 @@ impl DDLProvider for LocalDdl {
         }
     }
 
+    /// Of a file the database keeps registered, drops the registration, so
+    /// that the name can be used again; the file stays.
     fn drop_table(&self, table: &TableReference) -> Result<(), ConnectorError> {
+        if let Some(db) = &self.tables.db {
+            if db.file(&table.table).is_some() {
+                db.unregister_file(table)?;
+                self.tables.files.unregister_table(&table.table);
+                return Ok(());
+            }
+        }
         match self.target(table)? {
             Target::Memory(memory) => memory.drop_table(table),
             Target::Db(db) => db.drop_table(table),

@@ -414,7 +414,7 @@ Design in `docs/superpowers/specs/2026-12-01-v0.3-milestone-design.md`, tracking
 - v0.3.10: `INSERT` into Iceberg tables of a Hive Metastore (`crates/hive/src/writes.rs`, #769, refs #640) and Iceberg metadata tables `"t$snapshots"`, `$history`, `$refs` (`iceberg/metadata_tables.rs`, #772, #788); connectors: MongoDB (#780, #743), Elasticsearch / OpenSearch (#755, #748) with aggregate and TopN pushdown (#793), Kafka Avro (#774) and Protobuf (#790) with a schema registry (#773), Delta nested columns (#766) and `read_delta()` (#760); `typeof` and `VARBINARY` conversions (#781), `VARBINARY` string functions count bytes (#767, changes results), bytes as parameters (#779), `types` for `read_csv` (#792); column pruning below RIGHT and FULL joins (#786), Hive partitions pruned before listing (#776); a lost worker looked for behind a lost reader (#784, #794), spill files of killed processes removed (#783), annotated Parquet columns in a cluster (#785), all NaNs one group (#787), doubled quotes in text parameters (#789), catalog snapshots read-only (#702), scalar subqueries in the agent scan budget (#763). The "BREAKING" line in its changelog repeats #741, which v0.3.9 had
 - on main since v0.3.10, not released yet: read-only Oracle connector (#745)
 - next: publishing the Python package to PyPI (the job is in `release.yml`, off until the repository variable `PYPI_PUBLISH` is `true`)
-- later: the rest of E6 (registered files and catalog definitions in a database on disk, #371), publishing the TS client
+- later: publishing the TS client
 
 ### OpenSpec Structure
 

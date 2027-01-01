@@ -288,26 +288,26 @@ impl HiveSchemaProvider {
         let partitions = if meta.partition_columns.is_empty() {
             None
         } else {
-            let partitions = match self
+            let mut encoder = crate::datasource::partitions::PartitionEncoder::new();
+            let result = self
                 .client
-                .get_partitions(&meta.db_name, &meta.table_name)
-                .await
-            {
-                Ok(partitions) => partitions,
+                .visit_partitions(
+                    &meta.db_name,
+                    &meta.table_name,
+                    &mut |partition: HivePartition| {
+                        partition.validate_key_count(meta.partition_columns.len())?;
+
+                        encoder.push(&partition)
+                    },
+                )
+                .await;
+
+            match result.and_then(|(): ()| encoder.finish()) {
+                Ok(encoded) => Some(encoded),
                 Err(e) => {
                     return table_lookup_error(e, &format!("Hive partitions of '{qualified}'"))
                 }
-            };
-
-            for partition in &partitions {
-                partition
-                    .validate_key_count(meta.partition_columns.len())
-                    .map_err(|e: ConnectorError| {
-                        CatalogError::TableUnreadable(format!("{qualified}: {e}"))
-                    })?;
             }
-
-            Some(partitions)
         };
 
         let column_stats = self
@@ -323,6 +323,7 @@ impl HiveSchemaProvider {
             canonical_name: Some((meta.db_name, meta.table_name)),
             transactional: is_transactional(&meta.parameters),
             columns: meta.columns,
+            data_ordinals: meta.data_ordinals,
             partition_columns: meta.partition_columns,
             partitions,
             location: meta.location,
@@ -355,11 +356,12 @@ fn is_transactional(parameters: &HashMap<String, String>) -> bool {
 #[derive(Debug, Clone)]
 pub struct HiveTableProvider {
     columns: Vec<ColumnInfo>,
+    data_ordinals: Vec<usize>,
     partition_columns: Vec<ColumnInfo>,
     /// Registered partitions of a partitioned table, from the metastore. `None` for an
     /// unpartitioned table, or a partitioned one built without a metastore (tests),
     /// whose scan then falls back to `key=value` directory discovery.
-    partitions: Option<Vec<HivePartition>>,
+    partitions: Option<String>,
     /// Object-store path for the table data.
     pub location: String,
     /// Hive input format class name.
@@ -393,6 +395,7 @@ impl HiveTableProvider {
         size_bytes: Option<u64>,
     ) -> Self {
         Self {
+            data_ordinals: (0..columns.len()).collect(),
             columns,
             partition_columns: Vec::new(),
             partitions: None,
@@ -420,9 +423,9 @@ impl HiveTableProvider {
         self
     }
 
-    /// Set the table's registered partitions (values and locations).
+    /// Set the registered partition values, locations and optional formats.
     pub fn with_partitions(mut self, partitions: Vec<HivePartition>) -> Self {
-        self.partitions = Some(partitions);
+        self.partitions = Some(crate::datasource::encode_partitions(&partitions));
         self
     }
 
@@ -464,6 +467,15 @@ impl TableProvider for HiveTableProvider {
         let mut p = std::collections::HashMap::new();
         p.insert(props::LOCATION.to_string(), self.location.clone());
         p.insert(props::INPUT_FORMAT.to_string(), self.input_format.clone());
+
+        if self.data_ordinals.iter().copied().ne(0..self.columns.len()) {
+            p.insert(
+                props::DATA_ORDINALS.to_owned(),
+                serde_json::to_string(&self.data_ordinals)
+                    .expect("column ordinals serialize to JSON"),
+            );
+        }
+
         if !self.serde_lib.is_empty() {
             p.insert(props::SERDE_LIB.to_string(), self.serde_lib.clone());
         }
@@ -474,14 +486,13 @@ impl TableProvider for HiveTableProvider {
             );
         }
         if let Some(partitions) = &self.partitions {
-            p.insert(
-                props::PARTITIONS.to_string(),
-                crate::datasource::encode_partitions(partitions),
-            );
+            p.insert(props::PARTITIONS.to_string(), partitions.clone());
         }
+
         if self.transactional {
             p.insert(props::TRANSACTIONAL.to_string(), "true".to_string());
         }
+
         // Planned here (the coordinator), read on every worker (#157).
         p.insert(
             arneb_connectors::parquet_scan::SCAN_PARALLELISM_PROPERTY.to_string(),
@@ -515,6 +526,7 @@ mod tests {
     #[test]
     fn hive_table_meta_construction() {
         let meta = HiveTableMeta {
+            data_ordinals: vec![0, 1],
             delta_location: None,
             db_name: "db".to_string(),
             table_name: "table".to_string(),

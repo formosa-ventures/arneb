@@ -22,6 +22,8 @@ pub struct HiveTableMeta {
     pub table_name: String,
     /// Columns with their Arneb data types.
     pub columns: Vec<ColumnInfo>,
+    /// Original zero-based data column positions, before unsupported fields were skipped.
+    pub data_ordinals: Vec<usize>,
     /// HDFS / S3 / object-store location from the storage descriptor.
     pub location: String,
     /// Input format class (e.g. `org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat`).
@@ -30,7 +32,7 @@ pub struct HiveTableMeta {
     /// `org.apache.hadoop.hive.ql.io.orc.OrcSerde`).
     pub serde_lib: String,
     /// Partition key columns (`PARTITIONED BY`), in declaration order.
-    /// The partitions themselves (values and locations) are fetched
+    /// The partition values, locations and optional formats are fetched
     /// separately with [`Metastore::get_partitions`].
     pub partition_columns: Vec<ColumnInfo>,
     /// Approximate row count, parsed from `Table.parameters["numRows"]`
@@ -76,12 +78,27 @@ pub trait Metastore: fmt::Debug + Send + Sync {
     /// Fetch a table including its stored database and table names.
     async fn get_table(&self, db: &str, table: &str) -> Result<HiveTableMeta, ConnectorError>;
 
-    /// Fetch registered partition values and locations.
+    /// Fetch registered partition values, locations and optional formats.
     async fn get_partitions(
         &self,
         db: &str,
         table: &str,
     ) -> Result<Vec<HivePartition>, ConnectorError>;
+
+    /// Visit registered partitions in metastore order. Stop on the first
+    /// error. Paged metastores can release each page before fetching more.
+    async fn visit_partitions(
+        &self,
+        db: &str,
+        table: &str,
+        visit: &mut (dyn FnMut(HivePartition) -> Result<(), ConnectorError> + Send),
+    ) -> Result<(), ConnectorError> {
+        for partition in self.get_partitions(db, table).await? {
+            visit(partition)?;
+        }
+
+        Ok(())
+    }
 
     /// Fetch optional planner statistics.
     async fn get_table_column_stats(
@@ -106,12 +123,26 @@ pub(crate) fn extract_table_stats(
     (stat("numRows"), stat("totalSize"))
 }
 
-pub(crate) fn hive_column(
-    name: String,
-    hive_type: &str,
+/// Return visible columns and their positions in the metastore declaration.
+pub(crate) fn data_columns<T: AsRef<str>>(
+    fields: impl IntoIterator<Item = (String, T)>,
     db: &str,
     table: &str,
-) -> Option<ColumnInfo> {
+) -> (Vec<ColumnInfo>, Vec<usize>) {
+    let mut columns = Vec::new();
+    let mut ordinals = Vec::new();
+
+    for (ordinal, (name, ty)) in fields.into_iter().enumerate() {
+        if let Some(column) = hive_column(name, ty.as_ref(), db, table) {
+            columns.push(column);
+            ordinals.push(ordinal);
+        }
+    }
+
+    (columns, ordinals)
+}
+
+fn hive_column(name: String, hive_type: &str, db: &str, table: &str) -> Option<ColumnInfo> {
     match hive_type_to_data_type(hive_type) {
         Ok(data_type) => Some(ColumnInfo {
             name,

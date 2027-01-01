@@ -64,10 +64,14 @@ also use `glue:GetTable`. Grant `s3:ListBucket` and `s3:GetObject` for the
 data and Iceberg metadata locations. Arneb reads files directly and does
 not enforce Lake Formation row or column permissions.
 
-Glue lookups treat denied or missing tables as absent. Throttled requests
-are retried. Service failures surface as catalog errors. Column statistics
-are optional. A Glue statistics lookup has a one-second budget across all
-batches. An unavailable statistics service does not prevent a scan.
+Glue lookups treat denied or missing tables as absent. For each request,
+transient transport errors, throttling and retryable service errors share
+up to three retries after the initial attempt. Retries wait 100, 200 and
+400 ms. Service failures surface as catalog errors.
+
+Column statistics are optional. Their one-second timeout covers all
+batches and retries. A failed statistics lookup does not prevent a scan.
+
 An unreadable table reports SQLSTATE `58030` over pgwire. A missing or
 hidden table reports `42P01`. A Hive table in Glue needs a storage location.
 For an Iceberg table Arneb uses the `metadata_location` table parameter.
@@ -97,7 +101,11 @@ refuses reads as missing (see
 
 ## Storage Formats
 
-The file format comes from the table's storage descriptor:
+HMS and Glue partitions use their own input format and SerDe when
+declared. A partition with neither inherits the table's storage format.
+One table can contain both Parquet and ORC partitions.
+The table itself must use a supported format. A table with neither
+an input format nor a SerDe defaults to Parquet.
 
 | Input format / SerDe | Read as |
 |----------------------|---------|
@@ -143,11 +151,12 @@ Partition key columns follow the data columns (`SELECT *` order, as in Hive and
 Trino). As in Trino and Hive, a partitioned table reads exactly the partitions
 registered in the metastore, each at its own location:
 
-- The partitions (values and locations) are fetched from the metastore when the query is
-  planned and travel with the plan to workers. Large partition lists (64 KiB
-  or more as JSON) are compressed with Zstandard if this reduces their
-  encoded size. Upgrade workers before the coordinator so that every worker
-  can decode compressed lists.
+- Planning fetches partition values, locations and formats from the
+  metastore. Arneb processes Glue pages in order and stops on the first
+  invalid partition. It feeds the JSON to Zstandard in chunks of about
+  64 KiB and uses the compressed list only if the encoded size decreases.
+  Upgrade workers before the coordinator so that every worker
+  can decode compressed lists, honor partition formats and map file columns.
 - A partition registered at a custom location, even outside the table directory
   or in another bucket (`ALTER TABLE ... ADD PARTITION ... LOCATION`), is read.
 - Directories under the table location that are not registered partitions (files
@@ -173,8 +182,23 @@ directories. Arneb still fetches all partition entries from the metastore. It se
 only the retained entries to workers. Simple column projections can sit
 between the filter and the scan. Scans sharing a table in a self-join or
 union, scalar subqueries inside expressions and tables discovered from
-directories keep scan-time filtering. Each node that registers the source
-lists the retained locations, so one partition can incur multiple LISTs.
+directories keep scan-time filtering.
+
+Within a query or worker task, a scan reuses the current source for its
+key when the table, schema and scan properties match. Separate tasks
+may list the same locations.
+Each scan lists up to 16 partition directories concurrently per node.
+The order of the resulting files is independent of LIST completion order.
+
+Planning checks the **64 MiB** limit on the uncompressed JSON after
+static partition pruning. A filter can bring a larger list under the limit.
+Filters that run only at scan time cannot reduce the planned list.
+Before dispatch, the complete encoded Flight task must also fit in 64 MiB,
+including all scans and the task envelope.
+
+An unsupported partition format raises an error naming the partition
+only when a scan needs one of its files. For example, if `p=1` uses
+Parquet and `p=2` uses text, `WHERE p = 1` can read the Parquet rows.
 
 With `--profile`, the `HivePartitionPruning` event reports
 `partitions_total`, `partitions_kept` and `partitions_pruned` for each
@@ -188,7 +212,8 @@ Hive ACID (transactional) tables are rejected with a clear error rather than
 misread: tables with `transactional=true`, locations containing `base_N` /
 `delta_N_M` / `delete_delta_N_M` directories, and ACID-layout ORC files.
 A column of type `uniontype`, or with a `uniontype` inside, is skipped when the
-table is loaded.
+table is loaded. For positional Parquet and ORC files, the remaining
+columns keep their original file positions.
 An unsupported partition key makes the table unreadable. Arneb never
 falls back to scanning the table root by dropping a key.
 

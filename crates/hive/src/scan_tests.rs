@@ -26,7 +26,7 @@ use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::BinaryOp;
 
 use crate::catalog::HiveTableProvider;
-use crate::datasource::{props, HiveConnectorFactory, HivePartition};
+use crate::datasource::{props, HiveConnectorFactory, HiveFileFormat, HivePartition};
 
 mod pruning;
 
@@ -56,7 +56,7 @@ fn orc_bytes(batches: &[RecordBatch]) -> Vec<u8> {
     buf
 }
 
-fn parquet_bytes(batch: &RecordBatch) -> Vec<u8> {
+pub(crate) fn parquet_bytes(batch: &RecordBatch) -> Vec<u8> {
     let mut buf = Vec::new();
     let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, batch.schema(), None).unwrap();
     w.write(batch).unwrap();
@@ -171,8 +171,9 @@ async fn put(store: &Arc<dyn ObjectStore>, path: &str, bytes: Vec<u8>) {
 
 fn partition(values: &[&str], location: &str) -> HivePartition {
     HivePartition {
-        values: values.iter().map(|v| v.to_string()).collect(),
+        values: values.iter().map(|v: &&str| v.to_string()).collect(),
         location: location.to_string(),
+        format: None,
     }
 }
 
@@ -209,11 +210,11 @@ async fn try_scan_rows(ds: &Arc<dyn DataSource>, ctx: ScanContext) -> Result<Vec
     Ok(rows)
 }
 
-async fn scan_rows(ds: &Arc<dyn DataSource>, ctx: ScanContext) -> Vec<String> {
+pub(crate) async fn scan_rows(ds: &Arc<dyn DataSource>, ctx: ScanContext) -> Vec<String> {
     try_scan_rows(ds, ctx).await.unwrap()
 }
 
-fn eq(index: usize, name: &str, value: ScalarValue) -> PlanExpr {
+pub(crate) fn eq(index: usize, name: &str, value: ScalarValue) -> PlanExpr {
     PlanExpr::BinaryOp {
         left: Box::new(PlanExpr::Column {
             index,
@@ -341,6 +342,7 @@ async fn orc_row_slices_longer_than_a_batch_are_read_exactly() {
             store: &store,
             path: &path,
             data_columns: &columns,
+            data_ordinals: None,
             projection: &[0],
             partition_values: &[],
             output_schema: schema.clone(),
@@ -534,8 +536,45 @@ async fn files_of_partitions_the_filter_excludes_are_not_opened() {
     }
 }
 
+#[tokio::test]
+async fn unsupported_partition_format_fails_only_after_scan_filters() {
+    let t = Table::new();
+    t.put("data/a/f", parquet_bytes(&people(&[7]))).await;
+    t.put("data/b/f", b"bad".to_vec()).await;
+    t.put("data/c/f", orc_bytes(&[people(&[9])])).await;
+
+    let mut text = partition(&["2"], "s3://lake/data/b");
+    text.format = HiveFileFormat::declared_format(Some("TextInputFormat"), None);
+    let mut orc = partition(&["3"], "s3://lake/data/c");
+    orc.format = HiveFileFormat::declared_format(None, Some(ORC_SERDE));
+
+    let table = HiveTableProvider::new(
+        vec![col("id", DataType::Int32)],
+        "s3://lake/data".into(),
+        PARQUET_INPUT.into(),
+    )
+    .with_partition_columns(vec![col("p", DataType::Int32)])
+    .with_partitions(vec![partition(&["1"], "s3://lake/data/a"), text, orc]);
+
+    let ds = t.open("mixed", table).await;
+    let filter =
+        |p: i32| ScanContext::default().with_filters(vec![eq(1, "p", ScalarValue::Int32(p))]);
+
+    assert_eq!(scan_rows(&ds, filter(1)).await, ["7|1"]);
+    assert_eq!(scan_rows(&ds, filter(3)).await, ["9|3"]);
+
+    for ctx in [filter(2), ScanContext::default()] {
+        let error = try_scan_rows(&ds, ctx).await.unwrap_err();
+
+        assert!(
+            error.contains("TextInputFormat") && error.contains("p=2"),
+            "{error}"
+        );
+    }
+}
+
 /// A batch of INTEGER columns.
-fn ints(columns: &[(&str, &[i32])]) -> RecordBatch {
+pub(crate) fn ints(columns: &[(&str, &[i32])]) -> RecordBatch {
     let fields: Vec<Field> = columns
         .iter()
         .map(|(name, _)| Field::new(*name, ArrowDataType::Int32, true))
@@ -748,6 +787,65 @@ async fn parquet_names_match_in_any_case_and_types_widen() {
             rows.retain(|row| row == "n2|2");
             assert_eq!(rows, ["n2|2"], "{layout}, {what} on the widened column");
         }
+    }
+}
+
+#[tokio::test]
+async fn positional_scans_keep_the_original_ordinals_after_skipping_a_column() {
+    let t = Table::new();
+    let batch = ints(&[("_col0", &[11]), ("_col1", &[22])]);
+    let schema = vec![col("id", DataType::Int32)];
+
+    for (name, format, bytes) in [
+        ("pq", PARQUET_INPUT, parquet_bytes(&batch)),
+        ("orc", ORC_INPUT, orc_bytes(std::slice::from_ref(&batch))),
+    ] {
+        t.put(&format!("w/{name}/part"), bytes).await;
+        let provider =
+            HiveTableProvider::new(schema.clone(), format!("s3://lake/w/{name}"), format.into());
+        let mut properties = provider.properties();
+        properties.insert(props::DATA_ORDINALS.into(), "[1]".into());
+
+        let table = TableReference::table(name);
+        let ds = t
+            .factory
+            .create_data_source(&table, &schema, &properties)
+            .await
+            .unwrap();
+
+        assert_eq!(scan_rows(&ds, ScanContext::default()).await, ["22"]);
+
+        for (_, ctx) in conditions(&[0], 0, "id", ScalarValue::Int32(22)) {
+            assert_eq!(scan_rows(&ds, ctx).await, ["22"]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn invalid_data_ordinals_are_rejected_before_listing_files() {
+    let t = Table::new();
+    // Listing this directory would report an unsupported ACID layout.
+    t.put("w/acid/delta_0000001_0000001_0000/bucket_00000", vec![])
+        .await;
+
+    let table = TableReference::table("acid");
+    let schema = vec![col("id", DataType::Int32), col("v", DataType::Int32)];
+    let mut properties = orc_table("s3://lake/w/acid", schema.clone()).properties();
+
+    for encoded in ["invalid", "[0]", "[1,1]", "[2,0]"] {
+        properties.insert(props::DATA_ORDINALS.into(), encoded.into());
+
+        let err = t
+            .factory
+            .create_data_source(&table, &schema, &properties)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.contains("invalid Hive data ordinals"),
+            "{encoded}: {err}"
+        );
     }
 }
 
@@ -1272,6 +1370,7 @@ async fn nested_columns_are_read_by_field_name() {
             store: &store,
             path: &path,
             data_columns: &columns,
+            data_ordinals: None,
             projection: &[0, 1, 2],
             partition_values: &[],
             output_schema: schema.clone(),

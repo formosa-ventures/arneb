@@ -3,16 +3,17 @@ use std::sync::{Arc, Mutex};
 use arneb_catalog::{CatalogProvider, TableLookup};
 use arneb_common::error::CatalogError;
 use arneb_connectors::storage::{CloudStorageConfig, S3StorageConfig, StorageRegistry};
-use object_store::client::{HttpError, HttpRequest, HttpResponse, HttpService};
+use object_store::client::{HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService};
 
 use super::*;
 use crate::catalog::HiveCatalogProvider;
 
+type Reply = Result<(u16, Value), HttpErrorKind>;
 type Requests = Arc<Mutex<Vec<(String, Value)>>>;
 
 #[derive(Debug)]
 struct MockGlue {
-    replies: Vec<(u16, Value)>,
+    replies: Vec<Reply>,
     requests: Requests,
 }
 
@@ -30,8 +31,12 @@ impl HttpService for MockGlue {
         assert_eq!(body["CatalogId"], "123");
 
         let mut requests = self.requests.lock().unwrap();
-        let (status, reply) = &self.replies[requests.len()];
+        let reply = &self.replies[requests.len()];
         requests.push((target.to_owned(), body));
+
+        let (status, reply) = reply.as_ref().map_err(|kind: &HttpErrorKind| {
+            HttpError::new(*kind, std::io::Error::other("simulated network failure"))
+        })?;
 
         Ok(http::Response::builder()
             .status(*status)
@@ -41,6 +46,10 @@ impl HttpService for MockGlue {
 }
 
 fn mock(replies: Vec<(u16, Value)>) -> (GlueClient, Requests) {
+    mock_replies(replies.into_iter().map(Ok).collect())
+}
+
+fn mock_replies(replies: Vec<Reply>) -> (GlueClient, Requests) {
     let config = GlueConfig::new("us-east-1", Some("123"), Some("http://127.0.0.1:5000")).unwrap();
     let storage = CloudStorageConfig {
         s3: Some(S3StorageConfig {
@@ -307,6 +316,8 @@ async fn statistics_timeout_spans_all_batches() {
 #[tokio::test]
 async fn invalid_metadata_is_unreadable_and_never_falls_back_to_a_root_scan() {
     for keys in [
+        json!([{"Name": "p"}]),
+        json!([{"Name": "p", "Type": null}]),
         json!([{"Name": "p", "Type": "timestamp with local time zone"}]),
         json!([{"Name": "p", "Type": "int"}, {"Name": "q", "Type": "unknown"}]),
     ] {
@@ -397,6 +408,48 @@ async fn planning_uses_the_scan_snapshot_even_when_statistics_fail() {
 }
 
 #[tokio::test]
+async fn partition_visitor_stops_before_requesting_the_next_page() {
+    let (client, requests) = mock(vec![(
+        200,
+        json!({
+            "Partitions": [{"Values": ["1"], "StorageDescriptor": {"Location": "s3://lake/p=1"}}],
+            "NextToken": "unused"
+        }),
+    )]);
+
+    let error = client
+        .visit_partitions("db", "t", &mut |_: HivePartition| {
+            Err(ConnectorError::ReadError("visitor stopped".into()))
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, ConnectorError::ReadError(message) if message == "visitor stopped"));
+    assert_eq!(requests.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn partition_formats_survive_glue_lookup() {
+    use crate::datasource::HiveFileFormat;
+
+    let (client, _) = mock(vec![(
+        200,
+        json!({"Partitions": [
+            {"Values":["1"], "StorageDescriptor":{"Location":"s3://b/1","InputFormat":"TextInputFormat"}},
+            {"Values":["2"], "StorageDescriptor":{"Location":"s3://b/2","SerdeInfo":{"SerializationLibrary":"OrcSerde"}}},
+            {"Values":["3"], "StorageDescriptor":{"Location":"s3://b/3"}}
+        ]}),
+    )]);
+    let partitions = client.get_partitions("db", "t").await.unwrap();
+
+    assert!(
+        matches!(&partitions[0].format, Some(HiveFileFormat::Unsupported(msg)) if msg.contains("TextInputFormat"))
+    );
+    assert_eq!(partitions[1].format, Some(HiveFileFormat::Orc));
+    assert_eq!(partitions[2].format, None);
+}
+
+#[tokio::test]
 async fn missing_partition_location_is_a_table_error() {
     for partition in [
         json!({"Values": ["1"]}),
@@ -431,7 +484,7 @@ async fn mismatched_partition_values_stop_before_statistics() {
             200,
             json!({"Partitions": [
                 {"Values": [], "StorageDescriptor": {"Location": "s3://b/p"}}
-            ]}),
+            ], "NextToken": "must-not-fetch"}),
         ),
     ]);
 
@@ -441,6 +494,51 @@ async fn mismatched_partition_values_stop_before_statistics() {
 
     assert!(matches!(result, Err(CatalogError::TableUnreadable(_))));
     assert_eq!(requests.lock().unwrap()[2].0, "AWSGlue.GetPartitions");
+}
+
+#[tokio::test]
+async fn glue_skipped_column_keeps_the_original_parquet_position() {
+    use crate::scan_tests::{ints, parquet_bytes, scan_rows};
+    use arneb_common::types::TableReference;
+    use arneb_connectors::ConnectorFactory;
+    use arneb_execution::ScanContext;
+    use object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+
+    let (client, _) = mock(vec![
+        (200, json!({"Database": {"Name": "db"}})),
+        (
+            200,
+            json!({"Table": {
+                "Name": "t", "DatabaseName": "db",
+                "StorageDescriptor": {"Location": "s3://lake/t", "Columns": [
+                    {"Name": "skip", "Type": "uniontype<int,string>"},
+                    {"Name": "id", "Type": "int"}
+                ]}
+            }}),
+        ),
+        (200, json!({"ColumnStatisticsList": []})),
+    ]);
+    let storage = Arc::new(StorageRegistry::new());
+    let store = Arc::new(InMemory::new());
+    let data = parquet_bytes(&ints(&[("_col0", &[7]), ("_col1", &[70])]));
+
+    store.put(&Path::from("t/f"), data.into()).await.unwrap();
+    storage.register_store("s3://lake", store);
+
+    let catalog = HiveCatalogProvider::new(Arc::new(client), storage);
+    let schema = catalog.try_schema("db").await.unwrap().unwrap();
+    let table = schema.table("t").await.unwrap();
+    let source = catalog
+        .connector_factory()
+        .create_data_source(
+            &TableReference::table("t"),
+            &table.schema(),
+            &table.properties(),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(scan_rows(&source, ScanContext::default()).await, ["70"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -495,4 +593,111 @@ async fn glue_delta_scan_uses_the_serde_path_and_only_live_files() {
     }
 
     assert_eq!(rows, 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn failures_report_the_aws_code_without_the_response_message() {
+    for (code, attempts) in [
+        ("ExpiredTokenException", 1),
+        ("SignatureDoesNotMatch", 1),
+        ("ThrottlingException", 4),
+    ] {
+        let body =
+            json!({"__type": format!("aws.glue#{code}:detail"), "Message": "private details"});
+        let (client, requests) = mock(vec![(400, body); attempts]);
+
+        let error = client.get_table("db", "t").await.unwrap_err();
+        assert!(matches!(error, ConnectorError::ConnectionFailed(message)
+            if message == format!("Glue GetTable returned 400 Bad Request ({code})")));
+        assert_eq!(requests.lock().unwrap().len(), attempts);
+    }
+}
+
+#[tokio::test]
+async fn denied_database_listing_is_empty_but_invalid_credentials_are_an_outage() {
+    let (client, _) = mock(vec![
+        (403, json!({"__type": "AccessDeniedException"})),
+        (403, json!({"__type": "ExpiredTokenException"})),
+    ]);
+
+    assert!(client.get_all_databases().await.unwrap().is_empty());
+    assert!(matches!(client.get_all_databases().await,
+        Err(ConnectorError::ConnectionFailed(message)) if message.contains("ExpiredTokenException")));
+}
+
+#[tokio::test]
+async fn missing_data_column_types_leave_typed_columns_readable() {
+    let (client, _) = mock(vec![(
+        200,
+        json!({"Table": {
+            "Name": "t",
+            "DatabaseName": "db",
+            "StorageDescriptor": {
+                "Location": "s3://b/t",
+                "Columns": [
+                    {"Name": "untyped"},
+                    {"Name": "id", "Type": "bigint"},
+                    {"Name": "unknown", "Type": null}
+                ]
+            }
+        }}),
+    )]);
+
+    let table = client.get_table("db", "t").await.unwrap();
+
+    assert_eq!(table.columns.len(), 1);
+    assert_eq!(table.columns[0].name, "id");
+    assert_eq!(table.data_ordinals, [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_transport_errors_retry_the_same_signed_request() {
+    for kind in [
+        HttpErrorKind::Connect,
+        HttpErrorKind::Request,
+        HttpErrorKind::Timeout,
+        HttpErrorKind::Interrupted,
+    ] {
+        let (client, requests) = mock_replies(vec![
+            Err(kind),
+            Ok((200, json!({"DatabaseList": [{"Name": "db"}]}))),
+        ]);
+
+        assert_eq!(client.get_all_databases().await.unwrap(), ["db"]);
+
+        let calls = requests.lock().unwrap();
+        assert_eq!(calls[0], calls[1]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transport_and_service_failures_share_the_retry_budget() {
+    let (client, requests) = mock_replies(vec![
+        Err(HttpErrorKind::Connect),
+        Ok((429, json!({}))),
+        Ok((503, json!({}))),
+        Err(HttpErrorKind::Timeout),
+    ]);
+
+    let start = tokio::time::Instant::now();
+    let result = client.get_all_databases().await;
+
+    assert!(
+        matches!(result, Err(ConnectorError::ConnectionFailed(message)) if message.contains("Timeout"))
+    );
+    assert_eq!(requests.lock().unwrap().len(), 4);
+    assert_eq!(start.elapsed(), Duration::from_millis(700));
+}
+
+#[tokio::test]
+async fn decode_and_unknown_failures_are_not_retried() {
+    for kind in [HttpErrorKind::Decode, HttpErrorKind::Unknown] {
+        let (client, requests) = mock_replies(vec![Err(kind)]);
+
+        assert!(matches!(
+            client.get_all_databases().await,
+            Err(ConnectorError::ConnectionFailed(_))
+        ));
+        assert_eq!(requests.lock().unwrap().len(), 1);
+    }
 }

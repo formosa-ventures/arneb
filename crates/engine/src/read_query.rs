@@ -16,7 +16,7 @@ use arneb_common::memory_pool::batch_memory_size;
 use arneb_common::memory_profile::{mem_profile_enabled, LiveBytesGuard};
 use arneb_connectors::ConnectorRegistry;
 use arneb_execution::memory_pool::MemoryPool;
-use arneb_planner::{AnalyzerContext, LogicalOptimizer, LogicalPlan, SqlDialect};
+use arneb_planner::{AnalyzerContext, LogicalPlan, SqlDialect};
 use arneb_scheduler::AdmissionController;
 use arrow::datatypes::{DataType, SchemaRef};
 use arrow::record_batch::{RecordBatch, RecordBatchOptions};
@@ -65,7 +65,7 @@ impl Engine {
             return Err(ParseError::UnsupportedFeature("write in read-only query".into()).into());
         }
 
-        let plan = LogicalOptimizer::default_rules().optimize(plan)?;
+        let plan = pipeline::optimize_for_execution(plan, &catalogs, &connectors)?;
         let columns = plan.schema();
 
         Ok(ReadQuery {
@@ -128,10 +128,8 @@ impl ReadQuery {
             None => None,
         };
 
-        let mut plan = self.plan;
-
         let ctx = pipeline::execution_context(
-            &mut plan,
+            &self.plan,
             &self.analyzer,
             &self.catalogs,
             &self.connectors,
@@ -148,7 +146,7 @@ impl ReadQuery {
             scalar
                 .as_ref()
                 .map(|e: &SingleAttemptExecutor<'_>| e as &dyn DistributedExecutor),
-            plan,
+            self.plan,
         )
         .await?;
 

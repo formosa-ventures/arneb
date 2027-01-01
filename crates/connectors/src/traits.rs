@@ -13,6 +13,45 @@ use async_trait::async_trait;
 
 use crate::write::TableWriteProvider;
 
+/// Track the current source under each execution key for one query or task.
+/// Borrow the plan so large partition properties need no extra copies.
+#[derive(Default)]
+pub struct ScanRegistrations<'a> {
+    sources: HashMap<String, ScanSpec<'a>>,
+}
+
+#[derive(PartialEq)]
+struct ScanSpec<'a> {
+    table: &'a TableReference,
+    schema: &'a [ColumnInfo],
+    properties: &'a HashMap<String, String>,
+}
+
+impl<'a> ScanRegistrations<'a> {
+    /// Record a scan and return its key when the caller needs to open a source.
+    /// Only the latest registration for a key is active in the execution context.
+    pub fn record_scan(
+        &mut self,
+        table: &'a TableReference,
+        schema: &'a [ColumnInfo],
+        properties: &'a HashMap<String, String>,
+    ) -> Option<String> {
+        let key = arneb_planner::scan_name(table, properties);
+        let spec = ScanSpec {
+            table,
+            schema,
+            properties,
+        };
+
+        if self.sources.get(&key) == Some(&spec) {
+            return None;
+        }
+
+        self.sources.insert(key.clone(), spec);
+        Some(key)
+    }
+}
+
 /// A provider for DDL/DML operations (create, drop, insert, delete).
 ///
 /// Connectors that support write operations implement this trait.
@@ -136,6 +175,16 @@ pub trait ConnectorFactory: Send + Sync + Debug {
         _scan: &arneb_planner::pushdown::ScanPath<'_>,
     ) -> Option<HashMap<String, String>> {
         None
+    }
+
+    /// Check the final scan properties after static pruning, before any
+    /// source is opened. Also runs for unfiltered and shared scans.
+    fn validate_scan(
+        &self,
+        _table: &TableReference,
+        _properties: &HashMap<String, String>,
+    ) -> Result<(), ConnectorError> {
+        Ok(())
     }
 
     /// Creates a data source for the given table.
@@ -299,6 +348,26 @@ mod tests {
         ) -> Result<Arc<dyn DataSource>, ConnectorError> {
             Err(ConnectorError::UnsupportedOperation("dummy".to_string()))
         }
+    }
+
+    #[test]
+    fn only_identical_scans_reuse_a_registration() {
+        let table = TableReference::table("t");
+        let first = HashMap::from([("partitions".into(), "[1]".into())]);
+        let second = HashMap::from([("partitions".into(), "[2]".into())]);
+        let schema = [ColumnInfo {
+            name: "id".into(),
+            data_type: arneb_common::types::DataType::Int32,
+            nullable: true,
+        }];
+
+        let mut scans = ScanRegistrations::default();
+
+        assert!(scans.record_scan(&table, &schema, &first).is_some());
+        assert!(scans.record_scan(&table, &schema, &first).is_none());
+        assert!(scans.record_scan(&table, &schema, &second).is_some());
+        assert!(scans.record_scan(&table, &[], &second).is_some());
+        assert!(scans.record_scan(&table, &schema, &first).is_some());
     }
 
     #[test]

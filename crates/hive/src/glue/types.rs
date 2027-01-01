@@ -6,9 +6,9 @@ use arneb_common::error::ConnectorError;
 use serde::Deserialize;
 
 use super::client::malformed;
-use crate::datasource::HivePartition;
+use crate::datasource::{HiveFileFormat, HivePartition};
 use crate::metastore::{
-    delta_location, extract_table_stats, hive_column, partition_column, HiveTableMeta,
+    data_columns, delta_location, extract_table_stats, partition_column, HiveTableMeta,
 };
 
 #[derive(Deserialize)]
@@ -22,7 +22,7 @@ pub(super) struct Named {
 struct Column {
     name: String,
     #[serde(rename = "Type")]
-    ty: String,
+    ty: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -83,14 +83,13 @@ impl Table {
             ));
         }
 
-        let columns = descriptor
+        let fields = descriptor
             .columns
             .unwrap_or_default()
             .into_iter()
-            .filter_map(|field: Column| {
-                hive_column(field.name, &field.ty, &self.database_name, &self.name)
-            })
-            .collect();
+            .map(|field: Column| (field.name, field.ty.unwrap_or_default()));
+
+        let (columns, data_ordinals) = data_columns(fields, &self.database_name, &self.name);
 
         let partition_columns = if iceberg || delta_location.is_some() {
             Vec::new()
@@ -98,7 +97,9 @@ impl Table {
             self.partition_keys
                 .unwrap_or_default()
                 .into_iter()
-                .map(|field: Column| partition_column(field.name, &field.ty))
+                .map(|field: Column| {
+                    partition_column(field.name, field.ty.as_deref().unwrap_or_default())
+                })
                 .collect::<Result<Vec<_>, _>>()?
         };
 
@@ -106,6 +107,7 @@ impl Table {
 
         Ok(HiveTableMeta {
             columns,
+            data_ordinals,
             partition_columns,
             db_name: self.database_name,
             table_name: self.name,
@@ -126,9 +128,9 @@ impl Table {
 
 impl Partition {
     pub(super) fn into_hive(self) -> Result<HivePartition, ConnectorError> {
-        let location = self
-            .storage_descriptor
-            .and_then(|descriptor: StorageDescriptor| descriptor.location)
+        let descriptor = self.storage_descriptor.unwrap_or_default();
+        let location = descriptor
+            .location
             .filter(|s: &String| !s.is_empty())
             .ok_or_else(|| {
                 ConnectorError::ReadError("Glue partition lacks a storage location".into())
@@ -137,6 +139,13 @@ impl Partition {
         Ok(HivePartition {
             values: self.values,
             location,
+            format: HiveFileFormat::declared_format(
+                descriptor.input_format.as_deref(),
+                descriptor
+                    .serde_info
+                    .as_ref()
+                    .and_then(|s: &SerdeInfo| s.library.as_deref()),
+            ),
         })
     }
 }

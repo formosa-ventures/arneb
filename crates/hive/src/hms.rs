@@ -20,9 +20,9 @@ use arneb_catalog::ColumnStatistics;
 use arneb_common::error::ConnectorError;
 use arneb_common::types::ColumnInfo;
 
-use crate::datasource::HivePartition;
+use crate::datasource::{HiveFileFormat, HivePartition};
 use crate::metastore::{
-    delta_location, extract_table_stats, hive_column, partition_column, HiveTableMeta, Metastore,
+    data_columns, delta_location, extract_table_stats, partition_column, HiveTableMeta, Metastore,
 };
 
 /// Thin wrapper around the Volo-based `hive_metastore` Thrift client.
@@ -206,7 +206,7 @@ impl HmsClient {
             .unwrap_or_default();
 
         let hms_cols = sd.cols.unwrap_or_default();
-        let columns = convert_field_schemas(&hms_cols, db, table);
+        let (columns, data_ordinals) = convert_field_schemas(&hms_cols, db, table);
 
         let parameters = parameters
             .unwrap_or_default()
@@ -233,6 +233,7 @@ impl HmsClient {
             db_name,
             table_name,
             columns,
+            data_ordinals,
             location,
             input_format,
             serde_lib,
@@ -293,8 +294,7 @@ impl HmsClient {
         }
     }
 
-    /// Fetch every registered partition of a table: its values (one per
-    /// partition column, in order) and its storage location.
+    /// Fetch each partition's ordered values, storage location and format.
     ///
     /// Uses `get_partitions_req`, the request form HMS 4.x serves, and skips
     /// the per-partition column schema to keep the response small.
@@ -346,22 +346,27 @@ impl HmsClient {
                 )));
             }
         };
-        Ok(partitions
+
+        Ok(partitions.into_iter().map(hive_partition).collect())
+    }
+}
+
+fn hive_partition(partition: hive_metastore::Partition) -> HivePartition {
+    let descriptor = partition.sd.unwrap_or_default();
+    let serde_lib = descriptor
+        .serde_info
+        .as_ref()
+        .and_then(|info: &hive_metastore::SerDeInfo| info.serialization_lib.as_deref());
+
+    HivePartition {
+        values: partition
+            .values
+            .unwrap_or_default()
             .into_iter()
-            .map(|p: hive_metastore::Partition| HivePartition {
-                values: p
-                    .values
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|v: FastStr| v.to_string())
-                    .collect(),
-                location: p
-                    .sd
-                    .and_then(|sd: hive_metastore::StorageDescriptor| sd.location)
-                    .map(|l: FastStr| l.to_string())
-                    .unwrap_or_default(),
-            })
-            .collect())
+            .map(|value: FastStr| value.to_string())
+            .collect(),
+        location: descriptor.location.unwrap_or_default().to_string(),
+        format: HiveFileFormat::declared_format(descriptor.input_format.as_deref(), serde_lib),
     }
 }
 
@@ -503,16 +508,15 @@ fn convert_field_schemas(
     fields: &[hive_metastore::FieldSchema],
     db: &str,
     table: &str,
-) -> Vec<ColumnInfo> {
-    fields
-        .iter()
-        .filter_map(|field: &hive_metastore::FieldSchema| {
-            let name = field.name.as_deref().unwrap_or_default().to_owned();
-            let hive_type = field.r#type.as_deref().unwrap_or_default();
+) -> (Vec<ColumnInfo>, Vec<usize>) {
+    let fields = fields.iter().map(|field: &hive_metastore::FieldSchema| {
+        let name = field.name.as_deref().unwrap_or_default().to_owned();
+        let ty = field.r#type.as_deref().unwrap_or_default();
 
-            hive_column(name, hive_type, db, table)
-        })
-        .collect()
+        (name, ty)
+    });
+
+    data_columns(fields, db, table)
 }
 
 /// Whether a `MetaException` is an HMS authorization plugin refusing the
@@ -659,6 +663,42 @@ mod tests {
     }
 
     #[test]
+    fn hms_partition_preserves_format_and_default_location() {
+        let partition = hive_partition(hive_metastore::Partition::default());
+        assert!(partition.location.is_empty());
+        assert_eq!(partition.format, None);
+
+        let descriptor = hive_metastore::StorageDescriptor {
+            location: Some("s3://lake/custom".into()),
+            serde_info: Some(hive_metastore::SerDeInfo {
+                serialization_lib: Some("OrcSerde".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let partition = hive_partition(hive_metastore::Partition {
+            values: Some(vec!["1".into()]),
+            sd: Some(descriptor),
+            ..Default::default()
+        });
+
+        assert_eq!(partition.values, ["1"]);
+        assert_eq!(partition.location, "s3://lake/custom");
+        assert_eq!(partition.format, Some(HiveFileFormat::Orc));
+
+        let text = hive_partition(hive_metastore::Partition {
+            sd: Some(hive_metastore::StorageDescriptor {
+                input_format: Some("TextInputFormat".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        assert!(matches!(text.format, Some(HiveFileFormat::Unsupported(_))));
+    }
+
+    #[test]
     fn convert_field_schemas_basic() {
         let fields = vec![
             hive_metastore::FieldSchema {
@@ -678,7 +718,7 @@ mod tests {
             },
         ];
 
-        let columns = convert_field_schemas(&fields, "test_db", "test_table");
+        let (columns, _) = convert_field_schemas(&fields, "test_db", "test_table");
         assert_eq!(columns.len(), 3);
         assert_eq!(columns[0].name, "id");
         assert_eq!(columns[0].data_type, DataType::Int64);
@@ -715,8 +755,8 @@ mod tests {
             },
         ];
 
-        let columns = convert_field_schemas(&fields, "db", "tbl");
-        // UNIONTYPE is unsupported.
+        let (columns, ordinals) = convert_field_schemas(&fields, "db", "tbl");
+        assert_eq!(ordinals, [0, 2]);
         assert_eq!(columns.len(), 2);
         assert_eq!(columns[0].name, "id");
         assert_eq!(columns[0].data_type, DataType::Int32);
@@ -726,7 +766,7 @@ mod tests {
 
     #[test]
     fn convert_field_schemas_empty() {
-        let columns = convert_field_schemas(&[], "db", "tbl");
+        let (columns, _) = convert_field_schemas(&[], "db", "tbl");
         assert!(columns.is_empty());
     }
 
@@ -848,7 +888,7 @@ mod tests {
                 r#type: Some(hive_type.into()),
                 comment: None,
             }];
-            let cols = convert_field_schemas(&fields, "db", "tbl");
+            let (cols, _) = convert_field_schemas(&fields, "db", "tbl");
             assert_eq!(
                 cols[0].data_type, expected_dt,
                 "Hive type '{hive_type}' should map to {expected_dt:?}"

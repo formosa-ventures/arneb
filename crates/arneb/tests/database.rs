@@ -311,3 +311,77 @@ async fn in_memory_and_file_tables_sit_beside_database_tables() {
         "+---+\n| x |\n+---+\n| 1 |\n| 2 |\n+---+"
     );
 }
+
+/// Many small inserts leave few files, with every row, of every type.
+#[tokio::test]
+async fn small_inserts_are_merged_into_few_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("db");
+    let conn = open(&path);
+    run(
+        &conn,
+        "CREATE TABLE t (id BIGINT NOT NULL, name VARCHAR, c CHAR(3), price DECIMAL(20, 4), \
+         day DATE, at TIMESTAMP, r REAL, tags VARCHAR[], raw VARBINARY)",
+    )
+    .await;
+    // Another table, to see that it is left alone.
+    run(&conn, "CREATE TABLE other AS SELECT 1 AS x").await;
+    let insert = |i: usize| {
+        let name = match i % 5 {
+            0 => "NULL".to_string(),
+            _ => format!("'name {i}'"),
+        };
+        format!(
+            "INSERT INTO t VALUES ({i}, {name}, 'ab', {i}.1234, DATE '2026-01-01', \
+             TIMESTAMP '2026-01-01 01:02:03.456', {i}.5, ARRAY['x', NULL, '{i}'], X'00FF')"
+        )
+    };
+    for i in 0..15 {
+        run(&conn, &insert(i)).await;
+    }
+    let all = "SELECT * FROM t ORDER BY id";
+    let before = rows(&conn, all).await;
+    // A query started before the merge still reads the files it replaces.
+    let mut started = conn.sql_stream("SELECT id FROM t");
+    let first = started.next().await.unwrap().unwrap();
+    for i in 15..100 {
+        run(&conn, &insert(i)).await;
+    }
+    let mut seen = first.num_rows();
+    while let Some(batch) = started.next().await.unwrap() {
+        seen += batch.num_rows();
+    }
+    assert_eq!(seen, 15);
+
+    let after = rows(&conn, all).await;
+    drop(conn);
+    assert!(data_files(&path).len() < 17, "{:?}", data_files(&path));
+    let conn = open(&path);
+    assert_eq!(rows(&conn, all).await, after);
+    let ids = conn.sql("SELECT id FROM t ORDER BY id").await.unwrap();
+    let ids: Vec<i64> = ids
+        .batches()
+        .iter()
+        .flat_map(|b| {
+            let ids = b.column(0).as_any();
+            let ids = ids.downcast_ref::<arrow::array::Int64Array>().unwrap();
+            ids.values().to_vec()
+        })
+        .collect();
+    assert_eq!(ids, (0..100).collect::<Vec<_>>());
+    // The rows merged are the rows inserted.
+    assert_eq!(
+        rows(&conn, "SELECT * FROM t WHERE id < 15 ORDER BY id").await,
+        before
+    );
+    assert_eq!(
+        rows(&conn, "SELECT count(*) AS n FROM other").await,
+        "+---+\n| n |\n+---+\n| 1 |\n+---+"
+    );
+    // Writes that replace rows go on as before.
+    run(&conn, "DELETE FROM t WHERE id >= 10").await;
+    assert_eq!(
+        rows(&conn, "SELECT count(*) AS n FROM t").await,
+        "+----+\n| n  |\n+----+\n| 10 |\n+----+"
+    );
+}

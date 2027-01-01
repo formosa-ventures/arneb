@@ -172,6 +172,19 @@ async fn a_cast_to_bytea_reads_its_text_as_postgresql_does() {
     let expected = rows(&conn, "SELECT true, true, false, true").await.unwrap();
     assert_eq!(same, expected);
 
+    let same = rows(
+        &conn,
+        r#"SELECT ('{"\\x6162",NULL,b}'::bytea[])[1] = X'6162',
+                  ('{"\\x6162",NULL,b}'::bytea[])[2] IS NULL,
+                  X'62' = ANY ('{"\\x6162",NULL,b}'::bytea[]),
+                  X'6162' = ANY (ARRAY['\x6162', X'63']::bytea[]),
+                  cardinality('{}'::bytea[]) = 0, NULL::bytea[] IS NULL,
+                  ('{NULL}'::bytea[])[1] IS NULL"#,
+    )
+    .await
+    .unwrap();
+    let expected = rows(&conn, "SELECT true, true, true, true, true, true, true").await;
+    assert_eq!(same, expected.unwrap());
     let error = rows(&conn, r"SELECT '\x616'::bytea").await.unwrap_err();
     assert!(
         error.contains("invalid input syntax for type bytea"),

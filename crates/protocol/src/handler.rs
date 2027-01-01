@@ -931,6 +931,7 @@ fn extract_params(
                                     | Type::FLOAT4
                                     | Type::FLOAT8
                                     | Type::BYTEA
+                                    | Type::BYTEA_ARRAY
                             )
                     })
                 })
@@ -1137,6 +1138,7 @@ fn array_param_element(declared: &Type) -> Option<Type> {
         Type::TEXT_ARRAY => Type::TEXT,
         Type::VARCHAR_ARRAY => Type::VARCHAR,
         Type::BPCHAR_ARRAY => Type::BPCHAR,
+        Type::BYTEA_ARRAY => Type::BYTEA,
         Type::DATE_ARRAY => Type::DATE,
         Type::TIMESTAMP_ARRAY => Type::TIMESTAMP,
         Type::TIMESTAMPTZ_ARRAY => Type::TIMESTAMPTZ,
@@ -1155,6 +1157,7 @@ fn array_element_sql_type(element: &Type) -> Option<&'static str> {
         Type::FLOAT8 => "DOUBLE PRECISION",
         Type::BOOL => "BOOLEAN",
         Type::TEXT | Type::VARCHAR | Type::BPCHAR => "TEXT",
+        Type::BYTEA => "BYTEA",
         Type::DATE => "DATE",
         Type::TIMESTAMP => "TIMESTAMP",
         Type::TIMESTAMPTZ => "TIMESTAMP WITH TIME ZONE",
@@ -1211,8 +1214,19 @@ fn array_param_literal(
         text.push('}');
         text
     } else {
-        String::from_utf8(raw.to_vec())
-            .map_err(|_| unsupported("array text is not valid UTF-8".to_owned()))?
+        let text = String::from_utf8(raw.to_vec())
+            .map_err(|_| unsupported("array text is not valid UTF-8".to_owned()))?;
+        // The parser reads `BYTEA[]`, and would report a bad value as bad SQL.
+        if *element == Type::BYTEA {
+            arneb_common::array_text::parse_array_text(&text)
+                .map_err(|why| parameter_error("22P02", why))?
+                .iter()
+                .flatten()
+                .all(|item| arneb_common::pg_bytea::parse(item).is_some())
+                .then_some(())
+                .ok_or_else(|| invalid_parameter_text(element))?;
+        }
+        text
     };
     Ok(Some(format!(
         "CAST('{}' AS {sql_type}[])",
@@ -1280,6 +1294,7 @@ fn decode_binary_array(raw: &[u8], element: &Type) -> Result<Vec<Option<String>>
             Type::TEXT | Type::VARCHAR | Type::BPCHAR => {
                 String::from_utf8(bytes.to_vec()).map_err(|_| bad())?
             }
+            Type::BYTEA => crate::encoding::format_bytea(bytes),
             Type::DATE => {
                 let days = i32::from_be_bytes(bytes.try_into().map_err(|_| bad())?);
                 pg_epoch

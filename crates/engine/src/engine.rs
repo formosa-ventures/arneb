@@ -128,6 +128,8 @@ pub struct Session {
     /// TO`) for this session, whatever the access rules allow. Off by
     /// default; an engine that is read-only stays read-only either way.
     pub read_only: bool,
+    /// How many steps a recursive query may take; `None` is the default.
+    pub max_recursion_depth: Option<usize>,
 }
 
 impl Session {
@@ -138,6 +140,7 @@ impl Session {
             catalog: None,
             schema: None,
             read_only: false,
+            max_recursion_depth: None,
         }
     }
 
@@ -145,6 +148,12 @@ impl Session {
     /// [`Session::read_only`]).
     pub fn with_read_only(mut self, on: bool) -> Self {
         self.read_only = on;
+        self
+    }
+
+    /// Limits recursive queries to `depth` steps (`None`: the default).
+    pub fn with_max_recursion_depth(mut self, depth: Option<usize>) -> Self {
+        self.max_recursion_depth = depth;
         self
     }
 
@@ -197,7 +206,8 @@ impl Engine {
             scoped.with_read_only(true)
         } else {
             scoped
-        };
+        }
+        .with_max_recursion_depth(session.max_recursion_depth);
 
         let Some(rules) = self.access_rules.current() else {
             return Ok(Arc::new(scoped));

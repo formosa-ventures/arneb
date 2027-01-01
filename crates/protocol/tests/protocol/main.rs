@@ -76,6 +76,7 @@ mod pg_reflection;
 mod pre_aggregation_under_dimension_case;
 mod query_history;
 mod read_files;
+mod recursion_depth;
 mod rollup_evaluates_input_once;
 mod rollup_input_keeps_its_rewrites;
 mod scalar_subquery_comma_join;

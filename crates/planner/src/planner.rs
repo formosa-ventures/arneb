@@ -17,11 +17,13 @@ use crate::plan::{
     null_extend, JoinCondition, LogicalPlan, PlanExpr, SortExpr, SrfKind, WindowFunctionDef,
 };
 
+mod recursion;
 mod select_clauses;
 mod select_subquery;
 mod unnest;
 mod versions;
 mod views;
+pub use recursion::{default_max_recursion_depth, parse_max_recursion_depth};
 use select_clauses::{AggregateRows, Output};
 use select_subquery::{SelectSubquery, SELECT_SUBQUERY_QUALIFIER};
 pub use versions::ConstantEvaluator;
@@ -61,10 +63,9 @@ pub struct QueryPlanner<'a> {
     /// when resolving an unqualified table name. Single-part names beat
     /// the catalog so the CTE shadows any same-named base table inside its
     /// scope. Scoping is enforced via snapshot-restore around each
-    /// `plan_query` call. `None` is a `WITH RECURSIVE` query while its own
-    /// text is planned, where its name may not be read: recursion is not
-    /// supported, and a table of that name is not what the name means.
-    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Option<Arc<LogicalPlan>>>>,
+    /// `plan_query` call. While the step of a recursive query is planned,
+    /// its name stands for the previous step. See [`recursion`].
+    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Arc<LogicalPlan>>>,
     /// How much the statement's plan has been copied. See
     /// [`Self::copy_plan`]. Shared with the planners of the views the
     /// statement reads.
@@ -510,29 +511,34 @@ fn apply_table_column_aliases(
             schema.len()
         )));
     }
-    let exprs = schema
-        .iter()
-        .enumerate()
-        .map(|(index, column)| PlanExpr::Column {
-            index,
-            name: column.name.clone(),
-            span: None,
-        })
-        .collect();
-    let schema = schema
-        .iter()
+    let renamed = schema
+        .into_iter()
         .zip(column_aliases)
         .map(|(column, alias)| ColumnInfo {
             name: alias.clone(),
-            data_type: column.data_type.clone(),
-            nullable: column.nullable,
+            ..column
         })
         .collect();
-    Ok(LogicalPlan::Projection {
+    Ok(rename_columns(plan, renamed))
+}
+
+/// A projection of every column of `plan` as it is, under `schema`.
+fn rename_columns(plan: LogicalPlan, schema: Vec<ColumnInfo>) -> LogicalPlan {
+    let exprs = plan
+        .schema()
+        .into_iter()
+        .enumerate()
+        .map(|(index, column)| PlanExpr::Column {
+            index,
+            name: column.name,
+            span: None,
+        })
+        .collect();
+    LogicalPlan::Projection {
         input: Box::new(plan),
         exprs,
         schema,
-    })
+    }
 }
 
 impl<'a> QueryPlanner<'a> {
@@ -961,59 +967,15 @@ impl<'a> QueryPlanner<'a> {
         let saved_ctes = self.cte_plans.lock().unwrap().clone();
 
         for cte in &query.ctes {
-            if cte.recursive {
-                self.cte_plans
-                    .lock()
-                    .unwrap()
-                    .insert(cte.name.clone(), None);
-            }
-            let cte_plan = self.plan_query(&cte.query).await?;
-            // Apply column aliases by wrapping the CTE plan in a
-            // projection that renames the output columns to match the
-            // declared names. We keep the original PlanExpr::Column
-            // references untouched — only the ColumnInfo names are
-            // rewritten so downstream `qualifier.col` resolution lands
-            // on the alias the user typed in the WITH list.
-            let cte_plan = if cte.column_aliases.is_empty() {
-                cte_plan
+            let cte_plan = if cte.recursive {
+                Box::pin(self.plan_recursive_cte(cte)).await?
             } else {
-                let schema = cte_plan.schema();
-                if cte.column_aliases.len() != schema.len() {
-                    return Err(PlanError::invalid_expression(format!(
-                        "CTE `{}` declares {} column aliases but produces {} columns",
-                        cte.name,
-                        cte.column_aliases.len(),
-                        schema.len()
-                    )));
-                }
-                let exprs: Vec<PlanExpr> = schema
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| PlanExpr::Column {
-                        index: i,
-                        name: c.name.clone(),
-                        span: None,
-                    })
-                    .collect();
-                let renamed_schema: Vec<ColumnInfo> = schema
-                    .iter()
-                    .zip(cte.column_aliases.iter())
-                    .map(|(c, alias)| ColumnInfo {
-                        name: alias.clone(),
-                        data_type: c.data_type.clone(),
-                        nullable: c.nullable,
-                    })
-                    .collect();
-                LogicalPlan::Projection {
-                    input: Box::new(cte_plan),
-                    exprs,
-                    schema: renamed_schema,
-                }
+                recursion::name_cte_columns(self.plan_query(&cte.query).await?, cte)?
             };
             self.cte_plans
                 .lock()
                 .unwrap()
-                .insert(cte.name.clone(), Some(Arc::new(cte_plan)));
+                .insert(cte.name.clone(), Arc::new(cte_plan));
         }
 
         check_set_operation_depth(&query.body)?;
@@ -2857,14 +2819,6 @@ impl<'a> QueryPlanner<'a> {
                         if version.is_some() {
                             return Err(versions::not_kept(&name.table, "a WITH query"));
                         }
-                        let plan = plan.ok_or_else(|| PlanError::UnsupportedExpression {
-                            message: format!(
-                                "WITH RECURSIVE: `{}` reads itself, and recursive queries are \
-                                 not supported",
-                                name.table
-                            ),
-                            location: None,
-                        })?;
                         let plan = self.copy_plan(&plan)?;
                         let plan = apply_table_column_aliases(
                             plan,

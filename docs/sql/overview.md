@@ -112,7 +112,7 @@ Arneb supports the following query features:
 - **Aggregations**: GROUP BY with HAVING, `GROUP BY ROLLUP`, `CUBE` and `GROUPING SETS` with `GROUPING(...)`, `FILTER (WHERE ...)`, aggregate functions (COUNT, SUM, AVG, MIN, MAX, BOOL_AND, BOOL_OR, ARRAY_AGG with DISTINCT and ORDER BY, APPROX_DISTINCT, APPROX_PERCENTILE, MAX_BY, MIN_BY, ARBITRARY, COUNT_IF, LISTAGG, and the variance family STDDEV, STDDEV_SAMP, STDDEV_POP, VARIANCE, VAR_SAMP, VAR_POP)
 - **Subqueries**: Scalar, IN, and EXISTS subqueries
 - **Arrays**: `ARRAY[...]` literals, `'{...}'::type[]` casts, `= ANY` / `<> ALL`, `UNNEST` in `FROM` (also of maps and arrays of structs) and in the SELECT list, `GENERATE_SUBSCRIPTS`, and array parameters and results over pgwire — see [Arrays](/sql/advanced#arrays)
-- **CTEs**: Common Table Expressions via `WITH` clauses
+- **CTEs**: Common Table Expressions via `WITH` clauses, also [recursive](/sql/advanced#recursive-queries) ones
 - **Set Operations**: UNION ALL, UNION, INTERSECT, EXCEPT, and `VALUES` lists
 - **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus `ROWS` frames (`6 PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`, ...) and the `WINDOW` clause — see [Window Functions](/sql/advanced#window-functions)
 - **Time travel**: `FROM orders FOR VERSION AS OF 123` and `FROM orders FOR TIMESTAMP AS OF TIMESTAMP '2026-12-01 09:00:00'` read an earlier state of an Iceberg table — see [Time Travel](/connectors/iceberg#time-travel)
@@ -122,8 +122,7 @@ Arneb supports the following query features:
 A clause of another SQL dialect that Arneb does not run is an error
 (`0A000`), never ignored: `QUALIFY`, `TABLESAMPLE`, `SELECT TOP`,
 `SELECT * EXCEPT` / `EXCLUDE` / `REPLACE`, `LIMIT ... BY`, `LIMIT 5, 10`,
-`FETCH FIRST ... WITH TIES`, `FOR UPDATE`, `SELECT INTO`, a recursive
-`WITH RECURSIVE` query and others. Hints (`/*+ ... */`) are ignored.
+`FETCH FIRST ... WITH TIES`, `FOR UPDATE`, `SELECT INTO` and others. Hints (`/*+ ... */`) are ignored.
 
 `EXPLAIN` prints the plan as text. It takes `ANALYZE`, also as
 `EXPLAIN (ANALYZE)`, and `VERBOSE`, which changes nothing; other options,

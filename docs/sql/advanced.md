@@ -46,6 +46,49 @@ FROM regional_sales
 WHERE region IN (SELECT region FROM top_regions);
 ```
 
+### Recursive queries
+
+After `WITH RECURSIVE`, a query can read itself, to walk a hierarchy or a
+graph of unknown depth:
+
+```sql
+WITH RECURSIVE reports(id, name, depth) AS (
+    SELECT id, name, 0 FROM employees WHERE manager_id IS NULL
+    UNION ALL
+    SELECT e.id, e.name, r.depth + 1
+    FROM reports r
+    JOIN employees e ON e.manager_id = r.id
+)
+SELECT * FROM reports ORDER BY depth, id;
+```
+
+The query is `base UNION [ALL] step`. The step runs over the rows of the
+base, then over the rows that run returned, and so on until a run returns
+none. As in Trino:
+
+- **The depth is limited**, to 10 steps unless `max_recursion_depth` is set.
+  A query that needs more fails with `Recursion depth limit exceeded` rather
+  than return part of its rows. Set it for a session with
+  `SET max_recursion_depth = 50` (pgwire) or
+  `SET SESSION max_recursion_depth = 50` (Trino clients), or for the whole
+  server with `ARNEB_MAX_RECURSION_DEPTH`.
+- **The plan repeats the step** for each level and for the levels before it,
+  so the tables in the step are read again each time, and the plan grows with
+  the square of the limit. Set it to what the data needs; plans stop being
+  possible at a few hundred steps. For a series of numbers or dates,
+  `UNNEST(SEQUENCE(...))` is faster.
+- **`UNION` removes duplicates at the end**, not after each step, so a cycle in
+  the data runs into the limit. Carry a depth or a path column and filter on
+  it in the step.
+- The step reads the query **once**, in its `FROM`. It may not do so in a
+  subquery of `WHERE`, on the side of an outer join that is filled with
+  NULLs, or after `EXCEPT`. The query cannot end in `ORDER BY` or `LIMIT`; put
+  those in the query that reads it.
+- The base sets the **column types**. A step whose type is wider is an error:
+  cast the column in the base, as in `SELECT CAST(1.5 AS DECIMAL(12, 1))`.
+
+Unlike in Trino, the column names after the query's name are optional.
+
 ## Window Functions
 
 Window functions compute values across a set of rows related to the current row without collapsing the result set.

@@ -422,6 +422,8 @@ pub struct CatalogManager {
     /// Set by [`CatalogManager::with_read_only`]: every write is refused,
     /// whatever the access rules allow. Views keep it.
     read_only: bool,
+    /// Set by [`CatalogManager::with_max_recursion_depth`]. Views keep it.
+    max_recursion_depth: Option<usize>,
 }
 
 /// The resolver behind direct file reads and the users allowed to use it.
@@ -535,6 +537,7 @@ impl CatalogManager {
             session_privileges: None,
             files: None,
             read_only: false,
+            max_recursion_depth: None,
         }
     }
 
@@ -549,6 +552,18 @@ impl CatalogManager {
     /// Whether [`Self::with_read_only`] is set.
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Sets how many steps a recursive query may take in this session.
+    /// `None`: the planner's default.
+    pub fn with_max_recursion_depth(mut self, depth: Option<usize>) -> Self {
+        self.max_recursion_depth = depth;
+        self
+    }
+
+    /// The depth set by [`Self::with_max_recursion_depth`].
+    pub fn max_recursion_depth(&self) -> Option<usize> {
+        self.max_recursion_depth
     }
 
     /// Lets queries read files directly through `resolver`. Views made from
@@ -678,6 +693,7 @@ impl CatalogManager {
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
             read_only: self.read_only,
+            max_recursion_depth: self.max_recursion_depth,
         }
     }
 
@@ -701,6 +717,7 @@ impl CatalogManager {
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
             read_only: self.read_only,
+            max_recursion_depth: self.max_recursion_depth,
         }
     }
 
@@ -980,6 +997,7 @@ impl CatalogManager {
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
             read_only: self.read_only,
+            max_recursion_depth: self.max_recursion_depth,
         }
     }
 
@@ -1031,6 +1049,7 @@ impl CatalogManager {
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
             read_only: self.read_only,
+            max_recursion_depth: self.max_recursion_depth,
         }
     }
 

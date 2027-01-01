@@ -109,7 +109,7 @@ an audit record
 
 ## Current status
 
-The latest release is **v0.3.10** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
+The latest release is **v0.3.11** <!-- x-release-please-version --> ([release notes](https://github.com/formosa-ventures/arneb/releases/latest), [changelog](https://github.com/formosa-ventures/arneb/blob/main/CHANGELOG.md)). Each release has prebuilt binaries for macOS and Linux ([Install](/guide/install)), a container image and a Helm chart ([Kubernetes](/guide/kubernetes)).
 
 Phases 1, 2 and 2.5 are complete. Phase 3 is in progress: what is left is on
 the [Roadmap](/story/roadmap).

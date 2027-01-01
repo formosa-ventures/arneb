@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.3.11](https://github.com/formosa-ventures/arneb/compare/v0.3.10...v0.3.11) (2027-01-01)
+
+
+### Features
+
+* **clickhouse:** push ORDER BY ... LIMIT down ([#799](https://github.com/formosa-ventures/arneb/issues/799)) ([d198b7e](https://github.com/formosa-ventures/arneb/commit/d198b7e7456ea12e1e17222c73cfa20159186d6e))
+* **embedded:** keep registered files in a database on disk ([#814](https://github.com/formosa-ventures/arneb/issues/814)) ([c374574](https://github.com/formosa-ventures/arneb/commit/c374574e9c96f5f44dc2752ca57149ba2f75dc9c)), refs [#371](https://github.com/formosa-ventures/arneb/issues/371)
+* **embedded:** merge small INSERT files in a database on disk ([#796](https://github.com/formosa-ventures/arneb/issues/796)) ([8829685](https://github.com/formosa-ventures/arneb/commit/8829685c55bcde14f761f3419caad1834905b326)), refs [#371](https://github.com/formosa-ventures/arneb/issues/371)
+* **hive:** read Hudi tables in a Hive Metastore ([#808](https://github.com/formosa-ventures/arneb/issues/808)) ([76bb92f](https://github.com/formosa-ventures/arneb/commit/76bb92f85f0eadd171c325a91a887f6d6420a65c))
+* **hudi:** read copy-on-write Hudi tables by path ([#798](https://github.com/formosa-ventures/arneb/issues/798)) ([db54eab](https://github.com/formosa-ventures/arneb/commit/db54eabe9d81b1f6d2d83039c680f49fe5f2707e))
+* **iceberg:** read deletion vectors of format v3 tables ([#803](https://github.com/formosa-ventures/arneb/issues/803)) ([f225d1a](https://github.com/formosa-ventures/arneb/commit/f225d1acc17a2ddbc2cc7d619e6615850e06cab1))
+* **oracle:** read-only Oracle connector ([#810](https://github.com/formosa-ventures/arneb/issues/810)) ([b42c1e9](https://github.com/formosa-ventures/arneb/commit/b42c1e96cb504ac4c4f3df55a7d100e76cefdd08))
+* **sql:** nth_value, percent_rank, cume_dist, array_agg(DISTINCT) ([#800](https://github.com/formosa-ventures/arneb/issues/800)) ([7729bd7](https://github.com/formosa-ventures/arneb/commit/7729bd714f5edbfde1d8f7befc2a3f0e51472bbf))
+* **sql:** run recursive WITH queries ([#797](https://github.com/formosa-ventures/arneb/issues/797)) ([7e1ba25](https://github.com/formosa-ventures/arneb/commit/7e1ba251d97dbd9d8a3d2c626fc8a73284e62bc3))
+
+
+### Bug Fixes
+
+* **embedded:** delete a data file whose write failed ([#806](https://github.com/formosa-ventures/arneb/issues/806)) ([d4da7f4](https://github.com/formosa-ventures/arneb/commit/d4da7f468c5c1a4d2c8a6fe1cb1f0344838c6da9)), refs [#371](https://github.com/formosa-ventures/arneb/issues/371)
+* **hive:** lock Iceberg tables that are unlocked in their file only ([#815](https://github.com/formosa-ventures/arneb/issues/815)) ([43d52da](https://github.com/formosa-ventures/arneb/commit/43d52da9487f3e06b311a01fde9c1b477633e583))
+* **iceberg:** read default values of columns added to v3 tables ([#807](https://github.com/formosa-ventures/arneb/issues/807)) ([7fe1f2a](https://github.com/formosa-ventures/arneb/commit/7fe1f2a61daad68ffb3fd6b94c678abd22cc9bf5))
+* **oracle:** read dates in the Gregorian calendar whatever the database's ([#813](https://github.com/formosa-ventures/arneb/issues/813)) ([d521d4d](https://github.com/formosa-ventures/arneb/commit/d521d4d31b0ec71cee71827064d7c06d2b3efa20)), refs [#745](https://github.com/formosa-ventures/arneb/issues/745)
+
+
+### Performance Improvements
+
+* **iceberg:** encode the columns of a file in parallel ([#802](https://github.com/formosa-ventures/arneb/issues/802)) ([1c15e20](https://github.com/formosa-ventures/arneb/commit/1c15e20336ce4d2327c9295b0efa2aba4ee12e99)), refs [#640](https://github.com/formosa-ventures/arneb/issues/640)
+
 ## [0.3.10](https://github.com/formosa-ventures/arneb/compare/v0.3.9...v0.3.10) (2027-01-01)
 
 

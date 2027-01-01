@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "arneb"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-catalog"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-common",
  "arrow",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-clickhouse"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -278,7 +278,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-common"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arrow",
  "async-trait",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-connectors"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-delta"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -348,7 +348,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-elasticsearch"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -371,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-engine"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -391,7 +391,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-execution"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "ahash",
  "arneb-catalog",
@@ -418,7 +418,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-hive"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -450,7 +450,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-hudi"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "apache-avro",
  "arneb-catalog",
@@ -474,7 +474,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-iceberg"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "apache-avro",
  "arneb-catalog",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-kafka"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "apache-avro",
  "arneb-catalog",
@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-mongodb"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -565,7 +565,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-mysql"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -587,7 +587,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-oracle"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -618,7 +618,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-planner"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -634,7 +634,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-postgresql"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -659,7 +659,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-protocol"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -713,7 +713,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-rdbms"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-common",
  "arneb-planner",
@@ -727,7 +727,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-rpc"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-common",
  "arrow",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-scheduler"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-common",
  "thiserror 2.0.21",
@@ -761,7 +761,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-server"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "arneb",
@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-spool"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-common",
  "arrow",
@@ -853,7 +853,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-sql-parser"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-common",
  "chrono",
@@ -864,7 +864,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-sqlserver"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-catalog",
  "arneb-common",
@@ -890,7 +890,7 @@ dependencies = [
 
 [[package]]
 name = "arneb-state"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "arneb-protocol",
  "aws-lc-rs",
@@ -2967,7 +2967,7 @@ dependencies = [
 
 [[package]]
 name = "hive-metastore"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2978,7 +2978,7 @@ dependencies = [
 
 [[package]]
 name = "hive-metastore-thrift-build"
-version = "0.3.10"
+version = "0.3.11"
 dependencies = [
  "pilota-build",
  "volo-build",

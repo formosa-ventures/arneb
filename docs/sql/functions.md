@@ -1,6 +1,6 @@
 # Functions
 
-Arneb provides 95 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
+Arneb provides 115 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
 
 Unless stated otherwise, a function returns `NULL` when any argument is `NULL`. Function names are case-insensitive.
 
@@ -8,11 +8,12 @@ Text given where a function needs a number or a date is read as `CAST` reads it,
 
 | Category | Functions |
 |---|---|
-| [Conditional](#conditional-functions) | `IF`, `TRY`, `GREATEST`, `LEAST` (plus `CASE`, `COALESCE`, `NULLIF` — see [Expressions](/sql/expressions)) |
+| [Conditional](#conditional-functions) | `IF`, `TRY`, `TYPEOF`, `GREATEST`, `LEAST` (plus `CASE`, `COALESCE`, `NULLIF` — see [Expressions](/sql/expressions)) |
 | [String](#string-functions) | `UPPER`, `LOWER`, `SUBSTRING`/`SUBSTR`, `TRIM`, `LTRIM`, `RTRIM`, `CONCAT`, `\|\|`, `CONCAT_WS`, `LENGTH`, `REPLACE`, `POSITION`, `STRPOS`, `SPLIT_PART`, `STARTS_WITH`, `REVERSE`, `LPAD`, `RPAD`, `CHR`, `CODEPOINT`, `TRANSLATE`, `LEVENSHTEIN_DISTANCE`, `HAMMING_DISTANCE` |
+| [Binary](#binary-functions) | `TO_HEX`, `FROM_HEX`, `TO_BASE64`, `FROM_BASE64`, `TO_UTF8`, `FROM_UTF8` |
 | [Regular expression](#regular-expression-functions) | `REGEXP_LIKE`, `REGEXP_EXTRACT`, `REGEXP_REPLACE`, `REGEXP_COUNT` |
 | [Math](#math-functions) | `ABS`, `ROUND`, `CEIL`/`CEILING`, `FLOOR`, `TRUNCATE`, `MOD`, `POWER`/`POW`, `SQRT`, `CBRT`, `EXP`, `LN`, `LOG2`, `LOG10`, `LOG`, `SIGN`, `PI`, `E`, `RANDOM`/`RAND`, `DEGREES`, `RADIANS`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `SINH`, `COSH`, `TANH`, `NAN`, `INFINITY`, `IS_NAN`, `IS_FINITE`, `IS_INFINITE` |
-| [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `ARRAY_JOIN`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_EXTRACT`, `JSON_EXTRACT_SCALAR`, `JSON_PARSE`, `JSON_FORMAT`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
+| [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `ARRAY_JOIN`, `MAP_KEYS`, `MAP_VALUES`, `MAP_ENTRIES`, `CARDINALITY`, `ELEMENT_AT`, `CONTAINS`, `ARRAY_POSITION`, `ARRAY_DISTINCT`, `ARRAY_SORT`, `ARRAY_MAX`, `ARRAY_MIN`, `SLICE`, `SEQUENCE`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_EXTRACT`, `JSON_EXTRACT_SCALAR`, `JSON_PARSE`, `JSON_FORMAT`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
 | [Ordered-set aggregates](#ordered-set-aggregates) | `PERCENTILE_CONT`, `PERCENTILE_DISC` (`WITHIN GROUP`) |
 | [Date and time](#date-and-time-functions) | `CURRENT_DATE`, `NOW`/`CURRENT_TIMESTAMP`/`LOCALTIMESTAMP`, `EXTRACT`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`/`WEEK_OF_YEAR`, `DAY`/`DAY_OF_MONTH`, `DAY_OF_WEEK`/`DOW`, `DAY_OF_YEAR`/`DOY`, `YEAR_OF_WEEK`/`YOW`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `DATE_TRUNC`, `DATE_ADD`, `DATE_DIFF`, `LAST_DAY_OF_MONTH`, `DATE`, `FROM_UNIXTIME`, `TO_UNIXTIME`, `DATE_FORMAT`, `DATE_PARSE`, `FORMAT_DATETIME` |
 
@@ -42,6 +43,19 @@ TRY(expression) → type of expression
 ```sql
 SELECT TRY(date_parse(raw_ts, '%Y-%m-%d'));   -- NULL for malformed rows
 SELECT TRY(chr(code_point));                  -- NULL for invalid code points
+```
+
+### TYPEOF
+
+Returns the name of the type of an expression, which is not evaluated.
+
+```sql
+TYPEOF(expr) → VARCHAR
+```
+
+```sql
+SELECT TYPEOF(CAST(1.5 AS DECIMAL(5, 2)));  -- 'decimal(5,2)'
+SELECT TYPEOF(ARRAY['a']);                  -- 'array(varchar)'
 ```
 
 ### GREATEST / LEAST
@@ -94,6 +108,7 @@ Negative starting positions count characters from the end of the string, with `-
 ```sql
 SUBSTRING(string FROM start [FOR length]) → VARCHAR
 SUBSTRING(string, start [, length]) → VARCHAR
+SUBSTRING(binary, start [, length]) → VARBINARY
 ```
 
 ```sql
@@ -140,6 +155,7 @@ Concatenates strings. Returns `NULL` if any argument is `NULL`.
 ```sql
 CONCAT(string1, string2, ...) → VARCHAR
 string1 || string2 → VARCHAR
+binary1 || binary2 → VARBINARY
 ```
 
 ```sql
@@ -165,6 +181,7 @@ Returns the number of characters in a string.
 
 ```sql
 LENGTH(string) → BIGINT
+LENGTH(binary) → BIGINT   -- the number of bytes
 ```
 
 ```sql
@@ -230,6 +247,7 @@ Reverses the characters of a string.
 
 ```sql
 REVERSE(string) → VARCHAR
+REVERSE(binary) → VARBINARY
 ```
 
 ```sql
@@ -243,6 +261,8 @@ Pad `string` on the left / right to `size` characters with `padstring` (repeated
 ```sql
 LPAD(string, size, padstring) → VARCHAR
 RPAD(string, size, padstring) → VARCHAR
+LPAD(binary, size, padbinary) → VARBINARY
+RPAD(binary, size, padbinary) → VARBINARY
 ```
 
 ```sql
@@ -289,6 +309,48 @@ HAMMING_DISTANCE(string1, string2) → BIGINT
 ```sql
 SELECT LEVENSHTEIN_DISTANCE('kitten', 'sitting');  -- 3
 SELECT HAMMING_DISTANCE('abcde', 'abxdz');         -- 2
+```
+
+## Binary Functions
+
+Conversions between `VARBINARY` and text. `CONCAT`, `LENGTH`, `SUBSTRING`, `REVERSE`, `LPAD` and `RPAD` also take a `VARBINARY`.
+
+### TO_HEX / FROM_HEX
+
+```sql
+TO_HEX(binary) → VARCHAR
+FROM_HEX(string) → VARBINARY   -- upper or lower case
+```
+
+```sql
+SELECT TO_HEX(X'ff00ab');   -- 'FF00AB'
+```
+
+### TO_BASE64 / FROM_BASE64
+
+`FROM_BASE64` also reads a text without its `=` padding.
+
+```sql
+TO_BASE64(binary) → VARCHAR
+FROM_BASE64(string) → VARBINARY
+```
+
+```sql
+SELECT TO_BASE64(X'ff00ab');  -- '/wCr'
+```
+
+### TO_UTF8 / FROM_UTF8
+
+`FROM_UTF8` puts the character U+FFFD in place of each byte sequence that is not valid UTF-8; `CAST(binary AS VARCHAR)` does not read such a value.
+
+```sql
+TO_UTF8(string) → VARBINARY
+FROM_UTF8(binary) → VARCHAR
+```
+
+```sql
+SELECT TO_HEX(TO_UTF8('é'));   -- 'C3A9'
+SELECT FROM_UTF8(X'c3a9');     -- 'é'
 ```
 
 ## Regular Expression Functions
@@ -494,16 +556,27 @@ SINH(x) COSH(x) TANH(x)  DEGREES(x)  RADIANS(x)
 
 ## Array and JSON Functions
 
-The array functions and `JSON_BUILD_OBJECT` exist mainly for PostgreSQL
-clients reading `pg_catalog`; they also work on your own tables, in standalone
-and distributed mode. Trino's JSON functions are [below](#json_extract).
+The array and map functions follow Trino. `GENERATE_SUBSCRIPTS` and
+`JSON_BUILD_OBJECT` exist mainly for PostgreSQL clients reading `pg_catalog`. Trino's JSON functions are [below](#json_extract).
 
 | Function | Result |
 |---|---|
-| `ARRAY_AGG(x [ORDER BY k [ASC\|DESC] [NULLS FIRST\|LAST], ...])` | The values of `x` in a group as an array, `NULL`s included. An empty input gives one `NULL` row (no `GROUP BY`). `DISTINCT` is refused. |
+| `ARRAY_AGG([DISTINCT] x [ORDER BY k [ASC\|DESC] [NULLS FIRST\|LAST], ...])` | The values of `x` in a group as an array, `NULL`s included. An empty input gives one `NULL` row (no `GROUP BY`). `DISTINCT` keeps each value once, `NULL` too, and allows only `x` in `ORDER BY`; it does not take `JSON`. |
 | `BOOL_AND(b)` | `true` if every non-`NULL` value is true, `NULL` for no values. The counterpart of `BOOL_OR`. |
-| `UNNEST(array)` | One row per element. |
+| `UNNEST(array)` | One row per element. For `FROM`, see [UNNEST in FROM](/sql/advanced#unnest-in-from). |
+| `MAP_KEYS(map)`, `MAP_VALUES(map)` | The keys and the values of a map as arrays, both in the same order. |
 | `ARRAY_JOIN(array, delimiter [, null_text])` | The elements of an array of `VARCHAR` as one string. `NULL` elements are left out, or written as `null_text`. |
+| `MAP_ENTRIES(map)` | The entries as an array of structs with the fields `key` and `value`. |
+| `CARDINALITY(x)` | The number of elements of an array, or entries of a map. |
+| `ELEMENT_AT(array, n)` | The element at `n`, from 1; a negative `n` counts from the end. `NULL` past the ends, an error for 0. |
+| `ELEMENT_AT(map, key)` | The value of `key`, or `NULL`. The same as `map[key]`. |
+| `CONTAINS(array, x)` | Whether an element equals `x`. `NULL` when none does but one is `NULL`. |
+| `ARRAY_POSITION(array, x)` | The position of the first element equal to `x`, from 1, or 0. |
+| `ARRAY_DISTINCT(array)` | The array without repeated elements. |
+| `ARRAY_SORT(array)` | The elements in ascending order, `NULL`s last. No comparison function. |
+| `ARRAY_MAX(array)`, `ARRAY_MIN(array)` | The largest and smallest element. `NULL` when an element is `NULL`; `NaN` only when all are. |
+| `SLICE(array, start, length)` | Up to `length` elements from `start`, which counts from the end when negative. |
+| `SEQUENCE(start, stop [, step])` | The integers from `start` to `stop`, or the days between two dates (without a step). At most 10,000. |
 | `GENERATE_SUBSCRIPTS(array, 1)` | One row per index, from 1. Only dimension 1. |
 | `JSON_BUILD_OBJECT(k1, v1, k2, v2, ...)` | A JSON object as text, e.g. `{"a" : 1, "b" : "x"}` (PostgreSQL's spacing). An odd argument count is a planning error. |
 
@@ -520,10 +593,12 @@ Rules and limits:
   [`FILTER (WHERE ...)`](/sql/advanced#filter). `array_agg` runs in a single phase
   (no partial aggregation on workers), and fails at run time over `smallint`,
   `tinyint`, `bytea` and `decimal64` values.
-- `UNNEST` and `GENERATE_SUBSCRIPTS` are accepted only as whole `SELECT`
-  items, not nested in another expression, and an argument with no type
+- In a `SELECT` list, `UNNEST` and `GENERATE_SUBSCRIPTS` are accepted only as
+  whole items, not nested in another expression, and an argument with no type
   (a bare `NULL`) is refused. Several in one `SELECT` zip by position and
   pad the shorter ones with `NULL`; a `NULL` or empty array yields no rows.
+- `CONTAINS`, `ARRAY_POSITION`, `ARRAY_DISTINCT`, `ARRAY_SORT`, `ARRAY_MAX` and
+  `ARRAY_MIN` refuse arrays whose elements are or contain maps or `JSON`.
 - `JSON_BUILD_OBJECT` returns text, not the `JSON` type; its text can be
   given to the functions below.
 - A `smallint` column compared with a literal is widened to a wider integer,
@@ -557,6 +632,11 @@ SELECT CAST(json_extract(payload, '$.items[0].price') AS DOUBLE) FROM events;
   `BIGINT` and `x` without quotes as `VARCHAR`. The targets are `VARCHAR`,
   the integer types, `REAL`, `DOUBLE`, `DECIMAL`, `BOOLEAN` and `DATE`. An
   object or array casts to none of them; use `JSON_FORMAT`.
+- `CAST` to `JSON` takes numbers, booleans, dates, timestamps, and arrays, maps
+  and structs of these and of text: `CAST(ARRAY['a', NULL] AS JSON)` is
+  `["a",null]`. A struct becomes an object with the names of its fields, and a
+  map one with its keys sorted. Text on its own is refused, because Trino makes a
+  JSON string of it and PostgreSQL parses it: use `JSON_PARSE`.
 - `=`, `<>`, `IN` (a list or a subquery), `CASE x WHEN`, joins, `PARTITION BY`
   and `COUNT(DISTINCT ...)` compare values: `1` equals `1.0`, and the order of
   an object's keys does not count.
@@ -569,8 +649,8 @@ Limits:
   value compare its text, unlike `=` and unlike Trino: `1` and `1.0` are two
   groups, and `SELECT json_parse('1') EXCEPT SELECT json_parse('1.0')` returns
   a row. Use `JSON_EXTRACT_SCALAR` or a cast there instead.
-- `CAST(x AS JSON)`, `JSON '...'` literals, casts to arrays, and `JSON`
-  columns in `CREATE TABLE` are not available.
+- `JSON '...'` literals, casts from `JSON` to arrays, and `JSON` columns in
+  `CREATE TABLE` are not available.
 
 ## Ordered-Set Aggregates
 
@@ -796,6 +876,9 @@ accepted on any function name.
 | `PG_GET_USERBYID(role_oid)` | `arneb`, the role that owns every object. `unknown (OID=n)` for any other oid. |
 | `VERSION()` | A `varchar` starting with `PostgreSQL` and the version reported by `SHOW server_version`, followed by the platform and Arneb version. |
 | `PG_TABLE_IS_VISIBLE(oid)` | `true` |
+| `PG_GET_PARTKEYDEF(oid)` | `NULL`, as the catalog exposes no PostgreSQL partition keys. `pg_class.relpartbound` is also `NULL`. |
+| `PG_TABLE_SIZE(oid)` | `NULL` of type `bigint`. Arneb has no PostgreSQL storage size for these tables, so psql leaves the size blank in `\dt+`. |
+| `PG_SIZE_PRETTY(bytes)` | Formats a `bigint` byte count using PostgreSQL 14 units from bytes to TB. For example, `10240` returns `10 kB`. |
 | `PG_IS_OTHER_TEMP_SCHEMA(oid)` | `false` |
 | `OBJ_DESCRIPTION(oid[, catalog])`, `COL_DESCRIPTION(oid, column)` | `NULL`, because Arneb stores no comments. |
 | `CURRENT_SCHEMAS(include_implicit)` | The session's search path as a `varchar` array, with `pg_catalog` first when the argument is true: `{pg_catalog,default}` and `{default}` for the default schema. |
@@ -824,9 +907,10 @@ such as `atttypid::regtype`, gives the type's name, as `FORMAT_TYPE` does.
 
 - **Time zones**: there is no session time zone. `NOW()`/`CURRENT_TIMESTAMP` and `FROM_UNIXTIME` return a zone-less `TIMESTAMP` holding UTC time, where Trino returns `TIMESTAMP WITH TIME ZONE` in the session zone. `NOW()` is read once per batch rather than once per query.
 - **Regular expressions** use the Rust `regex` engine: no look-around or back-references, and matching is always linear-time.
+- **`TYPEOF`** gives the type Arneb uses, which for a literal can differ from Trino: `1` is `bigint` (Trino: `integer`), `'abc'` is `varchar` without its length, and a timestamp literal is `timestamp(6)`.
 - **Decimal results**: `SIGN`, `TRUNCATE` and the transcendental functions return `DOUBLE` for `DECIMAL` input (Trino returns `DECIMAL` for `SIGN`/`TRUNCATE`). `RANDOM(n)` always returns `BIGINT`.
 - **Time fields of a DATE** (`HOUR(date)`, ...) return 0 instead of failing analysis.
 - **`TRY`** turns every evaluation error into `NULL`; Trino only catches a fixed set of error codes (in practice the same ones scalar evaluation raises).
 - **`GREATEST`/`LEAST` with `NaN`** use IEEE total order (`NaN` is the largest value).
 - **`FORMAT_DATETIME`** fraction widths other than 3, 6 or 9 `S` letters round up to the next of those widths.
-- Not yet available: `LEFT`/`RIGHT` (not Trino functions either), `TO_HEX`/`FROM_HEX` and other `VARBINARY` functions, `SPLIT` / `REGEXP_EXTRACT_ALL` and other array functions beyond those above, `AT TIME ZONE`, an `INTERVAL` type (intervals work only in date and timestamp arithmetic, see [Expressions](/sql/expressions#dates-timestamps-and-intervals)), other JSON functions (`JSON_ARRAY_LENGTH`, `JSON_VALUE`, ...) and URL functions.
+- Not yet available: `LEFT`/`RIGHT` (not Trino functions either), the replacement argument of `FROM_UTF8`, `MD5`, `SHA256` and other `VARBINARY` functions, `SPLIT` / `REGEXP_EXTRACT_ALL` and other array functions beyond those above, `AT TIME ZONE`, an `INTERVAL` type (intervals work only in date and timestamp arithmetic, see [Expressions](/sql/expressions#dates-timestamps-and-intervals)), other JSON functions (`JSON_ARRAY_LENGTH`, `JSON_VALUE`, ...) and URL functions.

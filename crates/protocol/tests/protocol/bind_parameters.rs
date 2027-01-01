@@ -636,3 +636,163 @@ async fn a_varchar_length_cuts_a_parameter_and_leaves_its_type() {
     );
     assert_eq!(row.get::<_, &str>(0), "ab");
 }
+
+/// A text parameter is the value itself, not a SQL literal: a doubled quote,
+/// quotes around it and backslashes are part of it.
+#[tokio::test]
+async fn a_text_parameter_keeps_its_quotes() {
+    let client = connect(start_server().await).await;
+    let values = [
+        "it's", "it''s", "''", "'", "'''", "'a'", "''a''", r"a\\b", r"a\'b", r"\", " ' ", "",
+    ];
+    for sql in ["SELECT $1", "SELECT $1::text", "SELECT CAST($1 AS VARCHAR)"] {
+        let echo = client.prepare_typed(sql, &[Type::TEXT]).await.unwrap();
+        for value in values {
+            let text = client
+                .query_one(&echo, &[&crate::support::TextParam(value)])
+                .await
+                .unwrap();
+            assert_eq!(text.get::<_, &str>(0), value, "text: {sql}");
+            let binary = client.query_one(&echo, &[&value]).await.unwrap();
+            assert_eq!(binary.get::<_, &str>(0), value, "binary: {sql}");
+        }
+    }
+
+    let same = client.prepare("SELECT $1 = 'it''''s'").await.unwrap();
+    let row = client
+        .query_one(&same, &[&crate::support::TextParam("it''s")])
+        .await
+        .unwrap();
+    assert!(row.get::<_, bool>(0));
+}
+
+/// The same inside an array.
+#[tokio::test]
+async fn a_text_array_parameter_keeps_its_quotes() {
+    let client = connect(start_server().await).await;
+    let echo = client
+        .prepare_typed("SELECT $1::text[]", &[Type::TEXT_ARRAY])
+        .await
+        .unwrap();
+    let row = client
+        .query_one(
+            &echo,
+            &[&crate::support::TextParam(r#"{it''s,"'a'","''",'}"#)],
+        )
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, Vec<String>>(0), ["it''s", "'a'", "''", "'"]);
+}
+
+/// Quotes do not turn a malformed value of another type into a good one.
+#[tokio::test]
+async fn quotes_around_a_number_or_date_are_refused() {
+    let client = connect(start_server().await).await;
+    for (ty, text) in [
+        (Type::INT8, "'1'"),
+        (Type::FLOAT8, "'1.5'"),
+        (Type::NUMERIC, "'1.5'"),
+        (Type::BOOL, "'true'"),
+        (Type::DATE, "'2024-01-01'"),
+        (Type::TIMESTAMP, "'2024-01-01 00:00:00'"),
+    ] {
+        let echo = client
+            .prepare_typed("SELECT $1", std::slice::from_ref(&ty))
+            .await
+            .unwrap();
+        let error = client
+            .query_one(&echo, &[&crate::support::TextParam(text)])
+            .await
+            .expect_err(text);
+        let code = error.code().unwrap().code().to_owned();
+        assert!(["22P02", "22007"].contains(&code.as_str()), "{ty}: {code}");
+    }
+}
+
+/// A text parameter that is not UTF-8 is an error of its statement.
+#[tokio::test]
+async fn a_text_parameter_that_is_not_utf8_is_refused() {
+    #[derive(Debug)]
+    struct Latin1;
+    impl tokio_postgres::types::ToSql for Latin1 {
+        fn to_sql(
+            &self,
+            _: &Type,
+            out: &mut bytes::BytesMut,
+        ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>>
+        {
+            out.extend_from_slice(b"caf\xe9");
+            Ok(tokio_postgres::types::IsNull::No)
+        }
+        fn accepts(_: &Type) -> bool {
+            true
+        }
+        fn encode_format(&self, _: &Type) -> tokio_postgres::types::Format {
+            tokio_postgres::types::Format::Text
+        }
+        tokio_postgres::types::to_sql_checked!();
+    }
+
+    let client = connect(start_server().await).await;
+    for ty in [Type::TEXT, Type::INT8, Type::DATE] {
+        let echo = client
+            .prepare_typed("SELECT $1", std::slice::from_ref(&ty))
+            .await
+            .unwrap();
+        let error = client.query_one(&echo, &[&Latin1]).await.unwrap_err();
+        assert_eq!(error.code().unwrap().code(), "22021", "{ty}");
+    }
+    let row = client.query_one("SELECT 1", &[]).await.unwrap();
+    assert_eq!(row.get::<_, i64>(0), 1);
+}
+
+/// Bytes keep every value in both formats, and the type is inferred from a
+/// `VARBINARY` operand, as for other types.
+#[tokio::test]
+async fn bytes_bind_in_binary_and_text() {
+    let client = connect(start_server().await).await;
+    let all: Vec<u8> = (0..=255).collect();
+
+    for sql in ["SELECT $1::bytea", "SELECT CAST($1 AS VARBINARY)"] {
+        let echo = client.prepare(sql).await.unwrap();
+        assert_eq!(echo.params(), &[Type::BYTEA], "{sql}");
+        assert_eq!(echo.columns()[0].type_(), &Type::BYTEA, "{sql}");
+        for value in [Some(all.clone()), Some(vec![]), None] {
+            let row = client.query_one(&echo, &[&value]).await.unwrap();
+            assert_eq!(row.get::<_, Option<Vec<u8>>>(0), value, "{sql}");
+        }
+    }
+
+    let declared = client
+        .prepare_typed("SELECT $1", &[Type::BYTEA])
+        .await
+        .unwrap();
+    assert_eq!(declared.columns()[0].type_(), &Type::BYTEA);
+    for value in [Some(all), None] {
+        let row = client.query_one(&declared, &[&value]).await.unwrap();
+        assert_eq!(row.get::<_, Option<Vec<u8>>>(0), value);
+    }
+
+    let compared = client.prepare("SELECT X'6162' = $1").await.unwrap();
+    assert_eq!(compared.params(), &[Type::BYTEA]);
+    let row = client.query_one(&compared, &[&&b"ab"[..]]).await.unwrap();
+    assert!(row.get::<_, bool>(0));
+    for (text, equal) in [
+        (r"\x6162", true),
+        (r"\141b", true),
+        ("ab", true),
+        ("b", false),
+    ] {
+        let row = client
+            .query_one(&compared, &[&crate::support::TextParam(text)])
+            .await;
+        assert_eq!(row.unwrap().get::<_, bool>(0), equal, "{text}");
+    }
+    for text in [r"\x616", r"\xzz", r"a\b"] {
+        let error = client
+            .query_one(&compared, &[&crate::support::TextParam(text)])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().unwrap().code(), "22P02", "{text}");
+    }
+}

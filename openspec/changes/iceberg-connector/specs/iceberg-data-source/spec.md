@@ -62,3 +62,42 @@ The system SHALL apply projection pushdown, row-group statistics pruning, and ro
 #### Scenario: Type-safe filter pushdown
 - **WHEN** a pushed filter references a column whose physical type in a file differs from the table type, or compares it to a literal of a different type
 - **THEN** that filter SHALL NOT be pushed into that file's Parquet reader. The engine SHALL still evaluate it above the scan
+
+### Requirement: Time travel
+`FROM t FOR VERSION AS OF v` SHALL read the snapshot with the ID `v`, or the one
+the tag or branch named `v` points to. `FROM t FOR TIMESTAMP AS OF ts` SHALL read
+the snapshot that was current at `ts` according to the table's snapshot log. The
+columns SHALL be those of the snapshot's schema. The value SHALL be a constant
+expression.
+
+#### Scenario: Several versions in one query
+- **WHEN** a query joins a table with an earlier version of itself
+- **THEN** each scan reads its own snapshot, standalone and on workers
+
+#### Scenario: Column renamed since
+- **WHEN** a column was renamed after the snapshot that is read
+- **THEN** the query finds it under its old name only
+
+#### Scenario: No such state
+- **WHEN** the snapshot has expired, the name does not exist, or the time is before the first snapshot or in the future
+- **THEN** the query fails with SQLSTATE `22023` and reads nothing
+
+#### Scenario: Nothing to travel in
+- **WHEN** the clause is on a view, a `WITH` query, or a table of a connector that keeps no versions
+- **THEN** the query is refused
+
+### Requirement: Metadata tables
+`"t$snapshots"`, `"t$history"` and `"t$refs"` SHALL be readable for every Iceberg
+table `t`, with the names, columns and contents of Trino's.
+
+#### Scenario: Finding a snapshot
+- **WHEN** a query reads `"t$snapshots"`
+- **THEN** it returns a row for each snapshot in the table's metadata, whose `snapshot_id` can be used with `FOR VERSION AS OF`
+
+#### Scenario: Denied table
+- **WHEN** the user may not read `t`
+- **THEN** its metadata tables cannot be read either
+
+#### Scenario: Creating a table of such a name
+- **WHEN** `CREATE TABLE` names `"t$refs"`, whether or not there is a table `t`
+- **THEN** it is refused

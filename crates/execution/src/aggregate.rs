@@ -913,6 +913,7 @@ impl Accumulator for MaxAccumulator {
 /// A scalar value that supports total ordering for min/max.
 #[derive(Debug, Clone)]
 enum OrdScalar {
+    Boolean(bool),
     Int8(i8),
     Int16(i16),
     Int32(i32),
@@ -920,6 +921,7 @@ enum OrdScalar {
     Float32(f32),
     Float64(f64),
     Utf8(String),
+    Binary(Vec<u8>),
     Date32(i32),
     Decimal128(i128, u8, i8),
     Timestamp(i64, arneb_common::types::TimeUnit, Option<String>),
@@ -929,12 +931,14 @@ impl OrdScalar {
     fn heap_bytes(&self) -> usize {
         match self {
             Self::Utf8(s) | Self::Timestamp(_, _, Some(s)) => s.capacity(),
+            Self::Binary(b) => b.capacity(),
             _ => 0,
         }
     }
 
     fn to_scalar(&self) -> ScalarValue {
         match self {
+            OrdScalar::Boolean(v) => ScalarValue::Boolean(*v),
             // `ScalarValue` has no 8/16-bit integer; `scalars_to_array`
             // narrows these back to the column's declared type.
             OrdScalar::Int8(v) => ScalarValue::Int32(i32::from(*v)),
@@ -944,6 +948,7 @@ impl OrdScalar {
             OrdScalar::Float32(v) => ScalarValue::Float32(*v),
             OrdScalar::Float64(v) => ScalarValue::Float64(*v),
             OrdScalar::Utf8(v) => ScalarValue::Utf8(v.clone()),
+            OrdScalar::Binary(v) => ScalarValue::Binary(v.clone()),
             OrdScalar::Date32(v) => ScalarValue::Date32(*v),
             OrdScalar::Decimal128(v, p, s) => ScalarValue::Decimal128 {
                 value: *v,
@@ -976,6 +981,7 @@ impl PartialOrd for OrdScalar {
 impl Ord for OrdScalar {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
+            (OrdScalar::Boolean(a), OrdScalar::Boolean(b)) => a.cmp(b),
             (OrdScalar::Int8(a), OrdScalar::Int8(b)) => a.cmp(b),
             (OrdScalar::Int16(a), OrdScalar::Int16(b)) => a.cmp(b),
             (OrdScalar::Int32(a), OrdScalar::Int32(b)) => a.cmp(b),
@@ -983,6 +989,7 @@ impl Ord for OrdScalar {
             (OrdScalar::Float32(a), OrdScalar::Float32(b)) => a.total_cmp(b),
             (OrdScalar::Float64(a), OrdScalar::Float64(b)) => a.total_cmp(b),
             (OrdScalar::Utf8(a), OrdScalar::Utf8(b)) => a.cmp(b),
+            (OrdScalar::Binary(a), OrdScalar::Binary(b)) => a.cmp(b),
             (OrdScalar::Date32(a), OrdScalar::Date32(b)) => a.cmp(b),
             (OrdScalar::Decimal128(a, _, _), OrdScalar::Decimal128(b, _, _)) => a.cmp(b),
             (OrdScalar::Timestamp(a, _, _), OrdScalar::Timestamp(b, _, _)) => a.cmp(b),
@@ -998,6 +1005,12 @@ fn ord_input_payload_bytes(values: &ArrayRef) -> usize {
             .iter()
             .flatten()
             .map(str::len)
+            .sum(),
+        datatypes::DataType::Binary => values
+            .as_binary::<i32>()
+            .iter()
+            .flatten()
+            .map(<[u8]>::len)
             .sum(),
         datatypes::DataType::Timestamp(_, Some(zone)) => {
             zone.len() * (values.len() - values.null_count())
@@ -1016,7 +1029,9 @@ fn ord_state_as_input(
 ) -> Result<Option<(Vec<u32>, ArrayRef)>, ExecutionError> {
     if !matches!(
         input_type,
-        datatypes::DataType::Utf8 | datatypes::DataType::Timestamp(_, Some(_))
+        datatypes::DataType::Utf8
+            | datatypes::DataType::Binary
+            | datatypes::DataType::Timestamp(_, Some(_))
     ) {
         return Ok(None);
     }
@@ -1048,6 +1063,7 @@ pub(crate) fn exact_array(
 fn extract_ordscalar(arr: &ArrayRef, index: usize) -> Result<OrdScalar, ExecutionError> {
     use arrow::datatypes::DataType::*;
     match arr.data_type() {
+        Boolean => Ok(OrdScalar::Boolean(arr.as_boolean().value(index))),
         Int8 => {
             let a = arr.as_primitive::<datatypes::Int8Type>();
             Ok(OrdScalar::Int8(a.value(index)))
@@ -1076,6 +1092,9 @@ fn extract_ordscalar(arr: &ArrayRef, index: usize) -> Result<OrdScalar, Executio
             let a = arr.as_string::<i32>();
             Ok(OrdScalar::Utf8(a.value(index).to_string()))
         }
+        Binary => Ok(OrdScalar::Binary(
+            arr.as_binary::<i32>().value(index).to_vec(),
+        )),
         Date32 => {
             let a = arr.as_primitive::<datatypes::Date32Type>();
             Ok(OrdScalar::Date32(a.value(index)))
@@ -1148,12 +1167,7 @@ pub(crate) fn create_accumulator(
         "MAX" => Box::new(MaxAccumulator::new()),
         "BOOL_OR" => Box::new(BoolOrAccumulator::new()),
         "BOOL_AND" => Box::new(BoolAndAccumulator::new()),
-        "ARRAY_AGG" if distinct => {
-            return Err(ExecutionError::InvalidOperation(
-                "ARRAY_AGG(DISTINCT) is not supported".to_string(),
-            ))
-        }
-        "ARRAY_AGG" => Box::new(ArrayAggAccumulator::default()),
+        "ARRAY_AGG" => return Ok(Box::new(ArrayAggAccumulator::new(distinct))),
         "PERCENTILE_CONT" | "PERCENTILE_DISC" if distinct => {
             return Err(ExecutionError::InvalidOperation(format!(
                 "{upper}(DISTINCT) is not supported"
@@ -1480,7 +1494,10 @@ struct ArrayAggRow {
 #[derive(Debug, Default)]
 struct ArrayAggBuffer {
     rows: Vec<ArrayAggRow>,
-    /// Approximate heap bytes `rows` holds, for memory accounting.
+    /// `DISTINCT`: the values of `rows`.
+    seen: FastHashSet<DistinctKey>,
+    /// Approximate heap bytes `rows` and `seen` hold, for memory accounting.
+    /// The grouped state keeps a total of its own.
     bytes: usize,
 }
 
@@ -1527,26 +1544,51 @@ fn unpack_array_agg(
 }
 
 impl ArrayAggBuffer {
+    /// Whether `DISTINCT` keeps a row of `value`, which is then seen. Adds
+    /// what that takes to `bytes`.
+    fn is_new(&mut self, value: &ScalarValue, bytes: &mut usize) -> bool {
+        let key = DistinctKey(value.clone());
+        let entry = key.entry_bytes();
+        let new = self.seen.insert(key);
+        if new {
+            *bytes += entry;
+        }
+        new
+    }
+
     fn push(&mut self, row: ArrayAggRow) {
         self.bytes += row.bytes();
         self.rows.push(row);
     }
 
-    /// Appends copies of `other`'s rows; returns the bytes added.
-    fn extend_from(&mut self, other: &ArrayAggBuffer) -> usize {
-        self.rows.extend(other.rows.iter().cloned());
-        self.bytes += other.bytes;
-        other.bytes
+    /// Appends copies of `other`'s rows.
+    fn extend_from(&mut self, other: &ArrayAggBuffer, distinct: bool) {
+        for row in &other.rows {
+            self.push_kept(row.clone(), distinct);
+        }
     }
 
-    fn push_batch(&mut self, packed: &arrow::array::StructArray) -> Result<(), ExecutionError> {
+    fn push_kept(&mut self, row: ArrayAggRow, distinct: bool) {
+        let mut bytes = 0;
+        if !distinct || self.is_new(&row.value, &mut bytes) {
+            self.bytes += bytes;
+            self.push(row);
+        }
+    }
+
+    fn push_batch(
+        &mut self,
+        packed: &arrow::array::StructArray,
+        distinct: bool,
+    ) -> Result<(), ExecutionError> {
         let cols = packed.columns();
         for i in (0..packed.len()).filter(|&i| packed.is_valid(i)) {
             let scalar = |c: &ArrayRef| crate::operator::extract_scalar(c, i);
-            self.push(ArrayAggRow {
+            let row = ArrayAggRow {
                 value: scalar(&cols[0])?,
                 keys: cols[1..].iter().map(scalar).collect::<Result<_, _>>()?,
-            });
+            };
+            self.push_kept(row, distinct);
         }
         Ok(())
     }
@@ -1628,11 +1670,21 @@ pub(crate) fn cmp_scalar(a: &ScalarValue, b: &ScalarValue) -> std::cmp::Ordering
     }
 }
 
-/// `array_agg(value [ORDER BY keys])` for one group.
+/// `array_agg([DISTINCT] value [ORDER BY keys])` for one group.
 #[derive(Debug, Default)]
 pub(crate) struct ArrayAggAccumulator {
+    distinct: bool,
     shape: Option<ArrayAggShape>,
     buffer: ArrayAggBuffer,
+}
+
+impl ArrayAggAccumulator {
+    fn new(distinct: bool) -> Self {
+        Self {
+            distinct,
+            ..Self::default()
+        }
+    }
 }
 
 impl Accumulator for ArrayAggAccumulator {
@@ -1643,7 +1695,7 @@ impl Accumulator for ArrayAggAccumulator {
     fn update_batch(&mut self, values: &ArrayRef) -> Result<(), ExecutionError> {
         let (shape, packed) = unpack_array_agg(values)?;
         self.shape.get_or_insert(shape);
-        self.buffer.push_batch(packed)
+        self.buffer.push_batch(packed, self.distinct)
     }
 
     fn merge(&mut self, other: &dyn Accumulator) -> Result<(), ExecutionError> {
@@ -1658,7 +1710,7 @@ impl Accumulator for ArrayAggAccumulator {
         if self.shape.is_none() {
             self.shape = other.shape.clone();
         }
-        self.buffer.extend_from(&other.buffer);
+        self.buffer.extend_from(&other.buffer, self.distinct);
         Ok(())
     }
 
@@ -1668,6 +1720,7 @@ impl Accumulator for ArrayAggAccumulator {
 
     fn reset(&mut self) {
         self.buffer.rows.clear();
+        self.buffer.seen.clear();
         self.buffer.bytes = 0;
     }
 
@@ -1679,14 +1732,26 @@ impl Accumulator for ArrayAggAccumulator {
 /// Per-group `array_agg`.
 #[derive(Debug, Default)]
 pub(crate) struct GroupedArrayAggAccumulator {
+    distinct: bool,
     payload_bytes: usize,
     shape: Option<ArrayAggShape>,
     groups: Vec<ArrayAggBuffer>,
 }
 
 impl GroupedArrayAggAccumulator {
+    fn new(distinct: bool) -> Self {
+        Self {
+            distinct,
+            ..Self::default()
+        }
+    }
+
     fn push_row(&mut self, group: usize, row: ArrayAggRow) {
-        let rows = &mut self.groups[group].rows;
+        let buffer = &mut self.groups[group];
+        if self.distinct && !buffer.is_new(&row.value, &mut self.payload_bytes) {
+            return;
+        }
+        let rows = &mut buffer.rows;
         self.payload_bytes += vec_bytes(&row.keys, 0)
             + row.keys.iter().map(scalar_heap_bytes).sum::<usize>()
             + scalar_heap_bytes(&row.value);
@@ -1711,7 +1776,20 @@ impl GroupedAccumulator for GroupedArrayAggAccumulator {
         let mut counts = std::collections::HashMap::<u32, usize>::new();
         let mut bytes = self.heap_bytes(groups);
         let kept = ids.iter().enumerate().filter(|(i, _)| packed.is_valid(*i));
+        let mut new = FastHashSet::default();
         for (i, &id) in kept {
+            if self.distinct {
+                let key = DistinctKey(crate::operator::extract_scalar(packed.column(0), i)?);
+                let held = self.groups.get(id as usize);
+                if held.is_some_and(|g| g.seen.contains(&key)) {
+                    continue;
+                }
+                let entry = key.entry_bytes();
+                if !new.insert((id, key)) {
+                    continue;
+                }
+                bytes += entry;
+            }
             *counts.entry(id).or_default() += 1;
             bytes += (packed.num_columns() - 1) * size_of::<ScalarValue>();
             for col in packed.columns() {
@@ -1781,6 +1859,8 @@ impl GroupedAccumulator for GroupedArrayAggAccumulator {
     fn release_payloads(&mut self, groups: std::ops::Range<usize>) {
         for group in &mut self.groups[groups] {
             let rows = std::mem::take(&mut group.rows);
+            let seen = std::mem::take(&mut group.seen);
+            self.payload_bytes -= seen.iter().map(DistinctKey::entry_bytes).sum::<usize>();
             self.payload_bytes -= vec_bytes(&rows, 0);
             for row in rows {
                 self.payload_bytes -= vec_bytes(&row.keys, 0)
@@ -3348,6 +3428,10 @@ pub(crate) fn create_grouped_accumulator(
     if let Some(pick) = Pick::from_name(&upper) {
         return Ok(Box::new(GroupedPickAccumulator::new(pick)));
     }
+    // It keeps its rows in order, NULL too, so it drops repeated ones itself.
+    if upper == "ARRAY_AGG" {
+        return Ok(Box::new(GroupedArrayAggAccumulator::new(distinct)));
+    }
     if distinct && !is_count_star && upper != "MIN" && upper != "MAX" {
         // Refuses the functions that have no DISTINCT form.
         create_accumulator(func_name, false, true)?;
@@ -3367,7 +3451,6 @@ pub(crate) fn create_grouped_accumulator(
         "MAX" => Box::new(GroupedMaxAccumulator::new()),
         "BOOL_OR" => Box::new(GroupedBoolOrAccumulator::new()),
         "BOOL_AND" => Box::new(GroupedBoolAndAccumulator::default()),
-        "ARRAY_AGG" => Box::new(GroupedArrayAggAccumulator::default()),
         "APPROX_PERCENTILE" => Box::new(GroupedApproxPercentileAccumulator::default()),
         "PERCENTILE_CONT" => Box::new(GroupedPercentileAccumulator::new(true)),
         "PERCENTILE_DISC" => Box::new(GroupedPercentileAccumulator::new(false)),
@@ -3717,6 +3800,9 @@ pub(crate) fn scalar_from_array(
         LargeUtf8 => Ok(ScalarValue::Utf8(
             arr.as_string::<i64>().value(index).to_string(),
         )),
+        Binary => Ok(ScalarValue::Binary(
+            arr.as_binary::<i32>().value(index).to_vec(),
+        )),
         Boolean => Ok(ScalarValue::Boolean(arr.as_boolean().value(index))),
         Date32 => Ok(ScalarValue::Date32(
             arr.as_primitive::<datatypes::Date32Type>().value(index),
@@ -3840,14 +3926,22 @@ mod tests {
         state_round_trips(
             Box::new(GroupedArrayAggAccumulator::default()),
             &ids,
-            packed,
+            packed.clone(),
         );
         let unordered = pack_array_agg_input(strings.clone(), vec![], None).unwrap();
         state_round_trips(
             Box::new(GroupedArrayAggAccumulator::default()),
             &ids,
-            unordered,
+            unordered.clone(),
         );
+        for repeated in [packed, unordered] {
+            let twice = arrow::compute::concat(&[&repeated, &repeated]).unwrap();
+            state_round_trips(
+                Box::new(GroupedArrayAggAccumulator::new(true)),
+                &[ids, ids].concat(),
+                twice,
+            );
+        }
         let fraction: ArrayRef = Arc::new(arrow::array::Float64Array::from(vec![0.4; 8]));
         let small: ArrayRef = Arc::new(arrow::array::Int8Array::from(vec![
             Some(5),
@@ -3965,6 +4059,99 @@ mod tests {
         grouped.add_input(&[0, 1, 1], &values).unwrap();
         assert_eq!(grouped.evaluate(0).unwrap(), ScalarValue::Int64(0));
         assert_eq!(grouped.evaluate(1).unwrap(), ScalarValue::Int64(0));
+    }
+
+    /// `array_agg(DISTINCT x)` keeps the first of equal values, NULL too, in
+    /// the order they came, whichever way they reach the group.
+    #[test]
+    fn array_agg_distinct_keeps_the_first_of_equal_values() {
+        let pack = |values: Vec<Option<f64>>| {
+            let values: ArrayRef = Arc::new(Float64Array::from(values));
+            pack_array_agg_input(values, vec![], None).unwrap()
+        };
+        let first = pack(vec![Some(2.0), None, Some(-0.0), Some(2.0), Some(f64::NAN)]);
+        let second = pack(vec![Some(1.0), Some(0.0), None, Some(-f64::NAN), Some(2.0)]);
+        let text = |value: ScalarValue| format!("{value:?}");
+        let expected = text(ScalarValue::List {
+            element: Box::new(arneb_common::types::DataType::Float64),
+            values: vec![
+                ScalarValue::Float64(2.0),
+                ScalarValue::Null,
+                ScalarValue::Float64(-0.0),
+                ScalarValue::Float64(f64::NAN),
+                ScalarValue::Float64(1.0),
+            ],
+        });
+
+        let single = |batches: &[&ArrayRef]| {
+            let mut acc = create_accumulator("ARRAY_AGG", false, true).unwrap();
+            for batch in batches {
+                acc.update_batch(batch).unwrap();
+            }
+            acc
+        };
+        let mut merged = single(&[&first]);
+        merged.merge(single(&[&second]).as_ref()).unwrap();
+        for acc in [single(&[&first, &second]), merged] {
+            assert_eq!(text(acc.evaluate().unwrap()), expected);
+        }
+        let mut reused = single(&[&first]);
+        reused.reset();
+        assert_eq!(reused.heap_bytes(), 0);
+        reused.update_batch(&second).unwrap();
+        assert!(text(reused.evaluate().unwrap()).contains("Float64(2.0)"));
+
+        let grouped = |batches: &[&ArrayRef]| {
+            let mut acc = create_grouped_accumulator("ARRAY_AGG", false, true).unwrap();
+            acc.ensure_capacity(2);
+            for batch in batches {
+                let bound = acc.batch_heap_bytes(2, &[1; 5], batch).unwrap();
+                acc.add_input(&[1; 5], batch).unwrap();
+                assert!(acc.heap_bytes(2) <= bound);
+            }
+            acc
+        };
+        let mut merged = grouped(&[&first]);
+        merged
+            .merge_from(grouped(&[&second]).as_ref(), &[0, 1])
+            .unwrap();
+        for acc in [grouped(&[&first, &second]), merged] {
+            assert_eq!(acc.evaluate(0).unwrap(), ScalarValue::Null);
+            assert_eq!(text(acc.evaluate(1).unwrap()), expected);
+        }
+        // A repeated batch takes no more memory.
+        let mut acc = grouped(&[&first]);
+        let held = acc.heap_bytes(2);
+        acc.add_input(&[1; 5], &first).unwrap();
+        assert_eq!(acc.heap_bytes(2), held);
+    }
+
+    /// MIN and MAX of booleans: false is less than true.
+    #[test]
+    fn min_and_max_of_booleans() {
+        use arrow::array::BooleanArray;
+        let values: ArrayRef = Arc::new(BooleanArray::from(vec![
+            Some(true),
+            None,
+            Some(false),
+            Some(true),
+            None,
+        ]));
+        for (name, all) in [("MIN", false), ("MAX", true)] {
+            let mut single = create_accumulator(name, false, false).unwrap();
+            single.update_batch(&values).unwrap();
+            assert_eq!(single.evaluate().unwrap(), ScalarValue::Boolean(all));
+            let mut grouped = create_grouped_accumulator(name, false, false).unwrap();
+            grouped.ensure_capacity(3);
+            grouped.add_input(&[0, 0, 0, 1, 2], &values).unwrap();
+            let got: Vec<_> = (0..3).map(|g| grouped.evaluate(g).unwrap()).collect();
+            let expected = [
+                ScalarValue::Boolean(all),
+                ScalarValue::Boolean(true),
+                ScalarValue::Null,
+            ];
+            assert_eq!(got, expected, "{name}");
+        }
     }
 
     /// `array_agg` keeps every input value, so it reports them for memory
@@ -4230,7 +4417,6 @@ mod tests {
         grouped.add_input(&[1, 1, 1], &packed).unwrap();
         assert_eq!(grouped.evaluate(1).unwrap(), want);
         assert_eq!(grouped.evaluate(0).unwrap(), ScalarValue::Null);
-        assert!(create_accumulator("ARRAY_AGG", false, true).is_err());
     }
 
     /// Grouped percentiles keep every input value until the end, so they
@@ -5018,7 +5204,6 @@ mod tests {
             state_round_trips(new(), &ids, values.clone());
         }
         assert!(create_grouped_accumulator("STDDEV", false, true).is_err());
-        assert!(create_grouped_accumulator("ARRAY_AGG", false, true).is_err());
     }
 
     #[test]

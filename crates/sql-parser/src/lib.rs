@@ -18,17 +18,20 @@
 //! passes) should use [`Span::empty()`].
 
 pub mod ast;
+mod bare_values;
 mod clauses;
 mod convert;
 mod nesting;
+mod recursion;
+mod table_version;
 
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
-use sqlparser::tokenizer::{TokenWithSpan, Tokenizer};
+use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer};
 
 use arneb_common::error::ParseError;
 use arneb_common::stack::with_parser_stack;
-use arneb_common::types::TableReference;
+use arneb_common::types::{DataType, TableReference};
 
 pub use ast::*;
 /// Re-export of sqlparser's [`Span`] and [`Location`] so downstream
@@ -55,6 +58,42 @@ pub fn parse(sql: &str) -> Result<Statement, ParseError> {
     })
 }
 
+/// Parse a list of columns with their types, `code VARCHAR, "unit price"
+/// DECIMAL(10,2)`, as `read_csv` takes it in its `types` option.
+///
+/// # Errors
+///
+/// Returns [`ParseError::InvalidSyntax`] for text that is no such list, a
+/// column given twice (names match ignoring case) or a precision or scale out
+/// of range, and [`ParseError::UnsupportedFeature`] for a type Arneb does not
+/// have or a `VARCHAR` with a length, which would not be applied.
+pub fn parse_column_types(text: &str) -> Result<Vec<(String, DataType)>, ParseError> {
+    with_tokens(text, |tokens: Vec<TokenWithSpan>| {
+        let mut parser = Parser::new(&GenericDialect {})
+            .with_recursion_limit(nesting::PARSER_RECURSION)
+            .with_tokens_with_locations(tokens);
+        let mut columns: Vec<(String, DataType)> = Vec::new();
+        loop {
+            let name = parser.parse_identifier().map_err(syntax_error)?.value;
+            let data_type = parser.parse_data_type().map_err(syntax_error)?;
+            if columns
+                .iter()
+                .any(|(other, _)| other.to_lowercase() == name.to_lowercase())
+            {
+                return Err(ParseError::InvalidSyntax(format!(
+                    "column {name} is given twice"
+                )));
+            }
+            columns.push((name, convert::convert_column_type(data_type)?));
+            if !parser.consume_token(&Token::Comma) {
+                break;
+            }
+        }
+        parser.expect_token(&Token::EOF).map_err(syntax_error)?;
+        Ok(columns)
+    })
+}
+
 fn with_tokens<T>(
     sql: &str,
     consume: impl FnOnce(Vec<TokenWithSpan>) -> Result<T, ParseError>,
@@ -76,10 +115,20 @@ fn syntax_error(e: ParserError) -> ParseError {
 }
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement, ParseError> {
-    let statements = Parser::new(&GenericDialect {})
-        .with_recursion_limit(nesting::PARSER_RECURSION)
-        .with_tokens_with_locations(tokens)
-        .parse_statements()
+    let (tokens, versions) = table_version::take(tokens).map_err(syntax_error)?;
+    let parse = |tokens| {
+        Parser::new(&GenericDialect {})
+            .with_recursion_limit(nesting::PARSER_RECURSION)
+            .with_tokens_with_locations(tokens)
+            .parse_statements()
+    };
+    // Only text that does not parse as it is: `values` can also be a name.
+    let bare = bare_values::may_have(&tokens).then(|| tokens.clone());
+    let statements = parse(tokens)
+        .or_else(|error| match bare.and_then(bare_values::with_parentheses) {
+            Some(tokens) => parse(tokens),
+            None => Err(error),
+        })
         .map_err(syntax_error)?;
 
     if statements.is_empty() {
@@ -92,7 +141,9 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
         ));
     }
 
-    Ok(statements.into_iter().next().unwrap())
+    let mut statement = statements.into_iter().next().unwrap();
+    table_version::attach(&mut statement, versions)?;
+    Ok(statement)
 }
 
 /// Collect table references in traversal order, excluding visible CTE names.
@@ -102,7 +153,26 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
 ///
 /// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
 pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
+    Ok(statement_references(sql)?.tables)
+}
+
+/// Routing information collected before conversion to Arneb's SQL subset.
+#[derive(Debug)]
+pub struct StatementReferences {
+    /// Table references in traversal order, excluding visible CTE names.
+    pub tables: Vec<TableReference>,
+    /// Whether the first token after whitespace and comments is SELECT.
+    pub starts_with_select: bool,
+}
+
+/// Collect table references and identify leading SELECTs in the same pass.
+///
+/// # Errors
+///
+/// Returns a parse error for invalid syntax, excessive nesting or multiple statements.
+pub fn statement_references(sql: &str) -> Result<StatementReferences, ParseError> {
     use sqlparser::ast::{ObjectName, Query, VisitMut, VisitorMut};
+    use sqlparser::keywords::Keyword;
     use sqlparser::tokenizer::Token;
     use std::ops::ControlFlow;
 
@@ -158,6 +228,11 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
     }
 
     with_tokens(sql, |mut tokens: Vec<TokenWithSpan>| {
+        let starts_with_select = matches!(
+            tokens.iter().find(|t: &&TokenWithSpan| !matches!(t.token, Token::Whitespace(_))),
+            Some(TokenWithSpan { token: Token::Word(word), .. }) if word.keyword == Keyword::SELECT
+        );
+
         // PostgreSQL drivers use ~~ with ESCAPE. The generic dialect only
         // accepts ESCAPE after LIKE. Normalize the operator for routing only.
         for token in &mut tokens {
@@ -171,7 +246,10 @@ pub fn referenced_tables(sql: &str) -> Result<Vec<TableReference>, ParseError> {
 
         let _ = statement.visit(&mut collector);
 
-        Ok(collector.tables)
+        Ok(StatementReferences {
+            tables: collector.tables,
+            starts_with_select,
+        })
     })
 }
 
@@ -316,13 +394,42 @@ fn byte_offset(sql: &str, line_starts: &[usize], at: Location) -> Option<usize> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arneb_common::types::{DataType, ScalarValue};
+    use arneb_common::types::ScalarValue;
 
     /// Helper to extract the SelectBody from a query (panics if it's a set operation).
     fn select_body(query: &Query) -> &SelectBody {
         match &query.body {
             QueryBody::Select(body) => body,
             other => panic!("expected Select body, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn column_types_are_a_list_of_names_and_types() {
+        let decimal = |precision, scale| DataType::Decimal128 { precision, scale };
+        assert_eq!(
+            parse_column_types("code VARCHAR, \"Unit Price\" decimal(10, 2),d NUMERIC(38)")
+                .unwrap(),
+            [
+                ("code".to_string(), DataType::Utf8),
+                ("Unit Price".to_string(), decimal(10, 2)),
+                ("d".to_string(), decimal(38, 0)),
+            ]
+        );
+        for text in [
+            "",
+            "a",
+            "a INT,",
+            "a INT b INT",
+            "a INT DEFAULT 1",
+            "a INT, A INT",
+            "a VARCHAR(5)",
+            "a DECIMAL(257, 2)",
+            "a DECIMAL(5, 6)",
+            "a DECIMAL(5, -1)",
+            "a nosuchtype",
+        ] {
+            assert!(parse_column_types(text).is_err(), "{text}");
         }
     }
 
@@ -1627,6 +1734,10 @@ mod tests {
 
         let (scan, _) = files_of("SELECT * FROM read_json('logs/*.ndjson')");
         assert_eq!(scan.format, Some(FileScanFormat::Json));
+
+        let (scan, _) = files_of("SELECT * FROM read_delta('s3://lake/events')");
+        assert_eq!(scan.format, Some(FileScanFormat::Delta));
+        assert_eq!(scan.default_qualifier(), "read_delta");
     }
 
     #[test]
@@ -1637,6 +1748,7 @@ mod tests {
                 "supported table functions",
             ),
             ("SELECT * FROM read_parquet()", "needs a path"),
+            ("SELECT * FROM read_delta()", "read_delta('data/table')"),
             ("SELECT * FROM read_parquet(1)", "string literal"),
             ("SELECT * FROM read_parquet('a', 'b')", "one path"),
             ("SELECT * FROM read_csv('a', header => x)", "literal"),
@@ -2022,7 +2134,19 @@ mod tests {
             // The span covers the whole reference, from the first part on.
             assert_eq!(col_ref.span.start.column, 8, "{sql}");
         }
-        assert!(parse("SELECT a.b.c.d.e FROM t").is_err());
+        // The parts past a full name are fields of a struct column.
+        let Statement::Query { query, .. } = parse("SELECT a.b.c.d.e FROM t").unwrap() else {
+            panic!("expected Query");
+        };
+        let SelectItem::UnnamedExpr(Expr::FieldAccess { expr, field, .. }) =
+            &select_body(&query).projection[0]
+        else {
+            panic!("expected field access");
+        };
+        assert_eq!(
+            (expr.to_string().as_str(), field.as_str()),
+            ("a.b.c.d", "e")
+        );
     }
 
     #[test]
@@ -2270,6 +2394,16 @@ mod tests {
         let e = first_projection("SELECT (f(a)).x[2] FROM t");
         assert_eq!(e.to_string(), "(f(a)).x[2]");
         assert!(matches!(e, Expr::Subscript { .. }));
+        // The names before a subscript are one dotted name, as without it.
+        for name in ["t.tags", "c.s.t.tags", "c.s.t.addr.geo.tags"] {
+            let Expr::Subscript { expr, .. } =
+                first_projection(&format!("SELECT {name}[1] FROM t"))
+            else {
+                panic!("expected Subscript");
+            };
+            let plain = first_projection(&format!("SELECT {name} FROM t"));
+            assert_eq!(expr.to_string(), plain.to_string());
+        }
         let err = parse("SELECT (ARRAY[1, 2])[1:2]").unwrap_err();
         assert!(err.to_string().contains("slice"), "{err}");
     }
@@ -2591,6 +2725,15 @@ mod tests {
     }
 
     #[test]
+    fn statement_references_skip_comments_before_select() {
+        let sql = "-- ignore\n/* nested /* SELECT */ */sElEcT* FROM pg_catalog.pg_class";
+        let references = statement_references(sql).unwrap();
+
+        assert!(references.starts_with_select);
+        assert_eq!(references.tables[0].table, "pg_class");
+    }
+
+    #[test]
     fn referenced_tables_ignore_literals_and_include_subqueries() {
         let tables = referenced_tables(
             "SELECT 'pg_class' FROM example \
@@ -2652,6 +2795,10 @@ mod tests {
     fn referenced_tables_reject_invalid_or_multiple_statements() {
         for sql in [
             "",
+            "/* SELECT */",
+            "/* unclosed SELECT",
+            "\"SELECT\" * FROM pg_catalog.pg_class",
+            "'SELECT' FROM pg_catalog.pg_class",
             "SELECT 'broken",
             "SELECT * FROM",
             "SELECT 1; SELECT version()",

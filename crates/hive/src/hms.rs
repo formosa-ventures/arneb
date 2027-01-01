@@ -22,7 +22,7 @@ use arneb_common::types::ColumnInfo;
 
 use crate::datasource::HivePartition;
 use crate::metastore::{
-    extract_table_stats, hive_column, partition_column, HiveTableMeta, Metastore,
+    delta_location, extract_table_stats, hive_column, partition_column, HiveTableMeta, Metastore,
 };
 
 /// Thin wrapper around the Volo-based `hive_metastore` Thrift client.
@@ -30,7 +30,7 @@ use crate::metastore::{
 /// All methods translate Thrift errors and HMS exceptions into
 /// [`ConnectorError`] for uniform error handling.
 pub struct HmsClient {
-    client: ThriftHiveMetastoreClient,
+    pub(crate) client: ThriftHiveMetastoreClient,
 }
 
 impl fmt::Debug for HmsClient {
@@ -169,51 +169,7 @@ impl HmsClient {
     /// legacy `get_table(dbname, tbl_name)` method was removed in HMS 4.0
     /// (HIVE-26537), so Arneb must use this form to support HMS 4.x and 5.x.
     pub async fn get_table(&self, db: &str, table: &str) -> Result<HiveTableMeta, ConnectorError> {
-        let req = GetTableRequest {
-            db_name: FastStr::from(db.to_string()),
-            tbl_name: FastStr::from(table.to_string()),
-            capabilities: None,
-            cat_name: None,
-            valid_write_id_list: None,
-            get_column_stats: None,
-            processor_capabilities: None,
-            processor_identifier: None,
-            engine: None,
-            id: None,
-        };
-
-        let result =
-            self.client
-                .get_table_req(req)
-                .await
-                .map_err(|e: volo_thrift::ClientError| {
-                    ConnectorError::ConnectionFailed(format!(
-                        "HMS get_table_req({db}.{table}) failed: {e}"
-                    ))
-                })?;
-
-        let hms_table = match result {
-            MaybeException::Ok(resp) => resp.table,
-            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O2(ex)) => {
-                return Err(ConnectorError::TableNotFound(format!(
-                    "HMS get_table_req({db}.{table}): {ex:?}"
-                )));
-            }
-            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O1(ex))
-                if is_authorization_denial(&ex) =>
-            {
-                return Err(ConnectorError::TableNotFound(format!(
-                    "HMS refused get_table_req({db}.{table}): {ex:?}"
-                )));
-            }
-            // Any other `MetaException`: HMS failed to answer, which is
-            // not a missing table.
-            MaybeException::Exception(ex) => {
-                return Err(ConnectorError::ConnectionFailed(format!(
-                    "HMS get_table_req({db}.{table}) exception: {ex:?}"
-                )));
-            }
-        };
+        let hms_table = self.fetch_table(db, table).await?;
 
         // The stored names are the identity access rules are checked on:
         // refuse a response without them rather than guess at how HMS
@@ -244,8 +200,9 @@ impl HmsClient {
             .unwrap_or_default();
         let serde_lib = sd
             .serde_info
-            .and_then(|s: hive_metastore::SerDeInfo| s.serialization_lib)
-            .map(|s: FastStr| s.to_string())
+            .as_ref()
+            .and_then(|s: &hive_metastore::SerDeInfo| s.serialization_lib.as_ref())
+            .map(|s: &FastStr| s.to_string())
             .unwrap_or_default();
 
         let hms_cols = sd.cols.unwrap_or_default();
@@ -257,13 +214,22 @@ impl HmsClient {
             .map(|(key, value): (FastStr, FastStr)| (key.to_string(), value.to_string()))
             .collect();
         let (row_count, size_bytes) = extract_table_stats(&parameters);
-        let partition_columns = if arneb_iceberg::is_iceberg_table(&parameters) {
-            Vec::new()
-        } else {
-            partition_keys(&hms_table.partition_keys.unwrap_or_default())?
-        };
+        let path = sd
+            .serde_info
+            .as_ref()
+            .and_then(|serde: &hive_metastore::SerDeInfo| serde.parameters.as_ref()?.get("path"))
+            .map(|path: &FastStr| path.as_str());
+        let delta_location = delta_location(&parameters, path, &location);
+
+        let partition_columns =
+            if delta_location.is_some() || arneb_iceberg::is_iceberg_table(&parameters) {
+                Vec::new()
+            } else {
+                partition_keys(&hms_table.partition_keys.unwrap_or_default())?
+            };
 
         Ok(HiveTableMeta {
+            delta_location,
             db_name,
             table_name,
             columns,
@@ -276,6 +242,55 @@ impl HmsClient {
             column_stats: HashMap::new(),
             parameters,
         })
+    }
+
+    /// Fetch the raw HMS table, including the parameters needed for Iceberg commits.
+    pub(crate) async fn fetch_table(
+        &self,
+        db: &str,
+        table: &str,
+    ) -> Result<hive_metastore::Table, ConnectorError> {
+        let req = GetTableRequest {
+            db_name: FastStr::from(db.to_string()),
+            tbl_name: FastStr::from(table.to_string()),
+            capabilities: None,
+            cat_name: None,
+            valid_write_id_list: None,
+            get_column_stats: None,
+            processor_capabilities: None,
+            processor_identifier: None,
+            engine: None,
+            id: None,
+        };
+
+        let result =
+            self.client
+                .get_table_req(req)
+                .await
+                .map_err(|e: volo_thrift::ClientError| {
+                    ConnectorError::ConnectionFailed(format!(
+                        "HMS get_table_req({db}.{table}) failed: {e}"
+                    ))
+                })?;
+
+        match result {
+            MaybeException::Ok(resp) => Ok(resp.table),
+            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O2(ex)) => Err(
+                ConnectorError::TableNotFound(format!("HMS get_table_req({db}.{table}): {ex:?}")),
+            ),
+            MaybeException::Exception(ThriftHiveMetastoreGetTableReqException::O1(ex))
+                if is_authorization_denial(&ex) =>
+            {
+                Err(ConnectorError::TableNotFound(format!(
+                    "HMS refused get_table_req({db}.{table}): {ex:?}"
+                )))
+            }
+            // Any other `MetaException`: HMS failed to answer, which is
+            // not a missing table.
+            MaybeException::Exception(ex) => Err(ConnectorError::ConnectionFailed(format!(
+                "HMS get_table_req({db}.{table}) exception: {ex:?}"
+            ))),
+        }
     }
 
     /// Fetch every registered partition of a table: its values (one per
@@ -690,7 +705,7 @@ mod tests {
             },
             hive_metastore::FieldSchema {
                 name: Some("tags".into()),
-                r#type: Some("array<string>".into()),
+                r#type: Some("uniontype<int,string>".into()),
                 comment: None,
             },
             hive_metastore::FieldSchema {
@@ -701,7 +716,7 @@ mod tests {
         ];
 
         let columns = convert_field_schemas(&fields, "db", "tbl");
-        // array<string> should be skipped
+        // UNIONTYPE is unsupported.
         assert_eq!(columns.len(), 2);
         assert_eq!(columns[0].name, "id");
         assert_eq!(columns[0].data_type, DataType::Int32);

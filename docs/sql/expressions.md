@@ -31,8 +31,8 @@ NaN is not equal to any value, itself included, and neither less nor greater:
 a comparison with it is false, except for `<>`, which is true. So
 `x > 1e0` and `x <= 1e0` both leave out a row where `x` is NaN, and
 `NOT (x > 1e0)` keeps it. A NaN join key matches nothing. Use `is_nan(x)` to
-find NaN. For `GROUP BY`, `DISTINCT` and `ORDER BY`, NaN is a value like any
-other.
+find NaN. For `GROUP BY`, `DISTINCT`, set operations, windows and `ORDER BY`, all
+NaNs are one value, and it sorts above every number.
 
 ## Regular Expression Match Operators
 
@@ -123,6 +123,27 @@ SELECT DATE '2000-01-01' - o_orderdate FROM orders;   -- days
   where two meet in `CASE`, `COALESCE` or a `UNION`. Nanoseconds reach only
   from 1677 to 2262: a column value outside that range next to a nanosecond
   column is an error, a literal is just an earlier or later date.
+
+## Binary Values
+
+`X'65683F'` is a `VARBINARY` literal, as in Trino: two hexadecimal digits for
+each byte, with white space allowed between them.
+
+```sql
+SELECT id FROM files WHERE checksum = X'9f86d081';
+```
+
+- `VARBINARY` values compare byte by byte, a shorter value before a longer one
+  it starts. They work as join keys and in `IN`, `GROUP BY`, `ORDER BY`,
+  `MIN` and `MAX`.
+- A quoted string is not converted: `checksum = 'abc'` is an error. Write
+  `CAST('abc' AS VARBINARY)`, the bytes of the text in UTF-8.
+- `'\x6162'::bytea` reads PostgreSQL's text form of the bytes instead. It works
+  on string literals and parameters only.
+- `||`, `LENGTH`, `SUBSTRING`, `REVERSE`, `LPAD` and `RPAD` work on the bytes:
+  `X'ff' || X'fe'` is `X'fffe'`. Any other string function, and `||` with a
+  string, reads the value as UTF-8 text. Bytes that are not UTF-8 are an error
+  there.
 
 ## Logical Operators
 
@@ -300,14 +321,34 @@ SELECT * FROM orders WHERE shipped_at IS NULL;
 SELECT * FROM users WHERE email IS NOT NULL;
 ```
 
+## IS DISTINCT FROM
+
+`a IS DISTINCT FROM b` is `a <> b` with `NULL` as a value like any other, and
+`a IS NOT DISTINCT FROM b` is `a = b` that way. Neither is ever NULL.
+
+| `a` | `b` | `a = b` | `a IS NOT DISTINCT FROM b` |
+|-----|-----|---------|----------------------------|
+| `1` | `1` | true | true |
+| `1` | `NULL` | NULL | false |
+| `NULL` | `NULL` | NULL | true |
+| `nan()` | `nan()` | false | true |
+
+```sql
+SELECT * FROM orders WHERE status IS DISTINCT FROM 'shipped';   -- NULL too
+```
+
+As the only condition of a join it compares every pair of rows, so give a
+join of large tables an `=` condition too. The condition of an `EXISTS`
+subquery on the outer row needs an `=` as well.
+
 ## ARRAY constructor and ANY / ALL
 
-`ARRAY[a, b, ...]` builds a one-dimensional array. The elements must have
+`ARRAY[a, b, ...]` builds an array. The elements must have
 one common type (integers widen to the widest integer or to `double`; text
 stays text); `NULL` elements are allowed. Over pgwire an array is sent as a
 PostgreSQL array literal (`{1,2,NULL}`), quoting elements that are empty,
-contain a comma, quote, backslash, brace or whitespace, are `NULL` text, or
-are nested. Over the Trino protocol it is an `array(...)` of its element
+contain a comma, quote, backslash, brace or whitespace, or are `NULL` text; an
+array of arrays is [JSON](#nested-values-in-results). Over the Trino protocol it is an `array(...)` of its element
 type, which the Python client returns as a `list`.
 
 ```sql
@@ -336,28 +377,49 @@ WHERE nspname = (pg_catalog.current_schemas(true))[1];
 
 - A position out of range (including `0` and negative positions) gives
   `NULL`, as does a `NULL` array or a `NULL` position.
-- The position must be an integer. Slices (`a[1:2]`) are refused, and
-  arrays have one dimension, so `a[1][1]` is a type error.
+- The position must be an integer. Slices (`a[1:2]`) are refused.
+  `a[1][2]` reads an array of arrays.
 
-## Composite Field Access
+### Map subscripts
 
-`(expr).field` reads one field of a composite (row) value. In Arneb the
-composite values come from `information_schema._pg_expandarray(array)`, a
-set-returning function that yields one `(x, n)` row per element (the
-element and its 1-based position), which PostgreSQL drivers use to list key
-columns:
+`map[key]` is the value of a key, and `NULL` if the map does not have it (Trino
+raises an error there). The key must fit the type of the map's keys.
 
 ```sql
-SELECT (information_schema._pg_expandarray(ARRAY[7, 8])).n;   -- 1, 2
-SELECT (k.e).x, (k.e).n
-FROM (SELECT information_schema._pg_expandarray(ARRAY[7, 8]) AS e) k;
+SELECT attrs['browser'] FROM read_parquet('events.parquet');
 ```
 
-- An unaliased `(expr).field` column is named after the field, as in
-  PostgreSQL.
-- An unknown field is an error naming it. A composite value itself cannot be
-  sent to a client: selecting `_pg_expandarray(...)` without a field fails
-  with `composite values are not supported over pgwire`.
+A value that is or contains a map cannot be a key of `GROUP BY`, `DISTINCT`,
+`UNION`, `INTERSECT`, `EXCEPT`, `PARTITION BY` or `ORDER BY`. Use the values:
+`GROUP BY attrs['browser']`.
+
+## Struct Fields
+
+A dot reads a field of a struct (row) column, at any depth:
+
+```sql
+SELECT addr.city, u.addr.geo.lat, u.items[1].sku FROM users u;
+```
+
+- A dotted name is a column first: with a table `addr` in `FROM` that has a
+  column `city`, `addr.city` is that column. `(addr).city` and
+  `u.addr.city` are always the field.
+- Field names match ignoring case. If several fields differ only in case, the
+  one spelled as written is taken.
+- An unaliased field is named after the field. An unknown field is an error
+  naming it.
+- An expression other than a column needs parentheses. PostgreSQL drivers list
+  key columns this way, with a function that yields one `(x, n)` row per
+  element: `(information_schema._pg_expandarray(ARRAY[7, 8])).n`.
+
+## Nested values in results
+
+| Value | pgwire | Trino protocol |
+|---|---|---|
+| Array of numbers, text, dates, ... | PostgreSQL array, `{1,2,NULL}` | `array(...)` |
+| Struct | `json`, `{"city":"TPE","zip":100}` | `row(...)` |
+| Map | `json`, `{"a":1}`, the keys as text | `map(...)` |
+| Array of arrays, structs or maps | `json`, `[[1,2],[3]]` | `array(...)` |
 
 ## Subquery Expressions
 

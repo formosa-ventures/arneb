@@ -442,6 +442,7 @@ async fn statistics_cover_every_row_group() {
     // Every batch closes its row group.
     let limits = Limits {
         row_group_bytes: 1,
+        pending_bytes: 0,
         ..Default::default()
     };
     let mut writer = env.writer(&fields(&columns), limits);
@@ -638,6 +639,7 @@ fn small_limits() -> Limits {
     Limits {
         file_bytes: 400_000,
         row_group_bytes: 100_000,
+        pending_bytes: 10_000,
         min_row_group_bytes: 10_000,
         part_bytes: 32_000,
         parts: 2,

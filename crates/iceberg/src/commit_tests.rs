@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use crate::commit::{Append, TableState};
 use crate::manifest_writer::{read_manifest_list_entries, NewDataFile};
 use crate::rest::{RestCatalogConfig, RestClient};
+use crate::table_catalog::TableCatalog;
 
 /// What happens to one commit request.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -361,7 +362,7 @@ impl Env {
     }
 
     async fn state(&self) -> TableState {
-        let state = TableState::load(&self.client, "s", "t").await;
+        let state = TableCatalog::load(&self.client, "s", "t").await;
         state.unwrap().unwrap()
     }
 
@@ -382,7 +383,7 @@ impl Env {
             ..Default::default()
         }];
         let append = Append {
-            client: &self.client,
+            catalog: &self.client,
             storage: &self.storage,
             namespace: "s",
             table: "t",

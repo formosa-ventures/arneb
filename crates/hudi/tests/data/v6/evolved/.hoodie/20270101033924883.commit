@@ -1,0 +1,8 @@
+{
+  "partitionToWriteStats" : { },
+  "compacted" : false,
+  "extraMetadata" : {
+    "schema" : "{\"type\":\"record\",\"name\":\"t_evolved_record\",\"namespace\":\"hoodie.t_evolved\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"n\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"s\",\"type\":[\"null\",{\"type\":\"record\",\"name\":\"s\",\"namespace\":\"hoodie.t_evolved.t_evolved_record\",\"fields\":[{\"name\":\"a\",\"type\":[\"null\",\"int\"],\"default\":null}]}],\"default\":null},{\"name\":\"added\",\"type\":[\"null\",\"string\"],\"default\":null}]}"
+  },
+  "operationType" : "ALTER_SCHEMA"
+}

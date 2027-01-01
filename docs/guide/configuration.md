@@ -159,6 +159,7 @@ runs the in-binary defaults.
 | Data-parallel scan | on | `ARNEB_DATA_PARALLEL_SCAN=0` | Splits a fact-table scan across all workers (M×N fan-out) instead of one worker per table. |
 | Broadcast build-side swap | on | `ARNEB_BROADCAST_BUILD_SIDE_SWAP=0` | Builds the estimated-smaller side of a broadcast join and streams the larger side. |
 | Broadcast build cap | `1000000000` bytes | `ARNEB_BROADCAST_MAX_BUILD_BYTES=<bytes>` (`0` disables broadcast) | Largest estimated build side that is broadcast rather than hash-partitioned. |
+| Recursion depth | `10` steps | `ARNEB_MAX_RECURSION_DEPTH=<steps>` | How many steps a [recursive query](/sql/advanced#recursive-queries) may take in a session that does not set `max_recursion_depth`. Trino's default. The plan grows with its square. |
 | Scan batch size | `16384` rows | `ARNEB_SCAN_BATCH_SIZE=<rows>` | Arrow batch size for file and Hive scans; larger amortises per-batch overhead at the cost of in-flight memory. |
 | Scan back-pressure | on | `ARNEB_SCAN_BACKPRESSURE=0` (or `false`, `off`, `no`) | A Parquet split whose read buffer does not fit in the query's memory pool waits until another split of the same scan reads a batch or finishes, instead of being counted past the cap. Each scan always reads at least one split, and a split that has waited 5 s with no progress from the others is let in anyway (logged on `arneb::mem`). Under a per-query cap the scans' share of the pool stays within the cap plus one row group per scan running at once; without pressure nothing waits. |
 | Channel back-pressure | on | `ARNEB_CHANNEL_BACKPRESSURE=0` (or `false`, `off`, `no`) | Batches waiting in the channels between operators inside a node (the merge of a scan's partitions, the shuffle in front of a partitioned join) are counted on the query's memory pool until the next operator takes them. When the pool is full and a channel already holds a batch, the operator feeding it waits until that batch is taken. An empty channel always takes one batch, and a batch that has waited 5 s without its channel being read is let in anyway (logged on `arneb::mem`); those batches are not counted on the pool, so they never take room from an operator that cannot spill, and each channel holds at most about one batch past the cap. Without a memory limit nothing is counted or waits. `0` sends a batch the pool has no room for at once, uncounted. |
@@ -172,7 +173,7 @@ runs the in-binary defaults.
 | Aggregate spill | on | `ARNEB_AGG_SPILL=0` (or `false`, `off`, `no`; any case, surrounding spaces ignored; an empty value also turns it off) | A hash aggregate whose state outgrows the memory pool spills partitions to disk instead of failing the query (TPC-DS SF30 q78). An aggregate that fits in the pool never spills. Any other value keeps the default and logs a warning on `arneb::config` naming it. The effective value is logged on `arneb::config` (`ARNEB_AGG_SPILL enabled=…`) when the first grouped aggregate runs. |
 | Spill compression | `lz4` | `ARNEB_SPILL_COMPRESSION=0` (`zstd` for Zstandard) | Arrow IPC compression for exchange/build spill files. |
 | Spill free-space floor | `1073741824` bytes (1 GiB) | `ARNEB_SPILL_MIN_FREE_BYTES=<bytes>` (`0` disables) | A spill write that would leave less than this free on the spill directory's filesystem (the OS temp dir, `TMPDIR`) fails the query instead of filling the disk under the rest of the host. The worker logs the failed task with a `spill disk full` error that names the limit; the client gets `53200` when that error reaches it directly (standalone), and on a cluster it can arrive wrapped in the downstream fragment's error. |
-| Spill byte limit | none | `ARNEB_SPILL_MAX_BYTES=<bytes>` | Most spill data one node holds at once, across all its queries; a write past it fails the query the same way, with a `spill limit exceeded` error. Spill files are removed, and their bytes released, as soon as the query that wrote them ends. |
+| Spill byte limit | none | `ARNEB_SPILL_MAX_BYTES=<bytes>` | Most spill data one node holds at once, across all its queries; a write past it fails the query the same way, with a `spill limit exceeded` error. Spill files are removed, and their bytes released, as soon as the query that wrote them ends. A process that was killed leaves its spill files behind; the next one that spills in the same directory removes them. |
 | CTE self-aggregate window | on | `ARNEB_CTE_SELF_AGG_WINDOW=0` | A CTE referenced both directly and in a `col >= (SELECT MAX(col) FROM cte)` subquery is computed once as a window (q15). |
 
 The TPC-H Q05 speedup applies to standalone and embedded execution only.
@@ -598,8 +599,8 @@ format = "csv"
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Table name used in SQL queries |
-| `path` | string | yes | File path, or a Delta table's directory (local or remote `s3://`, `gs://`, `az://`) |
-| `format` | string | yes | `"parquet"`, `"csv"` or `"delta"` (see [Delta Lake](/connectors/delta)) |
+| `path` | string | yes | File path, or a Delta or Hudi table's directory (local or remote `s3://`, `gs://`, `az://`) |
+| `format` | string | yes | `"parquet"`, `"csv"`, `"delta"` (see [Delta Lake](/connectors/delta)) or `"hudi"` (see [Hudi](/connectors/hudi)) |
 
 ## Reading Files in SQL
 
@@ -649,7 +650,7 @@ service_account_path = "/path/to/service-account.json"
 
 ## Catalog Configuration
 
-Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server or a ClickHouse server:
+Register external catalogs: a Hive Metastore (its Iceberg tables are read through the same catalog), an Iceberg REST catalog, a PostgreSQL database, a MySQL server, a ClickHouse server, a SQL Server database, a Kafka cluster, a MongoDB deployment, or an Elasticsearch or OpenSearch cluster:
 
 ```toml
 [[catalogs]]
@@ -668,20 +669,21 @@ allow_http = true
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name (used as first part of `catalog.schema.table`) |
-| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"` or `"clickhouse"` |
+| `type` | string | yes | `"hive"` (Iceberg tables in the metastore are included, see [Iceberg](/connectors/iceberg)), `"iceberg"`, `"postgresql"`, `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"kafka"`, `"mongodb"`, `"elasticsearch"` or `"opensearch"` |
 | `metastore` | string | no | Hive metadata provider, `"hms"` (default) or [`"glue"`](/connectors/hive#aws-glue-data-catalog) |
 | `metastore_uri` | string | HMS | `host:port` of the Hive Metastore (no scheme prefix) |
 | `region` | string | Glue | AWS region for the Glue Data Catalog |
 | `catalog_id` | string | no | Glue catalog ID (defaults to the caller's AWS account) |
 | `endpoint` | string | no | Glue API origin, independent of S3. HTTP allowed only on `localhost`, `127.0.0.1` and `[::1]` |
-| `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL) |
+| `default_schema` | string | no | Default schema within the catalog (`default`; `public` for PostgreSQL, `dbo` for SQL Server) |
 
 An Iceberg REST catalog takes `uri` (required), `warehouse`,
 `oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
 (or a bearer token) in `user` and `password`, and a `storage` override like a
-Hive catalog. `writes_enabled` (default `false`) is accepted for Iceberg REST
-catalogs only and allows `INSERT`, `CREATE TABLE` and `DROP TABLE`. See [REST Catalog](/connectors/iceberg#rest-catalog)
-and [Writing](/connectors/iceberg#writing).
+Hive catalog. `writes_enabled` (default `false`) allows `INSERT`, `CREATE TABLE`
+and `DROP TABLE` there. In an HMS-backed Hive catalog it allows `INSERT` into Iceberg tables.
+Glue and other catalogs refuse it. See [REST Catalog](/connectors/iceberg#rest-catalog) and
+[Writing](/connectors/iceberg#writing).
 
 A PostgreSQL catalog takes `connection_url`, `user`, `password` and the pool/split
 knobs `max_connections`, `split_min_rows`, `max_splits`,
@@ -716,8 +718,38 @@ schemas are the server's databases, so set `default_schema`. See
 A ClickHouse catalog takes `connection_url` (`http://host:8123` or
 `https://host:8443`, without credentials), `user`, `password`,
 `max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs`,
-`domain_compaction_threshold` and `aggregation_pushdown_enabled`. See
+`domain_compaction_threshold`, `aggregation_pushdown_enabled` and
+`topn_pushdown_enabled`. See
 [ClickHouse](/connectors/clickhouse).
+
+A SQL Server catalog takes `connection_url` (`sqlserver://host:port/database`,
+without the password), `user`, `password`, the same pool, split and TLS fields as
+MySQL, and `snapshot_isolation_enabled` (default `true`). It has no pushdown
+switches. See [SQL Server](/connectors/sqlserver).
+
+A Kafka catalog takes `connection_url` (`kafka://host:9092[,host:9092...]`,
+without credentials), `user`, `password` and `sasl_mechanism`, `ssl_mode`
+(`disable` unless set) and `ssl_root_cert`, `split_min_rows`, `max_splits`,
+`max_connections`, `connect_timeout_secs` and `pool_wait_timeout_secs`. For a
+schema registry it takes `schema_registry_url`, `schema_registry_user`,
+`schema_registry_password` (overridden by
+`ARNEB_CATALOG_<NAME>_SCHEMA_REGISTRY_PASSWORD`) and
+`schema_registry_ssl_root_cert`. See
+[Kafka](/connectors/kafka).
+
+A MongoDB catalog takes `connection_url` (`mongodb://host:27017[,host...]` or
+`mongodb+srv://name`, with options but without credentials), `user` and
+`password`, `ssl_root_cert`, `schema_sample_size`, `split_min_rows`,
+`max_splits`, `max_connections`, `connect_timeout_secs` and
+`domain_compaction_threshold`. See [MongoDB](/connectors/mongodb).
+
+An Elasticsearch or OpenSearch catalog takes `connection_url`
+(`http://host:9200` or `https://host:9200`, without credentials), `user` and
+`password` (or an API key in `password` alone), `ssl_root_cert`,
+`split_min_rows`, `max_splits`, `max_connections`, `connect_timeout_secs`,
+`pool_wait_timeout_secs`, `domain_compaction_threshold`,
+`aggregation_pushdown_enabled` and `topn_pushdown_enabled`. See
+[Elasticsearch and OpenSearch](/connectors/elasticsearch).
 
 Under `[auth] type = "password"`, `[[catalogs]]` only seeds the catalogs:
 the first start copies them into the [state store](#state), and from then on
@@ -760,7 +792,7 @@ worker_id = "worker-1"
 | `heartbeat_interval_secs` | integer | no | Seconds between a worker's heartbeats (default `2`, `ARNEB_HEARTBEAT_INTERVAL_SECS`). Read on workers. |
 | `heartbeat_timeout_secs` | integer | no | Seconds without a heartbeat before the coordinator treats a worker as lost and fails its running queries (default `10`, `ARNEB_HEARTBEAT_TIMEOUT_SECS`). Read on the coordinator; must be greater than the interval. |
 | `drain_timeout_secs` | integer | no | Longest a worker waits on SIGTERM for its running queries to finish before it exits (default `120`, `ARNEB_DRAIN_TIMEOUT_SECS`). Read on workers; set the orchestrator's grace period (Kubernetes `terminationGracePeriodSeconds`) above it. See [Stopping a worker](/guide/distributed#stopping-a-worker). |
-| `retry_policy` | string | no | `none` (default) or `query`: re-run a read-only query that failed because one of its workers was lost, on the remaining workers (`ARNEB_RETRY_POLICY`). Read on the coordinator. `task` is refused. See [When a worker fails](/guide/distributed#when-a-worker-fails). |
+| `retry_policy` | string | no | `none` (default) or `query`: re-run a query that failed because one of its workers was lost (reads, and writes into Iceberg), on the remaining workers (`ARNEB_RETRY_POLICY`). Read on the coordinator. `task` is refused. See [When a worker fails](/guide/distributed#when-a-worker-fails). |
 | `query_retry_attempts` | integer | no | Most re-runs of one query under `retry_policy = "query"` (default `4`, at least `1`, `ARNEB_QUERY_RETRY_ATTEMPTS`). Read on the coordinator. |
 | `include_coordinator` | bool | no | Let the coordinator run a query's root-stage work — its final joins, aggregations, sorts, windows and set operations — itself (default `false`, `ARNEB_INCLUDE_COORDINATOR`). Off, that work runs as a single-task stage on a worker and the coordinator only gathers the result, like Trino's `node-scheduler.include-coordinator=false`. Read on the coordinator. See [How It Works](/guide/distributed#how-it-works). |
 
@@ -1222,7 +1254,8 @@ the source of truth from the config file to the [state store](#state):
 - **Changing where a catalog sends its secret needs the secret again.** A
   `PUT /api/v2/catalog-configs/{name}` that changes the host, port,
   database, user or parameters of `connection_url`, `ssl_mode`,
-  `ssl_root_cert`, the `metastore`, `metastore_uri`, Glue region, endpoint or catalog ID,
+  `ssl_root_cert`, a Kafka catalog's `sasl_mechanism` or schema registry (URL,
+  user or CA), `metastore`, `metastore_uri`, Glue region, endpoint or catalog ID,
   an Iceberg catalog's `uri` or `oauth2_server_uri`, or
   a storage endpoint, region or bucket, must send the password or key
   again instead of `"<redacted>"`.

@@ -45,8 +45,9 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 7. Worker-side writes
 
-- [ ] 7.1 `TableWriter` plan node (`writes_data()` is true), fragmenter with redistribution by partition, worker execution
-- [ ] 7.2 Fault tests that kill a worker; SF30 write numbers (Tier 3)
+- [x] 7.1 Tasks write the rows of their stage and send file descriptions (no redistribution by partition)
+- [x] 7.2 Fault test that kills a worker
+- [ ] 7.3 SF30 write numbers (Tier 3)
 
 ## 8. Partitioned tables
 
@@ -62,5 +63,5 @@ Each numbered section is one PR. Sections 1–6 are the first version.
 
 ## 10. Hive Metastore
 
-- [ ] 10.1 Find out how Trino and Spark guard HMS commits; choose lock or conditional alter
-- [ ] 10.2 Metadata JSON writer that keeps unknown fields; commit; concurrent writes with Trino
+- [x] 10.1 Find out how Trino and Spark guard HMS commits; choose lock or conditional alter (both, see D11)
+- [x] 10.2 Metadata JSON writer that keeps unknown fields; commit; concurrent writes with Trino

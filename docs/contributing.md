@@ -38,6 +38,36 @@ cargo test -- --nocapture
 cargo test test_name
 ```
 
+### Connector tests
+
+The connectors for databases and Kafka have tests against a real server. A plain
+`cargo test` skips them, so it needs no Docker. After a change to a connector, run
+its tests with:
+
+```bash
+./scripts/test-connector.sh mysql
+```
+
+This starts the server in Docker, waits until it is ready, runs the tests and
+removes the server with its data. The names are `postgresql`, `mysql`, `mariadb`,
+`clickhouse`, `sqlserver` and `kafka`.
+
+```bash
+# Leave the server up, so the next run starts at once
+./scripts/test-connector.sh mysql --keep
+
+# Arguments after -- go to cargo test
+./scripts/test-connector.sh mysql -- --test live
+```
+
+To try queries by hand, start a server on its own with `docker compose up -d mysql`
+and stop it with `docker compose rm -sf mysql`. The page of each connector has the
+address and the catalog configuration.
+
+When you add a connector, give its server in `docker-compose.yml` a profile, so
+that `docker compose up -d` does not start it, and add it to this script and to
+the `test` job in `.github/workflows/ci.yml`.
+
 ## Linting and Formatting
 
 ```bash

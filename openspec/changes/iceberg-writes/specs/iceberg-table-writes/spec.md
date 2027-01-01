@@ -48,6 +48,24 @@ Before writing any file, the system SHALL refuse a table whose format version is
 - **WHEN** the catalog does not answer a `DROP TABLE` and still has the table afterwards
 - **THEN** the statement SHALL fail, say that the outcome is unknown, and SHALL NOT send the request again
 
+### Requirement: Workers write their rows
+On a cluster, the tasks that produce the rows of a statement SHALL write them, unless the coordinator has to process them last. Only the coordinator SHALL commit.
+
+#### Scenario: A worker is lost while it writes
+- **WHEN** a worker is killed during an `INSERT`
+- **THEN** the statement SHALL fail or run again, and the table SHALL have none of its rows or all of them once
+
+### Requirement: Insert into Iceberg tables of a Hive Metastore
+In a `hive` catalog whose `writes_enabled` is true, `INSERT INTO` SHALL append to Iceberg tables. The commit SHALL hold the table's exclusive lock unless the table turns it off, and SHALL require the metadata location it was built on. It SHALL keep whatever it does not know in the metadata file. Hive tables SHALL be refused.
+
+#### Scenario: Trino writes at the same time
+- **WHEN** Arneb and Trino insert into one table at the same time, with or without the lock
+- **THEN** the table SHALL have the rows of every statement that succeeded, once
+
+#### Scenario: The answer of the metastore is lost
+- **WHEN** the connection breaks after HMS has changed the table
+- **THEN** the statement SHALL succeed and its rows SHALL be there once
+
 ### Requirement: Column statistics never exclude a matching row
 Column bounds written to a manifest SHALL contain every value of the column in the file. A bound that cannot be computed SHALL be left out.
 

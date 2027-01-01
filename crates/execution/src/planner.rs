@@ -8,6 +8,7 @@ use std::time::Duration;
 use arneb_common::error::ExecutionError;
 use arneb_common::inflight_budget::InflightBudget;
 use arneb_common::stack::{step_with_room, with_planning_stack};
+use arneb_common::types::TableReference;
 use arneb_planner::{
     estimated_cardinality, pushdown::rewrite_column_indices, simple_column_projection_indices,
     CatalogStats, LogicalPlan, PlanExpr,
@@ -80,9 +81,9 @@ pub fn init_sort_mode() {
 /// Execution context holding registered data sources and function registry.
 ///
 /// Data sources are registered by a key that matches the table reference
-/// used in the logical plan. The key is the table's fully-qualified name
-/// (as produced by `TableReference::to_string()`), or just the table name
-/// for simple references.
+/// used in the logical plan. The key is [`arneb_planner::scan_name`]: the
+/// table's fully-qualified name, with the version for a past one. It can be
+/// just the table name for simple references.
 #[derive(Debug)]
 pub struct ExecutionContext {
     data_sources: HashMap<String, Arc<dyn DataSource>>,
@@ -217,6 +218,36 @@ impl ExecutionContext {
     /// Registers a data source under the given key.
     pub fn register_data_source(&mut self, name: impl Into<String>, source: Arc<dyn DataSource>) {
         self.data_sources.insert(name.into(), source);
+    }
+
+    /// The name and data source of a scan of `table`.
+    fn scan_source(
+        &self,
+        table: &TableReference,
+        properties: &HashMap<String, String>,
+    ) -> Option<(String, &Arc<dyn DataSource>)> {
+        let key = arneb_planner::scan_name(table, properties);
+        let source = self.data_sources.get(&key).or_else(|| {
+            // Never the table's current state in place of a past one.
+            let past = properties.contains_key(arneb_planner::TABLE_VERSION_PROPERTY);
+            (!past)
+                .then(|| self.data_sources.get(&table.table))
+                .flatten()
+        })?;
+        Some((key, source))
+    }
+
+    fn required_scan_source(
+        &self,
+        table: &TableReference,
+        properties: &HashMap<String, String>,
+    ) -> Result<(String, &Arc<dyn DataSource>), ExecutionError> {
+        self.scan_source(table, properties).ok_or_else(|| {
+            ExecutionError::InvalidOperation(format!(
+                "data source not found for table '{}'",
+                arneb_planner::scan_name(table, properties)
+            ))
+        })
     }
 
     /// Build a transient clone of this context carrying distributed stage
@@ -614,6 +645,7 @@ impl ExecutionContext {
         }
         let LogicalPlan::TableScan {
             table,
+            properties,
             dynamic_filters_consumed,
             ..
         } = node
@@ -625,12 +657,7 @@ impl ExecutionContext {
         if predicates.len() < 2 && projection.is_none() {
             return Ok(None);
         }
-        let key = table.to_string();
-        let Some(source) = self
-            .data_sources
-            .get(&key)
-            .or_else(|| self.data_sources.get(&table.table))
-        else {
+        let Some((key, source)) = self.scan_source(table, properties) else {
             return Ok(None);
         };
         let stacked = source.pushdown_stacked_filters();
@@ -1034,7 +1061,7 @@ impl ExecutionContext {
     ) -> Result<Arc<dyn ExecutionPlan>, ExecutionError> {
         // Step CP2 (2026-05-16): logical pre-pass that propagates
         // "needed columns" top-down through Filter/Projection/
-        // Aggregate/Sort/Limit/Join(Inner) into TableScans, wrapping
+        // Aggregate/Sort/Limit/Join into TableScans, wrapping
         // each pruned scan with a `Projection(needed cols)` and
         // rewriting all upstream column references through an
         // old→new index mapping. The existing Projection-over-
@@ -1045,7 +1072,7 @@ impl ExecutionContext {
         // For multi-table inner joins (Q12, parts of Q05/Q10) this
         // extends the single-table CP gain (Q01 -67%) to join paths
         // — lineitem's 16 cols typically reduce to 3-5 actually
-        // used. Non-INNER joins and unsupported variants bail out
+        // used. Unsupported variants bail out
         // (return original subtree + identity mapping).
         with_planning_stack(|| {
             let needed_at_root: std::collections::BTreeSet<usize> = (0..logical.width()).collect();
@@ -1071,19 +1098,11 @@ impl ExecutionContext {
         match logical {
             LogicalPlan::TableScan {
                 table,
+                properties,
                 dynamic_filters_consumed,
                 ..
             } => {
-                let key = table.to_string();
-                let source = self
-                    .data_sources
-                    .get(&key)
-                    .or_else(|| self.data_sources.get(&table.table))
-                    .ok_or_else(|| {
-                        ExecutionError::InvalidOperation(format!(
-                            "data source not found for table '{key}'"
-                        ))
-                    })?;
+                let (key, source) = self.required_scan_source(table, properties)?;
                 let scan: Arc<dyn ExecutionPlan> = Arc::new(self.build_scan_exec(
                     source.clone(),
                     key,
@@ -1129,21 +1148,13 @@ impl ExecutionContext {
                 // exprs are simple column references, push projection into ScanContext.
                 if let LogicalPlan::TableScan {
                     table,
+                    properties,
                     dynamic_filters_consumed,
                     ..
                 } = input.as_ref()
                 {
                     if let Some(indices) = simple_column_projection_indices(exprs) {
-                        let key = table.to_string();
-                        let source = self
-                            .data_sources
-                            .get(&key)
-                            .or_else(|| self.data_sources.get(&table.table))
-                            .ok_or_else(|| {
-                                ExecutionError::InvalidOperation(format!(
-                                    "data source not found for table '{key}'"
-                                ))
-                            })?;
+                        let (key, source) = self.required_scan_source(table, properties)?;
                         let scan_ctx = ScanContext::default().with_projection(indices.clone());
                         let scan: Arc<dyn ExecutionPlan> = Arc::new(self.build_scan_exec(
                             source.clone(),
@@ -1180,6 +1191,30 @@ impl ExecutionContext {
                     }
                 }
 
+                // The columns that no expression reads, such as an unnested
+                // array, are not repeated for every element.
+                if let LogicalPlan::ProjectSet {
+                    input: set_input,
+                    srfs,
+                    schema: set_schema,
+                } = input.as_ref()
+                {
+                    let mut used = std::collections::BTreeSet::new();
+                    for expr in exprs {
+                        collect_column_indices_into(expr, &mut used);
+                    }
+                    let project_set = crate::project_set::ProjectSetExec::new(
+                        self.convert(set_input)?,
+                        srfs.clone(),
+                        set_schema.clone(),
+                    );
+                    return Ok(Arc::new(ProjectionExec {
+                        input: Arc::new(project_set.reading_only(&used)),
+                        exprs: exprs.clone(),
+                        output_schema: schema.clone(),
+                    }));
+                }
+
                 let input_plan = self.convert(input)?;
                 Ok(Arc::new(ProjectionExec {
                     input: input_plan,
@@ -1198,20 +1233,12 @@ impl ExecutionContext {
                 // support the predicate.
                 let input_plan = if let LogicalPlan::TableScan {
                     table,
+                    properties,
                     dynamic_filters_consumed,
                     ..
                 } = input.as_ref()
                 {
-                    let key = table.to_string();
-                    let source = self
-                        .data_sources
-                        .get(&key)
-                        .or_else(|| self.data_sources.get(&table.table))
-                        .ok_or_else(|| {
-                            ExecutionError::InvalidOperation(format!(
-                                "data source not found for table '{key}'"
-                            ))
-                        })?;
+                    let (key, source) = self.required_scan_source(table, properties)?;
                     let scan_ctx = ScanContext::default().with_filters(vec![predicate.clone()]);
                     let scan: Arc<dyn ExecutionPlan> = Arc::new(self.build_scan_exec(
                         source.clone(),
@@ -1521,21 +1548,13 @@ impl ExecutionContext {
                 if let (Some(n), None | Some(0)) = (*limit, *offset) {
                     if let LogicalPlan::TableScan {
                         table,
+                        properties,
                         dynamic_filters_consumed,
                         ..
                     } = input.as_ref()
                     {
                         if dynamic_filters_consumed.is_empty() {
-                            let key = table.to_string();
-                            let source = self
-                                .data_sources
-                                .get(&key)
-                                .or_else(|| self.data_sources.get(&table.table))
-                                .ok_or_else(|| {
-                                    ExecutionError::InvalidOperation(format!(
-                                        "data source not found for table '{key}'"
-                                    ))
-                                })?;
+                            let (key, source) = self.required_scan_source(table, properties)?;
                             let scan: Arc<dyn ExecutionPlan> = Arc::new(self.build_scan_exec(
                                 source.clone(),
                                 key,
@@ -1877,6 +1896,7 @@ impl ExecutionContext {
         let schema = input.schema();
         let PushdownScan {
             table,
+            properties,
             projection,
             filters,
         } = pushdown_scan(input)?;
@@ -1885,11 +1905,7 @@ impl ExecutionContext {
         for sort in &mut keys {
             sort.expr = rewrite_column_indices(&sort.expr, &mapping);
         }
-        let key = table.to_string();
-        let source = self
-            .data_sources
-            .get(&key)
-            .or_else(|| self.data_sources.get(&table.table))?;
+        let (key, source) = self.scan_source(table, properties)?;
         let source = source.pushdown_topn(&crate::TopNPushdown {
             order_by: &keys,
             filters: &filters,
@@ -1923,6 +1939,7 @@ impl ExecutionContext {
     ) -> Option<Arc<dyn ExecutionPlan>> {
         let PushdownScan {
             table,
+            properties,
             projection,
             filters,
         } = pushdown_scan(input)?;
@@ -1933,11 +1950,7 @@ impl ExecutionContext {
         if !partial && self.scan_task_count.unwrap_or(1) > 1 {
             return None;
         }
-        let key = table.to_string();
-        let source = self
-            .data_sources
-            .get(&key)
-            .or_else(|| self.data_sources.get(&table.table))?;
+        let (key, source) = self.scan_source(table, properties)?;
         let source = source.pushdown_aggregate(&AggregatePushdown {
             group_by: &group_by,
             aggregates: &aggregates,
@@ -2012,13 +2025,14 @@ impl ExecutionContext {
             } => (Some(predicate), f_in.as_ref()),
             other => (None, other),
         };
-        let (table_ref, scan_schema, scan_consumed) = match scan_node {
+        let (table_ref, scan_properties, scan_schema, scan_consumed) = match scan_node {
             LogicalPlan::TableScan {
                 table,
+                properties,
                 schema,
                 dynamic_filters_consumed,
                 ..
-            } => (table, schema, dynamic_filters_consumed),
+            } => (table, properties, schema, dynamic_filters_consumed),
             _ => return Ok(None),
         };
 
@@ -2047,16 +2061,7 @@ impl ExecutionContext {
             .map(|(new, &old)| (old, new))
             .collect();
 
-        let key = table_ref.to_string();
-        let source = self
-            .data_sources
-            .get(&key)
-            .or_else(|| self.data_sources.get(&table_ref.table))
-            .ok_or_else(|| {
-                ExecutionError::InvalidOperation(format!(
-                    "data source not found for table '{key}' (column pruning)"
-                ))
-            })?;
+        let (key, source) = self.required_scan_source(table_ref, scan_properties)?;
 
         // Push only the projection. The Parquet pushdown layer
         // (`crates/connectors/src/parquet_pushdown.rs`) resolves the
@@ -2201,7 +2206,8 @@ fn aggregate_projection_output_order(
 }
 
 struct PushdownScan<'a> {
-    table: &'a arneb_common::types::TableReference,
+    table: &'a TableReference,
+    properties: &'a HashMap<String, String>,
     projection: Vec<usize>,
     filters: Vec<PlanExpr>,
 }
@@ -2212,6 +2218,7 @@ fn pushdown_scan(input: &LogicalPlan) -> Option<PushdownScan<'_>> {
     let filters = scan.resolve_filters();
     Some(PushdownScan {
         table: scan.table,
+        properties: scan.properties,
         projection: scan.projection,
         filters,
     })
@@ -2273,9 +2280,8 @@ fn narrowest_column(schema: &[arneb_common::types::ColumnInfo]) -> usize {
 ///   the node's own expressions reference (parent needed becomes
 ///   irrelevant once the schema is rewritten). Output mapping is
 ///   identity since these nodes emit the same logical schema.
-/// - Join (INNER, LEFT, CROSS): splits needed into per-side, recurses each,
-///   combines the per-side mappings into a joined mapping. RIGHT/FULL
-///   joins bail out.
+/// - Join (all types): split output and ON condition columns by side,
+///   prune both inputs, and combine their mappings in left-to-right order.
 /// - Distinct: needs every input column, since all of them take part in
 ///   the comparison.
 /// - UnionAll: every branch is pruned to the same needed set (the
@@ -2285,6 +2291,9 @@ fn narrowest_column(schema: &[arneb_common::types::ColumnInfo]) -> usize {
 ///   (the whole window when none is left); child needed = parent needed
 ///   below the window outputs ∪ the kept functions' argument, partition
 ///   and order columns.
+/// - ProjectSet: child needed = parent needed below the function outputs ∪ the
+///   functions' arguments. Every function stays, since each one can add
+///   rows; a Projection above drops the columns the parent does not need.
 /// - Other variants: identity bail-out.
 pub fn prune_for_columns(
     plan: &arneb_planner::LogicalPlan,
@@ -2302,7 +2311,6 @@ pub fn prune_for_columns_with_exchange_fallback(
 ) -> (arneb_planner::LogicalPlan, HashMap<usize, usize>) {
     use arneb_common::types::ColumnInfo;
     use arneb_planner::{JoinCondition, LogicalPlan as L, PlanExpr};
-    use arneb_sql_parser::ast;
     use std::collections::BTreeSet;
 
     let n_out = plan.width();
@@ -2410,6 +2418,52 @@ pub fn prune_for_columns_with_exchange_fallback(
                 .map(|(new, &old)| (old, new))
                 .collect();
             (projection, mapping)
+        }
+        L::ProjectSet {
+            input,
+            srfs,
+            schema,
+        } => {
+            let width = schema.len() - srfs.len();
+            let mut child_needed: BTreeSet<usize> = needed.range(..width).copied().collect();
+            for (_, array) in srfs {
+                collect_column_indices_into(array, &mut child_needed);
+            }
+            let (new_input, child_mapping) =
+                prune_for_columns_with_exchange_fallback(input, &child_needed, exchange_fallback);
+            let new_width = new_input.width();
+            let new_srfs = srfs
+                .iter()
+                .map(|(kind, array)| (*kind, rewrite_column_indices(array, &child_mapping)))
+                .collect();
+            let project_set = L::rebuild_project_set(Box::new(new_input), new_srfs, schema.clone());
+            let mapping: HashMap<usize, usize> = child_mapping
+                .into_iter()
+                .chain((0..srfs.len()).map(|i| (width + i, new_width + i)))
+                .collect();
+            if needed.len() == project_set.width() {
+                return (project_set, mapping);
+            }
+            // One column has to stay to carry the row count.
+            let kept: Vec<usize> = if needed.is_empty() {
+                vec![narrowest_column(&project_set.schema())]
+            } else {
+                needed.iter().map(|old| mapping[old]).collect()
+            };
+            let set_schema = project_set.schema();
+            let projection = L::Projection {
+                input: Box::new(project_set),
+                exprs: kept
+                    .iter()
+                    .map(|&index| PlanExpr::Column {
+                        index,
+                        name: set_schema[index].name.clone(),
+                        span: None,
+                    })
+                    .collect(),
+                schema: kept.iter().map(|&i| set_schema[i].clone()).collect(),
+            };
+            (projection, needed.iter().copied().zip(0..).collect())
         }
         L::Filter { input, predicate } => {
             let mut child_needed = needed.clone();
@@ -2704,17 +2758,8 @@ pub fn prune_for_columns_with_exchange_fallback(
             condition,
             dynamic_filter_ids,
         } => {
-            // INNER, LEFT, and CROSS joins are safe to column-prune: all
-            // preserve schema structure identically (left || right),
-            // pruning columns from a child is independent of row
-            // preservation. RIGHT/FULL bail out — they'd require
-            // swapping semantics that the planner doesn't model.
-            if !matches!(
-                join_type,
-                ast::JoinType::Inner | ast::JoinType::Left | ast::JoinType::Cross
-            ) {
-                return (plan.clone(), identity_map(n_out));
-            }
+            // Every join outputs left || right. The join type determines
+            // which unmatched rows are kept and padded with NULLs.
             let left_n = left.width();
             let _right_n = right.width();
 
@@ -5480,6 +5525,59 @@ mod tests {
         }
     }
 
+    /// An unnested array is read from the table but not carried above its
+    /// `ProjectSet`, and columns that nobody reads are not read at all.
+    #[test]
+    fn pruning_reads_the_arrays_and_drops_them_above_unnest() {
+        use arneb_planner::{LogicalPlan as L, SrfKind};
+        let info = |name: &str, data_type| ColumnInfo {
+            name: name.into(),
+            data_type,
+            nullable: true,
+        };
+        let list = DataType::List(Box::new(DataType::Int64));
+        let scan = L::TableScan {
+            table: TableReference::table("t"),
+            schema: vec![
+                info("wide", DataType::Utf8),
+                info("id", DataType::Int64),
+                info("a", list),
+            ],
+            alias: None,
+            properties: HashMap::new(),
+            dynamic_filters_consumed: Vec::new(),
+        };
+        let mut schema = scan.schema();
+        schema.push(info("x", DataType::Int64));
+        let plan = L::ProjectSet {
+            input: Box::new(scan),
+            srfs: vec![(SrfKind::Unnest, column(2, "a"))],
+            schema,
+        };
+        let names = |plan: &L| -> Vec<String> {
+            let schema = plan.schema();
+            schema.into_iter().map(|c| c.name).collect()
+        };
+        let (pruned, mapping) = prune_for_columns(&plan, &[1, 3].into());
+        assert_eq!(names(&pruned), ["id", "x"]);
+        assert_eq!(mapping, HashMap::from([(1, 0), (3, 1)]));
+        let L::Projection { input, .. } = &pruned else {
+            panic!("expected a Projection, got {pruned}");
+        };
+        let L::ProjectSet { input, srfs, .. } = input.as_ref() else {
+            panic!("expected a ProjectSet, got {input}");
+        };
+        assert_eq!(names(input), ["id", "a"]);
+        assert_eq!(srfs, &[(SrfKind::Unnest, column(1, "a"))]);
+
+        // Only the number of rows is needed.
+        let (pruned, _) = prune_for_columns(&plan, &[].into());
+        assert_eq!(names(&pruned).len(), 1);
+        let (pruned, mapping) = prune_for_columns(&plan, &(0..4).collect());
+        assert_eq!(names(&pruned), ["wide", "id", "a", "x"]);
+        assert!(mapping.iter().all(|(old, new)| old == new));
+    }
+
     /// `SELECT <column index> FROM (<input>)`, with `input` as it is.
     fn project(input: LogicalPlan, index: usize) -> LogicalPlan {
         let schema = vec![input.schema()[index].clone()];
@@ -6398,6 +6496,97 @@ mod tests {
         }
         left_rows.sort();
         assert_eq!(left_rows, vec![1, 2]);
+    }
+
+    /// Which rows a join keeps does not depend on the columns it carries, so
+    /// RIGHT and FULL joins read as little as INNER and LEFT joins do.
+    #[tokio::test]
+    async fn every_join_type_reads_only_the_columns_used() {
+        use arrow::array::Array as _;
+
+        let (ctx, left_info, right_info, _) = join_equivalence_sources();
+        // `l_id > 1` is false for one matching pair, so both sides have rows
+        // without a match.
+        let over_one = PlanExpr::BinaryOp {
+            left: Box::new(column_ref(0, "l_id")),
+            op: ast::BinaryOp::Gt,
+            right: Box::new(PlanExpr::Literal {
+                value: ScalarValue::Int32(1),
+                span: None,
+            }),
+            span: None,
+        };
+        let JoinCondition::On(keys_equal) = inner_join_condition(0, 2) else {
+            unreachable!()
+        };
+        let condition = PlanExpr::BinaryOp {
+            left: Box::new(keys_equal),
+            op: ast::BinaryOp::And,
+            right: Box::new(over_one),
+            span: None,
+        };
+        let matched = [[Some(2), Some(200)], [Some(2), Some(201)]];
+        let left_only = [[Some(1), None]];
+        let right_only = [[None, Some(100)], [None, Some(300)]];
+        for (join_type, unmatched) in [
+            (ast::JoinType::Inner, vec![]),
+            (ast::JoinType::Left, left_only.to_vec()),
+            (ast::JoinType::Right, right_only.to_vec()),
+            (
+                ast::JoinType::Full,
+                [&left_only[..], &right_only[..]].concat(),
+            ),
+        ] {
+            let plan = LogicalPlan::Join {
+                left: Box::new(table_scan("left_t", left_info.clone())),
+                right: Box::new(table_scan("right_t", right_info.clone())),
+                join_type,
+                condition: JoinCondition::On(condition.clone()),
+                dynamic_filter_ids: Vec::new(),
+            };
+            // `l_val` is not used at all: the join reads three of the four.
+            let (pruned, mapping) = prune_for_columns(&plan, &[0, 3].into());
+            let names: Vec<String> = pruned.schema().into_iter().map(|c| c.name).collect();
+            assert_eq!(names, ["l_id", "r_id", "r_val"], "{join_type:?}");
+            assert_eq!((mapping[&0], mapping[&3]), (0, 2), "{join_type:?}");
+
+            let project = LogicalPlan::Projection {
+                input: Box::new(plan),
+                exprs: vec![column_ref(0, "l_id"), column_ref(3, "r_val")],
+                schema: vec![left_info[0].clone(), right_info[1].clone()]
+                    .into_iter()
+                    .map(|c| ColumnInfo {
+                        nullable: true,
+                        ..c
+                    })
+                    .collect(),
+            };
+            let exec = ctx.create_physical_plan(&project).unwrap();
+            let mut rows = Vec::new();
+            for partition in 0..exec.output_partitioning().partition_count() {
+                let stream = exec.execute(partition).await.unwrap();
+                for batch in collect_stream(stream).await.unwrap() {
+                    let value = |column: usize, row: usize| {
+                        let ints = batch.column(column).as_any();
+                        let ints = ints.downcast_ref::<Int32Array>().unwrap();
+                        ints.is_valid(row).then(|| ints.value(row))
+                    };
+                    rows.extend((0..batch.num_rows()).map(|row| [value(0, row), value(1, row)]));
+                }
+            }
+            rows.sort();
+            let mut expected = [&matched[..], &unmatched[..]].concat();
+            expected.sort();
+            assert_eq!(rows, expected, "{join_type:?}");
+        }
+    }
+
+    fn column_ref(index: usize, name: &str) -> PlanExpr {
+        PlanExpr::Column {
+            index,
+            name: name.into(),
+            span: None,
+        }
     }
 
     /// `CAST(column AS data_type)`, a non-column join key operand.

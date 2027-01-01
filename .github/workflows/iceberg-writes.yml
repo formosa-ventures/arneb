@@ -1,8 +1,8 @@
 name: Iceberg writes
 
 # scripts/iceberg-write-smoke.py: Arneb writes Iceberg tables in a REST
-# catalog, and Trino and Spark read them, also after lost answers and a server
-# killed half-way. Daily on main, on demand, and on pull requests that touch
+# catalog and a Hive Metastore, and Trino and Spark read them, also after lost
+# answers and a server killed half-way. Daily on main, on demand, and on pull requests that touch
 # the write path.
 
 on:
@@ -10,8 +10,14 @@ on:
     branches: [main]
     paths:
       - "crates/iceberg/**"
+      - "crates/engine/src/remote_write.rs"
       - "crates/engine/src/write_table.rs"
+      - "crates/planner/src/write_stages.rs"
+      - "crates/server/src/coordinator.rs"
+      - "crates/hive/src/writes.rs"
+      - "docker/hive-metastore/**"
       - "docker/iceberg-spark/**"
+      - "docker/trino/**"
       - "docker-compose.yml"
       - "scripts/iceberg-write-smoke.py"
       - ".github/workflows/iceberg-writes.yml"
@@ -39,12 +45,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Start the catalog, Trino and Spark
-        # Without the Hive Metastore that Trino depends on in this stack:
-        # nothing here uses it.
+        # Without waiting for the Hive Metastore, whose image takes a while:
+        # Trino can start without it.
         run: |
           docker compose up -d --wait s3
           docker compose run --rm s3-init
           docker compose up -d --no-deps iceberg-rest iceberg-spark trino trino-worker-1
+          docker compose up -d --no-deps --wait --build hive-metastore
       - name: Build arneb
         # The web UI's assets are not needed here.
         run: |

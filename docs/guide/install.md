@@ -31,7 +31,7 @@ after `sh -s --`:
 ```bash
 # A given release, into another directory
 curl -fsSL https://github.com/formosa-ventures/arneb/releases/latest/download/install.sh \
-  | sh -s -- --version v0.3.8 --dir /usr/local/bin
+  | sh -s -- --version v0.3.10 --dir /usr/local/bin
 ```
 <!-- x-release-please-end -->
 
@@ -75,12 +75,12 @@ unit. They need the same glibc as the archives above.
 <!-- x-release-please-start-version -->
 ```bash
 # Debian, Ubuntu
-v=0.3.8 arch=$(dpkg --print-architecture)      # amd64 or arm64
+v=0.3.10 arch=$(dpkg --print-architecture)      # amd64 or arm64
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb_$v-1_$arch.deb"
 sudo apt install "./arneb_$v-1_$arch.deb"
 
 # RHEL, AlmaLinux, Rocky Linux, Fedora
-v=0.3.8 arch=$(uname -m)                       # x86_64 or aarch64
+v=0.3.10 arch=$(uname -m)                       # x86_64 or aarch64
 sudo dnf install "https://github.com/formosa-ventures/arneb/releases/download/v$v/arneb-$v-1.$arch.rpm"
 ```
 <!-- x-release-please-end -->
@@ -143,7 +143,7 @@ Every [release](https://github.com/formosa-ventures/arneb/releases) has
 
 <!-- x-release-please-start-version -->
 ```bash
-tag=v0.3.8 target=aarch64-apple-darwin
+tag=v0.3.10 target=aarch64-apple-darwin
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz"
 curl -fsSLO "https://github.com/formosa-ventures/arneb/releases/download/$tag/arneb-$tag-$target.tar.gz.sha256"
 shasum -a 256 -c "arneb-$tag-$target.tar.gz.sha256"   # or sha256sum -c on Linux
@@ -184,6 +184,111 @@ supported.
 
 `ghcr.io/formosa-ventures/arneb` runs a server; see
 [Kubernetes](./kubernetes.md) for the image and the Helm chart.
+
+## Upgrading to v0.3.10
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+The changelog lists a breaking change to structs, maps and arrays over the
+PostgreSQL protocol. It came with v0.3.9 and is in the notes below; nothing
+about it changes when you upgrade from there.
+
+**String functions count bytes on `VARBINARY`** ([#767](https://github.com/formosa-ventures/arneb/pull/767)):
+
+- `length`, `substring`, `reverse`, `lpad`, `rpad` and `||` work on the bytes of
+  a `VARBINARY` value, as in Trino. `length(X'c3a9')` is 2; it was 1. The others
+  return `VARBINARY` instead of `VARCHAR`.
+- Some tools write text into Parquet files without marking it as text, and such
+  a column is `VARBINARY`. Use `CAST(col AS VARCHAR)` there to count characters.
+- The other string functions, such as `upper`, still read the value as text.
+  Bytes that are not UTF-8 are an error there; the result was `NULL`.
+
+**Results that earlier releases got wrong without an error:**
+
+- A query parameter sent as text lost a quote where it had two in a row: `it''s`
+  was stored and compared as `it's` ([#789](https://github.com/formosa-ventures/arneb/pull/789)). psycopg 3 and
+  node-postgres send strings that way. Values that are already stored do not
+  change; if your data can contain two single quotes in a row, write it again.
+- NaNs could count as several values in `GROUP BY`, `DISTINCT`, set operations
+  and `ORDER BY`. They are one value there now, above every number
+  ([#787](https://github.com/formosa-ventures/arneb/pull/787)).
+- `CREATE TABLE AS` over a PostgreSQL catalog table could report success for a
+  table that then did not exist, and a failed `INSERT ... SELECT` could return
+  rows. Both fail now ([#702](https://github.com/formosa-ventures/arneb/pull/702)).
+
+**Other changes that a query or an operator can notice:**
+
+- `SELECT *` on a Delta Lake table can return more columns: `array`, `map` and
+  `struct` columns are listed now ([#766](https://github.com/formosa-ventures/arneb/pull/766)).
+- The scan budget of the agent API (`max_scan_bytes`) counts the tables of
+  scalar subqueries, and it applies to `DELETE`. A statement that passed before
+  can be refused ([#763](https://github.com/formosa-ventures/arneb/pull/763)).
+- Arneb removes the spill files of a process that was killed, but only files
+  written by v0.3.10 or later. To free the space of older ones, delete
+  `arneb-*.arrow` from the temporary directory while no Arneb process runs
+  ([#783](https://github.com/formosa-ventures/arneb/pull/783)).
+
+## Upgrading to v0.3.9
+
+On a cluster, upgrade every node together: workers must run the
+coordinator's version ([Restarts and upgrades](./kubernetes.md#restarts-and-upgrades)).
+
+**Clauses that Arneb used to ignore are errors now** ([#724](https://github.com/formosa-ventures/arneb/pull/724)). These
+statements ran before as if the clause were not there. They fail with SQLSTATE
+`0A000`, or `42601` for a wrong number of arguments:
+
+- In a query: `FOR UPDATE`, `QUALIFY`, `TABLESAMPLE`, `SELECT TOP`,
+  `SELECT * EXCEPT (...)`, `LIMIT 5, 10`, `WITH RECURSIVE` over itself, and
+  aggregates with a second argument, such as `max(x, 2)`.
+- In a write: `INSERT ... ON CONFLICT`, `RETURNING`, `INSERT OVERWRITE` (it
+  appended), and `DELETE` with `USING`, `ORDER BY` or `LIMIT` (it deleted every
+  row that the `WHERE` matched).
+- `EXPLAIN (FORMAT JSON)`.
+
+`FETCH FIRST n ROWS ONLY` returned every row and is `LIMIT n` now.
+`x IS TRUE` and `x IS FALSE` were `NULL` for a `NULL` and are `false` now.
+`EXPLAIN (ANALYZE)` runs the statement now.
+
+**Arrays, maps and structs:**
+
+- `SELECT *` can return more columns: Hive and Iceberg tables list their
+  `array`, `map` and `struct` columns, which were hidden before
+  ([#751](https://github.com/formosa-ventures/arneb/pull/751), [#753](https://github.com/formosa-ventures/arneb/pull/753)).
+- Over the PostgreSQL protocol, structs, maps and arrays of nested values have
+  the type `json`. They were text in no defined format
+  ([#741](https://github.com/formosa-ventures/arneb/pull/741)). Arrays of plain values stay PostgreSQL arrays.
+- A map is refused as a key of `GROUP BY`, `DISTINCT`, `UNION`, `PARTITION BY`
+  and `ORDER BY`, because equal maps could count as different
+  ([#741](https://github.com/formosa-ventures/arneb/pull/741)).
+- A string function over an array is an error. `ARRAY[1, 2] || ARRAY[3]` gave
+  the text `[1, 2][3]` ([#757](https://github.com/formosa-ventures/arneb/pull/757)).
+
+**Results that earlier releases got wrong without an error.** If you stored
+some of these, compute them again:
+
+- A window function with an array or a struct in `PARTITION BY` or `ORDER BY`
+  could take different values for the same one ([#765](https://github.com/formosa-ventures/arneb/pull/765)).
+- `VARBINARY` values read as text over the PostgreSQL protocol, as psycopg does
+  by default, came without the `\x` in front, so the client took the hexadecimal
+  digits for the bytes ([#768](https://github.com/formosa-ventures/arneb/pull/768)). A script that
+  parses the bare digits has to change.
+- A query parameter without a type, compared with a text column, could lose its
+  leading zeros: `01` became `1` ([#700](https://github.com/formosa-ventures/arneb/pull/700)).
+- `read_csv` over several files read codes such as `01234` as numbers when they
+  were only in a later file ([#727](https://github.com/formosa-ventures/arneb/pull/727)). Such a column
+  is `VARCHAR` now.
+
+**Other changes that a query or a client can notice:**
+
+- Connections to PostgreSQL and MySQL catalogs are encrypted when the server
+  offers it, without checking its certificate. `ssl_mode` on the catalog sets
+  another level ([#725](https://github.com/formosa-ventures/arneb/pull/725)).
+- A `REAL` reaches Trino clients and `/api/v2` with its shortest digits: `1.1`,
+  not `1.100000023841858` ([#731](https://github.com/formosa-ventures/arneb/pull/731)).
+- A cluster runs equal parts of a query once and keeps their output until every
+  reader has it. What does not fit in half of the query's memory limit goes to
+  the worker's disk ([#735](https://github.com/formosa-ventures/arneb/pull/735)).
 
 ## Upgrading to v0.3.8
 

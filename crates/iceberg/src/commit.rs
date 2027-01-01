@@ -1,4 +1,4 @@
-//! Appending data files to a table of a REST catalog, at most once.
+//! Appending data files to a table, at most once.
 //!
 //! Every request of a statement adds the same snapshot ID and requires the
 //! table's `main` branch to be at the snapshot it was built on. Another base
@@ -27,7 +27,7 @@ use crate::manifest_writer::{
 };
 use crate::metadata::IcebergField;
 use crate::partition::Partitioning;
-use crate::rest::{CommitAnswer, RestClient};
+use crate::table_catalog::{CommitAnswer, TableCatalog};
 
 /// Requests after the first one.
 const RETRIES: u32 = 4;
@@ -84,15 +84,6 @@ struct SnapshotState {
 }
 
 impl TableState {
-    /// Loads a table from the catalog; `Ok(None)` when it does not exist.
-    pub async fn load(
-        client: &RestClient,
-        namespace: &str,
-        table: &str,
-    ) -> Result<Option<Self>, ConnectorError> {
-        client.table_metadata(namespace, table).await
-    }
-
     /// The updates that make this new table out of nothing.
     fn creation(&self) -> Result<Vec<Value>, ConnectorError> {
         let schema = self.schema().ok_or_else(|| missing("current schema"))?;
@@ -215,7 +206,7 @@ impl TableState {
 #[derive(Debug)]
 pub struct Append<'a> {
     /// The catalog.
-    pub client: &'a RestClient,
+    pub catalog: &'a dyn TableCatalog,
     /// Where the table's files are.
     pub storage: &'a StorageRegistry,
     /// Namespace of the table.
@@ -331,7 +322,7 @@ impl<'a> Attempt<'a> {
     /// The manifest list the table's snapshot names, if that is known.
     async fn run(&mut self, mut base: TableState) -> Result<Option<String>, Failure> {
         let Append {
-            client,
+            catalog,
             namespace,
             table,
             ..
@@ -341,7 +332,7 @@ impl<'a> Attempt<'a> {
         // may still be.
         let mut unresolved = false;
         loop {
-            let answer = client.commit_table(namespace, table, &request).await;
+            let answer = catalog.commit(namespace, table, &request).await;
             debug!(
                 table,
                 snapshot_id = self.snapshot_id,
@@ -368,7 +359,7 @@ impl<'a> Attempt<'a> {
             // Only the table can tell: a proxy that repeats a request may
             // answer 409 to one that was applied.
             let now = loop {
-                match TableState::load(client, namespace, table).await {
+                match catalog.load(namespace, table).await {
                     Ok(Some(now)) => break now,
                     // Dropped, renamed, or the catalog is confused.
                     Ok(None) => return Err(Failure::Unknown(reason)),
@@ -439,7 +430,7 @@ impl<'a> Attempt<'a> {
     /// be applied only once: it requires that the table does not exist.
     async fn run_create(&mut self, staged: &TableState) -> Result<Option<String>, Failure> {
         let Append {
-            client,
+            catalog,
             namespace,
             table,
             ..
@@ -457,7 +448,7 @@ impl<'a> Attempt<'a> {
         });
         let mut unresolved = false;
         loop {
-            let answer = client.commit_table(namespace, table, &request).await;
+            let answer = catalog.commit(namespace, table, &request).await;
             debug!(table, ?answer, "Iceberg create answered");
             let (reason, refused) = match answer {
                 CommitAnswer::Applied => return Ok(self.lists.last().cloned()),
@@ -475,7 +466,7 @@ impl<'a> Attempt<'a> {
                 }
             };
             let now = loop {
-                match TableState::load(client, namespace, table).await {
+                match catalog.load(namespace, table).await {
                     Ok(now) => break now,
                     // As in `run`, also after a 409.
                     Err(e) => self.wait(true, &format!("{reason}; {e}")).await?,

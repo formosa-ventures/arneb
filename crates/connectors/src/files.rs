@@ -115,6 +115,9 @@ impl FilesFormat {
             },
             "csv" => CsvOptions::from_request(request).map(Self::Csv),
             "json" => JsonOptions::from_request(request).map(Self::Json),
+            "delta" => Err(CatalogError::Files(
+                "read_delta: Delta Lake tables can only be read on a server".to_string(),
+            )),
             other => Err(CatalogError::Files(format!(
                 "cannot read {other} files; read_parquet, read_csv and read_json can"
             ))),
@@ -154,6 +157,8 @@ impl FilesFormat {
                     quote: byte(CSV_QUOTE_PROPERTY)?,
                     escape: byte(CSV_ESCAPE_PROPERTY),
                     sample_rows: 0,
+                    // Already in the planned columns.
+                    types: Vec::new(),
                 }))
             }
             "json" => Some(Self::Json(JsonOptions { sample_rows: 0 })),
@@ -163,7 +168,7 @@ impl FilesFormat {
 }
 
 /// How CSV files are parsed: `read_csv(path, header => true, delim => ',',
-/// quote => '"', escape => '\\', sample_size => 20480)`.
+/// quote => '"', escape => '\\', sample_size => 20480, types => 'code VARCHAR')`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsvOptions {
     /// The first line names the columns (default `true`); without one the
@@ -179,6 +184,9 @@ pub struct CsvOptions {
     /// Rows of the first file the column types are inferred from
     /// (`sample_size`; default 20480). Only used while planning.
     pub sample_rows: usize,
+    /// The types of these columns, instead of the inferred ones (`types`).
+    /// Names match ignoring case. Only used while planning.
+    pub types: Vec<(String, DataType)>,
 }
 
 impl Default for CsvOptions {
@@ -189,6 +197,7 @@ impl Default for CsvOptions {
             quote: b'"',
             escape: None,
             sample_rows: 20_480,
+            types: Vec::new(),
         }
     }
 }
@@ -232,10 +241,28 @@ impl CsvOptions {
                         .filter(|n| *n > 0)
                         .ok_or_else(|| invalid(option, value, "a positive number of rows"))?
                 }
+                "types" => {
+                    let failed = |e: String| {
+                        CatalogError::Files(format!(
+                            "{name}: option types must be a list such as \
+                             'code VARCHAR, price DECIMAL(10,2)': {e}"
+                        ))
+                    };
+                    options.types = arneb_sql_parser::parse_column_types(value)
+                        .map_err(|e| failed(e.to_string()))?;
+                    if let Some((column, other)) =
+                        options.types.iter().find(|(_, t)| !read_from_csv(t))
+                    {
+                        return Err(failed(format!(
+                            "column {column} cannot be read as {}",
+                            other.sql_name()
+                        )));
+                    }
+                }
                 _ => {
                     return Err(CatalogError::Files(format!(
                         "{name}: unknown option {option}; read_csv takes header, delim (sep), \
-                         quote, escape and sample_size"
+                         quote, escape, sample_size, types and union_by_name"
                     )))
                 }
             }
@@ -253,6 +280,24 @@ impl CsvOptions {
             None => format,
         }
     }
+}
+
+/// Whether the CSV decoder reads values of `data_type`.
+fn read_from_csv(data_type: &DataType) -> bool {
+    matches!(
+        data_type,
+        DataType::Boolean
+            | DataType::Int8
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Decimal128 { .. }
+            | DataType::Utf8
+            | DataType::Date32
+            | DataType::Timestamp { .. }
+    )
 }
 
 /// How newline-delimited JSON files are read: `read_json(path,
@@ -1403,7 +1448,9 @@ async fn csv_table(
         let per_file: Vec<arrow::datatypes::Schema> = per_file
             .into_iter()
             .map(|file| numbers_as_text(&file.schema, |name| codes.contains(&name.to_lowercase())))
+            .map(|schema| with_given_types(&schema, &options.types))
             .collect();
+        check_given_columns(options, per_file.iter().flat_map(|schema| schema.fields()))?;
         // Merged before an all-empty column turns into text, so it takes
         // the other files' type.
         let columns = per_file
@@ -1445,6 +1492,7 @@ async fn csv_table(
             }
         }
     }
+    let inferred = with_given_types(&inferred, &options.types);
     let schema = crate::file::arrow_schema_to_column_info(&null_columns_as_text(&inferred))
         .map_err(files_error)?;
     if schema.is_empty() {
@@ -1453,6 +1501,7 @@ async fn csv_table(
             first.name
         )));
     }
+    check_given_columns(options, inferred.fields())?;
     // Every file is decoded by position against the first file's columns,
     // so with headers, every file must name the same columns in the same
     // order.
@@ -1488,6 +1537,52 @@ async fn csv_table(
         row_count: None,
         files,
     })
+}
+
+/// `schema` with the columns that the `types` option names as those types.
+fn with_given_types(
+    schema: &arrow::datatypes::Schema,
+    types: &[(String, DataType)],
+) -> arrow::datatypes::Schema {
+    let fields = schema.fields().iter().map(|field| {
+        let given = types
+            .iter()
+            .find(|(name, _)| name.to_lowercase() == field.name().to_lowercase());
+        match given {
+            Some((_, data_type)) => field
+                .as_ref()
+                .clone()
+                .with_data_type(data_type.clone().into()),
+            None => field.as_ref().clone(),
+        }
+    });
+    arrow::datatypes::Schema::new(fields.collect::<Vec<_>>())
+}
+
+/// Fails when the `types` option names a column that is not in `fields`.
+fn check_given_columns<'a>(
+    options: &CsvOptions,
+    fields: impl IntoIterator<Item = &'a arrow::datatypes::FieldRef>,
+) -> Result<(), CatalogError> {
+    let mut names: Vec<&str> = Vec::new();
+    for field in fields {
+        if !names.contains(&field.name().as_str()) {
+            names.push(field.name());
+        }
+    }
+    for (given, _) in &options.types {
+        if !names
+            .iter()
+            .any(|name| name.to_lowercase() == given.to_lowercase())
+        {
+            return Err(CatalogError::Files(format!(
+                "read_csv: option types names the column {given}, which the files do not have; \
+                 their columns are {}",
+                names.join(", ")
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// A CSV file's columns and types, inferred from its start.

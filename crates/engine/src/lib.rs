@@ -9,6 +9,7 @@ pub mod memory_table;
 mod params;
 mod pipeline;
 mod read_query;
+mod remote_write;
 pub mod runtime_queries;
 mod write_table;
 
@@ -16,6 +17,7 @@ pub use command::CommandExec;
 pub use engine::{node_memory_pool, Engine, EngineBuilder, Session};
 pub use params::{bind_parameters, parameter_count, ParameterTemplate};
 pub use read_query::ReadQuery;
+pub use remote_write::RemoteWrite;
 
 tokio::task_local! {
     static STATEMENT: arneb_common::identifiers::QueryId;
@@ -38,6 +40,6 @@ fn statement_query_id() -> arneb_common::identifiers::QueryId {
 pub use arneb_planner::SqlDialect;
 pub use pipeline::{
     admission_label, check_write_privileges, execute_query, execute_query_capped,
-    execute_query_with_limit, needs_admission, query_planner, BatchSink, DistributedExecutor,
-    RowCap,
+    execute_query_with_limit, needs_admission, query_planner, scanned_tables, BatchSink,
+    DistributedExecutor, RowCap,
 };

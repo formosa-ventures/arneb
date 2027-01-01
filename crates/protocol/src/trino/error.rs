@@ -164,6 +164,7 @@ impl TrinoError {
                 PlanError::AccessDenied(_) => (4, "PERMISSION_DENIED", USER_ERROR),
                 PlanError::ColumnNotFound { .. } => (47, "COLUMN_NOT_FOUND", USER_ERROR),
                 PlanError::FunctionNotFound { .. } => (6, "FUNCTION_NOT_FOUND", USER_ERROR),
+                PlanError::TableVersion(_) => (76, "INVALID_ARGUMENTS", USER_ERROR),
                 PlanError::TypeMismatch { .. } => (58, "TYPE_MISMATCH", USER_ERROR),
                 PlanError::UnsupportedExpression { .. } => (13, "NOT_SUPPORTED", USER_ERROR),
                 PlanError::InternalError(_) => (65536, "GENERIC_INTERNAL_ERROR", INTERNAL_ERROR),
@@ -255,6 +256,7 @@ fn data_error_code(kind: DataErrorKind) -> (i64, &'static str) {
         DataErrorKind::DivisionByZero => (8, "DIVISION_BY_ZERO"),
         DataErrorKind::NotNullViolation => (16, "CONSTRAINT_VIOLATION"),
         DataErrorKind::InvalidFunctionArgument => (7, "INVALID_FUNCTION_ARGUMENT"),
+        DataErrorKind::RecursionLimit => (13, "NOT_SUPPORTED"),
         _ => (0, "GENERIC_USER_ERROR"),
     }
 }

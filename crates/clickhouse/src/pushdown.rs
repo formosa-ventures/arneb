@@ -1,14 +1,19 @@
-//! Aggregate pushdown: which aggregates and grouping keys ClickHouse
-//! evaluates exactly as Arneb does, and the SQL for them.
+//! Aggregate and TopN pushdown: which aggregates, grouping keys and sort
+//! keys ClickHouse evaluates exactly as Arneb does, and the SQL for them.
 //!
 //! All-or-nothing: a request with one operation ClickHouse could answer
-//! differently is refused (`None`), and Arneb runs the whole aggregate.
+//! differently is refused (`None`), and Arneb runs the whole aggregate or
+//! TopN.
+
+use std::collections::HashMap;
 
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
-use arneb_execution::AggregatePushdown;
-use arneb_planner::PlanExpr;
+use arneb_execution::{AggregatePushdown, TopNPushdown};
+use arneb_planner::topn::{TOPN_KEY, TOPN_ORDERED_COLUMNS};
+use arneb_planner::{PlanExpr, SortExpr};
 use arneb_rdbms::{
-    build_aggregate_select, translate_filters, Dialect, RemoteColumn, RemoteTable, TranslateOptions,
+    build_aggregate_select, build_select, translate_filters, Dialect, RemoteColumn, RemoteTable,
+    TranslateOptions, Translation,
 };
 
 use crate::source::drop_oversized;
@@ -31,20 +36,7 @@ pub(crate) fn plan_aggregate(
     {
         return None;
     }
-    // Nothing checks the rows again above a pushed aggregate: every filter
-    // must run in ClickHouse.
-    let mut filters = translate_filters(
-        request.filters,
-        schema,
-        table,
-        &ClickhouseDialect,
-        TranslateOptions::default(),
-    );
-    drop_oversized(&mut filters);
-    if !filters.complete {
-        return None;
-    }
-
+    let filters = exact_filters(request.filters, schema, table)?;
     let (keys, aggregates) = request.output_schema.split_at(request.group_by.len());
     let group_by = request
         .group_by
@@ -77,6 +69,64 @@ pub(crate) fn plan_aggregate(
     ))
 }
 
+/// The statement for `request`, or `None` when ClickHouse would not return
+/// the rows Arneb does.
+pub(crate) fn plan_topn(
+    table: &RemoteTable,
+    schema: &[ColumnInfo],
+    request: &TopNPushdown<'_>,
+) -> Option<String> {
+    if request.order_by.is_empty() {
+        return None;
+    }
+    let filters = exact_filters(request.filters, schema, table)?;
+    let terms = request
+        .order_by
+        .iter()
+        .map(|sort| Some(Column::resolve(&sort.expr, table, schema)?.order_terms(sort)))
+        .collect::<Option<Vec<_>>>()?;
+    let select = build_select(
+        table,
+        Some(request.projection),
+        &filters,
+        None,
+        None,
+        &ClickhouseDialect,
+    )
+    .ok()?;
+    Some(format!(
+        "{select} ORDER BY {} LIMIT {}",
+        terms.join(", "),
+        request.limit
+    ))
+}
+
+/// Offers the planner a TopN ordered by any of the table's columns.
+pub(crate) fn write_topn_properties(columns: usize, properties: &mut HashMap<String, String>) {
+    let all: Vec<String> = (0..columns).map(|i| i.to_string()).collect();
+    // ClickHouse has no unique keys.
+    properties.insert(TOPN_KEY.into(), String::new());
+    properties.insert(TOPN_ORDERED_COLUMNS.into(), all.join(","));
+}
+
+/// `filters` as ClickHouse SQL. Nothing checks the rows again above a pushed
+/// aggregate or TopN, so every filter must run in ClickHouse.
+fn exact_filters(
+    filters: &[PlanExpr],
+    schema: &[ColumnInfo],
+    table: &RemoteTable,
+) -> Option<Translation> {
+    let mut filters = translate_filters(
+        filters,
+        schema,
+        table,
+        &ClickhouseDialect,
+        TranslateOptions::default(),
+    );
+    drop_oversized(&mut filters);
+    filters.complete.then_some(filters)
+}
+
 struct Column<'a> {
     remote: &'a RemoteColumn,
     info: &'a ColumnInfo,
@@ -105,9 +155,38 @@ impl<'a> Column<'a> {
         (self.kind != Kind::Float).then(|| ClickhouseDialect.select_expression(self.remote))
     }
 
+    /// The `ORDER BY` terms that sort the column as Arneb does.
+    ///
+    /// A type whose own order differs from that of the value Arneb reads
+    /// (an `Enum` is ordered by its numbers, a `UUID` by its second half, a
+    /// wall clock can go back an hour) is sorted by the expression a scan
+    /// reads it with. The others are sorted as they are, which lets
+    /// ClickHouse read a table in the order of its key.
+    fn order_terms(&self, sort: &SortExpr) -> String {
+        let value = match self.kind {
+            Kind::Text | Kind::Wall(_) | Kind::WallNanos(_) => {
+                ClickhouseDialect.select_expression(self.remote)
+            }
+            _ => ClickhouseDialect.quote_identifier(&self.remote.name),
+        };
+        let direction = match (sort.asc, sort.nulls_first) {
+            (true, true) => "ASC NULLS FIRST",
+            (true, false) => "ASC NULLS LAST",
+            (false, true) => "DESC NULLS FIRST",
+            (false, false) => "DESC NULLS LAST",
+        };
+        // NaN is Arneb's largest number. ClickHouse keeps it next to the
+        // NULLs, which is the same place only when those are at that end.
+        if self.kind == Kind::Float && sort.asc == sort.nulls_first {
+            format!("isNaN({value}) {direction}, {value} {direction}")
+        } else {
+            format!("{value} {direction}")
+        }
+    }
+
     /// Whether `MIN` and `MAX` are the same in ClickHouse. An `Enum` is
     /// ordered by its numbers, a `UUID` by its second half, and a wall
-    /// clock can go back an hour. Arneb has no `MIN` of booleans.
+    /// clock can go back an hour. A `Bool` would come back as a number.
     fn exact_order(&self) -> bool {
         matches!(
             self.kind,
@@ -390,6 +469,78 @@ mod tests {
         assert!(plan(&["i"], &[], &[], true).is_some(), "keys alone");
         assert!(plan(&["s", "f"], &count, &[], false).is_none(), "a float");
         assert!(plan(&[], &[], &[], false).is_none());
+    }
+
+    fn sort(column: &str, asc: bool, nulls_first: bool) -> SortExpr {
+        SortExpr {
+            expr: col(column),
+            asc,
+            nulls_first,
+        }
+    }
+
+    fn topn(order_by: &[SortExpr], filters: &[PlanExpr]) -> Option<String> {
+        let (remote, schema) = table();
+        plan_topn(
+            &remote,
+            &schema,
+            &TopNPushdown {
+                projection: &[0, 6],
+                output_schema: &[schema[0].clone(), schema[6].clone()],
+                order_by,
+                filters,
+                limit: 7,
+                partial: false,
+            },
+        )
+    }
+
+    #[test]
+    fn sort_keys() {
+        assert_eq!(
+            topn(&[sort("d", false, false), sort("i", true, true)], &[]).unwrap(),
+            "SELECT `i`, toDate32(`d`) FROM `db`.`t` \
+             ORDER BY `d` DESC NULLS LAST, `i` ASC NULLS FIRST LIMIT 7"
+        );
+        let terms = |column, asc, nulls_first| {
+            let sql = topn(&[sort(column, asc, nulls_first)], &[]).unwrap();
+            let (_, tail) = sql.split_once(" ORDER BY ").unwrap();
+            tail.strip_suffix(" LIMIT 7").unwrap().to_string()
+        };
+        assert_eq!(terms("e", true, false), "toString(`e`) ASC NULLS LAST");
+        assert_eq!(terms("f", true, false), "`f` ASC NULLS LAST");
+        assert_eq!(terms("f", false, true), "`f` DESC NULLS FIRST");
+        assert_eq!(
+            terms("f", false, false),
+            "isNaN(`f`) DESC NULLS LAST, `f` DESC NULLS LAST"
+        );
+        assert_eq!(
+            terms("f", true, true),
+            "isNaN(`f`) ASC NULLS FIRST, `f` ASC NULLS FIRST"
+        );
+    }
+
+    #[test]
+    fn what_is_sorted_in_arneb() {
+        let by_id = [sort("i", true, false)];
+        assert!(topn(&by_id, &[]).is_some());
+        assert!(topn(&[], &[]).is_none());
+        let expression = SortExpr {
+            expr: call("ABS", vec![col("i")]),
+            asc: true,
+            nulls_first: false,
+        };
+        assert!(topn(&[expression], &[]).is_none());
+        let local = PlanExpr::BinaryOp {
+            left: Box::new(col("f")),
+            op: BinaryOp::Gt,
+            right: Box::new(PlanExpr::Literal {
+                value: ScalarValue::Float64(1.0),
+                span: None,
+            }),
+            span: None,
+        };
+        assert!(topn(&by_id, &[local]).is_none(), "a filter in Arneb");
     }
 
     #[test]

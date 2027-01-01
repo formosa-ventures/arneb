@@ -1,9 +1,10 @@
 //! Files read directly in a cluster: a coordinator with `[files] enabled`
 //! and two workers run `read_parquet` over a glob as
 //! separate `arneb` processes. The workers read the files the coordinator
-//! listed, and the result matches the data. The Delta tables every node has
-//! configured are read at the version the coordinator planned.
+//! listed, and the result matches the data. The Delta and Hudi tables every node
+//! has configured are read as the coordinator planned them.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
@@ -11,7 +12,8 @@ use std::process::{Child, Command};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::array::Int64Array;
+use arrow::array::{Array, Int64Array, ListArray};
+use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Schema};
 use arrow::record_batch::RecordBatch;
 use parquet::arrow::ArrowWriter;
@@ -159,17 +161,28 @@ fn start_cluster() -> Cluster {
 }
 
 /// The `[[tables]]` entries of every node: Delta tables that Spark wrote,
-/// and one that is not there.
-fn delta_tables() -> String {
-    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../delta/tests/data/spark");
-    ["deletion_vectors", "partitioned", "missing"]
-        .iter()
-        .map(|name| {
-            format!(
-                "\n[[tables]]\nname = \"{name}\"\npath = \"{data}/{name}\"\nformat = \"delta\"\n"
-            )
-        })
-        .collect()
+/// and one that is not there, and the same of Hudi.
+fn lake_tables() -> String {
+    let crates = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    [
+        (
+            "deletion_vectors",
+            "delta",
+            "delta/tests/data/spark/deletion_vectors",
+        ),
+        ("partitioned", "delta", "delta/tests/data/spark/partitioned"),
+        ("missing", "delta", "delta/tests/data/spark/missing"),
+        ("hudi", "hudi", "hudi/tests/data/v9/partitioned"),
+        ("hudi_old", "hudi", "hudi/tests/data/v6/maintained"),
+        ("hudi_mor", "hudi", "hudi/tests/data/v9/merge_on_read"),
+    ]
+    .iter()
+    .map(|(name, format, path)| {
+        format!(
+            "\n[[tables]]\nname = \"{name}\"\npath = \"{crates}/{path}\"\nformat = \"{format}\"\n"
+        )
+    })
+    .collect()
 }
 
 /// `None` when a node exited because another process bound its port
@@ -184,7 +197,7 @@ fn try_start_cluster() -> Option<Cluster> {
         format!(
             "bind_address = \"127.0.0.1\"\nport = {pg_port}\n\n[cluster]\nrole = \"coordinator\"\n\
              rpc_port = {coord_rpc}\n\n[files]\nenabled = true\n{}",
-            delta_tables()
+            lake_tables()
         ),
     )
     .unwrap();
@@ -195,7 +208,7 @@ fn try_start_cluster() -> Option<Cluster> {
                 "bind_address = \"127.0.0.1\"\n\n[cluster]\nrole = \"worker\"\nrpc_port = {}\n\
                  coordinator_address = \"127.0.0.1:{coord_rpc}\"\nworker_id = \"worker-{n}\"\n{}",
                 free_port(),
-                delta_tables()
+                lake_tables()
             ),
         )
         .unwrap();
@@ -364,6 +377,23 @@ async fn workers_read_delta_tables() {
         cluster.logs()
     );
 
+    // By its path: the workers have it from the plan.
+    let sql = |path: &str| {
+        let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../delta/tests/data/spark");
+        let data = data.replace('\\', "/");
+        format!("SELECT count(*), sum(id) FROM read_delta('{data}/{path}') t WHERE t.id < 500")
+    };
+    let rows = run(&client, &cluster, sql("deletion_vectors")).await;
+    let ids: Vec<i64> = (0..500).filter(|id| id % 10 != 3).collect();
+    let sum: i64 = ids.iter().sum();
+    assert_eq!(rows, [[ids.len().to_string(), sum.to_string()]]);
+    let error = client.simple_query(&sql("missing")).await.unwrap_err();
+    let error = error.as_db_error().unwrap().message().to_string();
+    assert!(
+        error.contains("read_delta('") && error.contains("missing')"),
+        "{error}"
+    );
+
     // A filter on a partition column, which no data file has.
     let rows = run(
         &client,
@@ -441,4 +471,184 @@ async fn long_operator_chains_run_on_the_workers() {
         .filter(|line| line.contains("starting distributed execution"))
         .count();
     assert_eq!(distributed, 6, "{}", cluster.logs());
+}
+
+/// Two Parquet files whose Arrow schema says more than the type of a column:
+/// the elements of a list have other names than here, or cannot be NULL, and
+/// a field has an ID.
+fn write_annotated(dir: &Path) {
+    let list = |field: Field, values: Vec<Option<i64>>, lengths: [usize; 3]| {
+        let values = Arc::new(Int64Array::from(values));
+        ListArray::new(
+            Arc::new(field),
+            OffsetBuffer::from_lengths(lengths),
+            values,
+            Some(vec![true, false, true].into()),
+        )
+    };
+    for (i, element) in ["element", "array"].into_iter().enumerate() {
+        let k = i as i64 * 3;
+        let some = list(
+            Field::new(element, DataType::Int64, true),
+            vec![Some(k), None],
+            [2, 0, 0],
+        );
+        let full = list(
+            Field::new(element, DataType::Int64, false),
+            vec![Some(k), Some(7)],
+            [1, 0, 1],
+        );
+        let deep = ListArray::new(
+            Arc::new(Field::new(element, some.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([1, 2, 0]),
+            Arc::new(some.clone()),
+            None,
+        );
+        let id = |n: usize| HashMap::from([("PARQUET:field_id".to_string(), n.to_string())]);
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("k", DataType::Int64, false).with_metadata(id(i + 1)),
+            Field::new("some", some.data_type().clone(), true),
+            Field::new("full", full.data_type().clone(), true),
+            Field::new("deep", deep.data_type().clone(), true).with_metadata(id(i + 5)),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(Int64Array::from(vec![k, k + 1, k + 2])),
+                Arc::new(some),
+                Arc::new(full),
+                Arc::new(deep),
+            ],
+        )
+        .unwrap();
+        let file = std::fs::File::create(dir.join(format!("annotated-{i}.parquet"))).unwrap();
+        let mut writer = ArrowWriter::try_new(file, schema, None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+    }
+}
+
+/// The nodes agree on the type of a column, not on every detail that a file
+/// adds to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn columns_of_a_file_travel_between_the_nodes() {
+    let cluster = start_cluster();
+    write_annotated(cluster.dir.path());
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=arneb", cluster.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("connect: {e}\n{}", cluster.logs()));
+    tokio::spawn(connection);
+
+    let both = format!("'{}/annotated-*.parquet'", cluster.dir.path().display());
+    let one = format!("'{}/annotated-0.parquet'", cluster.dir.path().display());
+    let first = ["0", "{0,NULL}", "{0}", "[[0,null]]"];
+    let mut failed = Vec::new();
+    for (sql, expected) in [
+        (
+            format!("SELECT * FROM {both} WHERE k < 5 ORDER BY k"),
+            vec![
+                first.to_vec(),
+                vec!["1", "NULL", "NULL", "[null,[]]"],
+                vec!["2", "{}", "{7}", "[]"],
+                vec!["3", "{3,NULL}", "{3}", "[[3,null]]"],
+                vec!["4", "NULL", "NULL", "[null,[]]"],
+            ],
+        ),
+        (
+            format!("SELECT * FROM {one} WHERE k = 0"),
+            vec![first.to_vec()],
+        ),
+        (
+            format!("SELECT * FROM {both} ORDER BY k LIMIT 1"),
+            vec![first.to_vec()],
+        ),
+        // As both sides of a join, which read one stage together.
+        (
+            format!("SELECT a.k, b.some FROM {both} a FULL JOIN {both} b ON a.k = b.k + 5 ORDER BY b.k, a.k"),
+            vec![
+                vec!["5", "{0,NULL}"],
+                vec!["NULL", "NULL"],
+                vec!["NULL", "{}"],
+                vec!["NULL", "{3,NULL}"],
+                vec!["NULL", "NULL"],
+                vec!["NULL", "{}"],
+                vec!["0", "NULL"],
+                vec!["1", "NULL"],
+                vec!["2", "NULL"],
+                vec!["3", "NULL"],
+                vec!["4", "NULL"],
+            ],
+        ),
+        // Broadcast.
+        (
+            format!("SELECT a.* FROM {both} a JOIN (SELECT DISTINCT k AS j FROM {one}) b ON a.k = b.j WHERE a.k = 0"),
+            vec![first.to_vec()],
+        ),
+        // A column that only one of the files annotates in this way.
+        (
+            format!("SELECT k FROM {both} WHERE k > 3 ORDER BY k DESC"),
+            vec![vec!["5"], vec!["4"]],
+        ),
+    ] {
+        match client.simple_query(&sql).await {
+            Ok(messages) => {
+                let rows: Vec<Vec<&str>> = messages
+                    .iter()
+                    .filter_map(|m| match m {
+                        tokio_postgres::SimpleQueryMessage::Row(row) => Some(
+                            (0..row.len())
+                                .map(|i| row.get(i).unwrap_or("NULL"))
+                                .collect(),
+                        ),
+                        _ => None,
+                    })
+                    .collect();
+                if rows != expected {
+                    failed.push(format!("{sql}\n   {rows:?}"));
+                }
+            }
+            Err(e) => failed.push(format!("{sql}\n   {e:?}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_read_hudi_tables() {
+    let cluster = start_cluster();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=arneb", cluster.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("connect: {e}\n{}", cluster.logs()));
+    tokio::spawn(connection);
+
+    let sql = "SELECT h.region, count(*), sum(h.id), max(o.v) FROM file.default.hudi h \
+               LEFT JOIN file.default.hudi_old o ON o.id = h.id \
+               WHERE h.day >= DATE '2024-01-01' GROUP BY h.region ORDER BY 1";
+    let rows = run(&client, &cluster, sql.to_string()).await;
+    assert_eq!(
+        rows,
+        [["x", "2", "8", "v1"], ["y z", "1", "4", "v4"]],
+        "{}",
+        cluster.logs()
+    );
+    assert!(
+        cluster
+            .log("coordinator")
+            .contains("starting distributed execution"),
+        "{}",
+        cluster.logs()
+    );
+
+    let error = client
+        .simple_query("SELECT * FROM file.default.hudi_mor")
+        .await
+        .unwrap_err();
+    let error = error.as_db_error().unwrap().message().to_string();
+    assert!(error.contains("MERGE_ON_READ"), "{error}");
 }

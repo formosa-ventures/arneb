@@ -55,3 +55,21 @@ the log does not settle that.
 - **WHEN** the highest value in the statistics is below the real one because it
   was cut to milliseconds, and a query looks for the real one
 - **THEN** the row is found
+
+### Requirement: Tables in a Hive Metastore
+A `hive` catalog SHALL read a table whose metastore entry names `delta` as its
+Spark provider from its transaction log. A table whose log cannot be read SHALL
+be an error that says why, not a missing table.
+
+#### Scenario: Removed files
+- **WHEN** rows of such a table were deleted and its old files are still in its
+  directory
+- **THEN** a query through the `hive` catalog does not return them
+
+### Requirement: Reading by path
+`read_delta('path')` SHALL read the latest version of the table in that
+directory for the users who may read files, and be refused for others.
+
+#### Scenario: Reading files is off
+- **WHEN** a server without `[files] enabled` gets `read_delta('path')`
+- **THEN** the query fails as `read_parquet` does

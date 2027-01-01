@@ -1,6 +1,6 @@
 # Hive Connector
 
-Arneb discovers Hive and Iceberg tables through [Apache Hive Metastore](https://hive.apache.org/) (HMS 4.x over Thrift) or the AWS Glue Data Catalog.
+Arneb discovers Hive, Iceberg and Delta tables through [Apache Hive Metastore](https://hive.apache.org/) (HMS 4.x over Thrift) or the AWS Glue Data Catalog.
 
 ## Configuration
 
@@ -164,25 +164,58 @@ covers conditions on partition columns alone (comparisons, `IN`, `BETWEEN`,
 join builds at run time, for example from a small table of dates, when they are
 ready before the file is opened. That is usual in distributed mode; a single
 process reads two plain tables at the same time, so there the filter comes too
-late. A condition that also needs a data column does not skip files. The files of every partition
-are still listed when the scan is set up, so a table with very many partitions
-takes time to start even when most of them are skipped.
+late. With `p = 7 AND id > 0`, the partition key alone rules out other
+values of `p`. With `p = 7 OR id > 0`, any partition may contain a match.
+
+For a single scan of a registered Hive table, a static filter such as
+`WHERE ds = '2026-12-01'` can also skip listing the other partition
+directories. Arneb still fetches all partition entries from the metastore. It sends
+only the retained entries to workers. Simple column projections can sit
+between the filter and the scan. Scans sharing a table in a self-join or
+union, scalar subqueries inside expressions and tables discovered from
+directories keep scan-time filtering. Each node that registers the source
+lists the retained locations, so one partition can incur multiple LISTs.
+
+With `--profile`, the `HivePartitionPruning` event reports
+`partitions_total`, `partitions_kept` and `partitions_pruned` for each
+evaluated scan. Sum `splits_skipped` on `HiveScan` events for an execution
+attempt to count additional splits skipped at scan time. One file may
+have several splits. Partitions removed before listing contribute no splits.
 
 ## Unsupported Tables
 
 Hive ACID (transactional) tables are rejected with a clear error rather than
 misread: tables with `transactional=true`, locations containing `base_N` /
 `delta_N_M` / `delete_delta_N_M` directories, and ACID-layout ORC files.
-Unsupported data columns such as `array`, `map`, `struct` and `uniontype` are
-skipped. An unsupported partition key makes the table unreadable. Arneb
-never drops a key and falls back to scanning the table root.
+A column of type `uniontype`, or with a `uniontype` inside, is skipped when the
+table is loaded.
+An unsupported partition key makes the table unreadable. Arneb never
+falls back to scanning the table root by dropping a key.
+
+## Nested Columns
+
+`array`, `map` and `struct` columns of Parquet and ORC files can be queried. See
+[Struct Fields](../sql/expressions.md#struct-fields) and
+[ARRAY](../sql/expressions.md#array-constructor-and-any-all) for how to read the
+parts. The fields of a struct are matched to the table's by name, ignoring case,
+at every level: one that a file does not have is NULL, and one that the table
+does not have is not read. A `char(n)` inside a nested column is a `varchar`. A
+query reads all of a nested column, even if it uses one field.
 
 ## Iceberg Tables
 
 Iceberg tables registered in the same metastore (`table_type=ICEBERG`) are
 read through the Hive catalog automatically, using their current Iceberg
-snapshot rather than a listing of the table location. See
-[Iceberg](/connectors/iceberg).
+snapshot rather than a listing of the table location. HMS catalogs with
+`writes_enabled = true` also accept [`INSERT`](/connectors/iceberg#tables-in-a-hive-metastore).
+Glue catalogs are read-only. See [Iceberg](/connectors/iceberg).
+
+## Delta Lake Tables
+
+Delta tables registered in the same metastore by Spark or Trino
+(`spark.sql.sources.provider=delta`) are read through the Hive catalog too, at
+the latest version in their transaction log. See
+[Delta Lake](/connectors/delta#tables-in-a-hive-metastore).
 
 ## Storage Configuration
 

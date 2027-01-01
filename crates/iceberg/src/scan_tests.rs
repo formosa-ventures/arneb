@@ -421,3 +421,332 @@ async fn files_are_counted_when_the_manifest_list_does_not() {
     let ds = f.source("00001.metadata.json").await.unwrap();
     assert_eq!(scan_rows(&ds, ScanContext::default()).await.len(), 6);
 }
+
+/// The table as `metadata_json` has it, made by the second of its snapshots.
+/// The first one, 6, has file `a` only and the columns of that time; it was
+/// current until 2 ms, and again from 4 ms to 5 ms (a rollback). The tag
+/// `v1` points to it.
+fn metadata_with_history(first: &str, second: &str) -> String {
+    let mut md: serde_json::Value = serde_json::from_str(&metadata_json(Some(second))).unwrap();
+    md["schemas"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!(
+            {"type": "struct", "schema-id": 0, "fields": [
+                {"id": 1, "name": "id", "required": false, "type": "int"},
+                {"id": 2, "name": "old_name", "required": false, "type": "string"},
+                {"id": 5, "name": "dropped", "required": false, "type": "string"}
+            ]}
+        ));
+    let snapshots = md["snapshots"].as_array_mut().unwrap();
+    snapshots[0]["schema-id"] = 1.into();
+    snapshots.push(serde_json::json!({
+        "snapshot-id": 6, "sequence-number": 1, "timestamp-ms": 1, "schema-id": 0,
+        "manifest-list": first, "summary": {"operation": "append", "total-records": "3"}
+    }));
+    md["snapshot-log"] = serde_json::json!([
+        {"timestamp-ms": 1, "snapshot-id": 6},
+        {"timestamp-ms": 2, "snapshot-id": 7},
+        {"timestamp-ms": 4, "snapshot-id": 6},
+        {"timestamp-ms": 5, "snapshot-id": 5},
+        {"timestamp-ms": 6, "snapshot-id": 6},
+        {"timestamp-ms": 6, "snapshot-id": 7}
+    ]);
+    md["refs"] = serde_json::json!({
+        "v1": {"snapshot-id": 6, "type": "tag"},
+        "main": {"snapshot-id": 7, "type": "branch"}
+    });
+    md.to_string()
+}
+
+#[tokio::test]
+async fn a_past_version_has_its_own_files_and_columns() {
+    use arneb_catalog::TableVersion as V;
+
+    let f = Fixture::new().await;
+    let entries = manifest_bytes(&[Entry {
+        status: 1,
+        content: 0,
+        path: &format!("{BASE}/data/region=1/a.parquet"),
+    }]);
+    let (manifest, list) = (
+        format!("{BASE}/metadata/first.avro"),
+        format!("{BASE}/metadata/snap-6.avro"),
+    );
+    f.put(&manifest, entries).await;
+    let rows = vec![manifest_list_row(&manifest, 0, 1, 0)];
+    f.put(&list, avro_file(MANIFEST_LIST_SCHEMA, rows)).await;
+    let second = format!("{BASE}/metadata/snap-7.avro");
+    let md = metadata_with_history(&list, &second);
+    f.put(&format!("{BASE}/metadata/00002.metadata.json"), md.into())
+        .await;
+    let current = f.provider("00002.metadata.json").await;
+
+    let read = async |version: V| -> Result<(Vec<String>, Vec<String>), String> {
+        let table = current.at_version(&version).map_err(|e| e.to_string())?;
+        let table = table.expect("Iceberg tables keep versions");
+        let ds = create_data_source(&f.storage, &TableReference::table("t"), &table.properties())
+            .await
+            .map_err(|e| e.to_string())?;
+        // The planned columns are the ones the scan has.
+        assert_eq!(ds.schema(), table.schema());
+        let names = table.schema().into_iter().map(|c| c.name).collect();
+        Ok((names, scan_rows(&ds, ScanContext::default()).await))
+    };
+
+    let first = (
+        vec!["id".into(), "old_name".into(), "dropped".into()],
+        vec!["1|a|NULL".into(), "2|b|NULL".into(), "3|c|NULL".into()],
+    );
+    let micros = |ms: i64| V::Timestamp(ms * 1000);
+    for version in [
+        V::Id(6),
+        V::Name("v1".into()),
+        micros(1),
+        V::Timestamp(1_999),
+        micros(4),
+    ] {
+        assert_eq!(read(version.clone()).await.unwrap(), first, "{version}");
+    }
+    for version in [
+        V::Id(7),
+        V::Name("main".into()),
+        micros(2),
+        micros(6),
+        micros(900),
+    ] {
+        let (names, rows) = read(version.clone()).await.unwrap();
+        assert_eq!(names, ["id", "name", "region", "note"], "{version}");
+        assert_eq!(rows.len(), 6, "{version}");
+    }
+    for (version, why) in [
+        (V::Id(8), "no such snapshot"),
+        (V::Name("V1".into()), "no tag or branch 'V1'"),
+        (micros(0), "no snapshot from that time or earlier"),
+        // Expired since.
+        (micros(5), "snapshot 5 is no longer there"),
+    ] {
+        let error = read(version).await.unwrap_err();
+        assert!(error.contains("db.t") && error.contains(why), "{error}");
+    }
+    let past = current.at_version(&V::Id(6)).unwrap().unwrap();
+    assert_eq!(past.statistics().unwrap().row_count, Some(3));
+}
+
+/// Metadata without a snapshot log, refs or schema IDs (format v1).
+#[tokio::test]
+async fn metadata_without_history_still_has_its_snapshots() {
+    use arneb_catalog::TableVersion as V;
+
+    let f = Fixture::new().await;
+    let current = f.provider("00001.metadata.json").await;
+    for version in [V::Id(7), V::Name("main".into())] {
+        let table = current.at_version(&version).unwrap().unwrap();
+        assert_eq!(table.schema(), current.schema());
+    }
+    assert!(current.at_version(&V::Timestamp(i64::MAX)).is_err());
+}
+
+/// The rows of the metadata table `which` of the table in `file`, read from
+/// the properties in the plan only, as a worker does.
+async fn metadata_rows(f: &Fixture, file: &str, which: &str) -> Vec<String> {
+    let name = format!("t${which}");
+    let (_, which) = crate::MetadataTable::split(&name).unwrap();
+    let table = f.provider(file).await.or_metadata_table(Some(which));
+    let ds = create_data_source(&f.storage, &TableReference::table("t"), &table.properties())
+        .await
+        .unwrap();
+    assert_eq!(ds.schema(), table.schema());
+    let rows = scan_rows(&ds, ScanContext::default()).await;
+    let count = table.statistics().unwrap().row_count;
+    assert_eq!(count, Some(rows.len() as u64));
+    // They have no versions of their own.
+    let version = arneb_catalog::TableVersion::Id(6);
+    assert!(table.at_version(&version).unwrap().is_none());
+    rows
+}
+
+#[tokio::test]
+async fn metadata_tables_list_snapshots_history_and_refs() {
+    let f = Fixture::new().await;
+    let mut md: serde_json::Value =
+        serde_json::from_str(&metadata_with_history("first", "second")).unwrap();
+    // Snapshot 6 was made from 5, which has expired, and 7 from 5 too.
+    for snapshot in md["snapshots"].as_array_mut().unwrap() {
+        snapshot["parent-snapshot-id"] = 5.into();
+        snapshot["timestamp-ms"] = 1_000.into();
+    }
+    md["refs"]["v1"]["max-ref-age-ms"] = 9.into();
+    md["refs"]["main"]["min-snapshots-to-keep"] = 3.into();
+    f.put(
+        &format!("{BASE}/metadata/00003.metadata.json"),
+        md.to_string().into(),
+    )
+    .await;
+
+    let read = async |which| metadata_rows(&f, "00003.metadata.json", which).await;
+    assert_eq!(
+        read("snapshots").await,
+        [
+            "1970-01-01T00:00:01Z|6|5|append|first|{total-records: 3}",
+            "1970-01-01T00:00:01Z|7|5|append|second|{total-files-size: 2048, total-records: 6}",
+        ]
+    );
+    assert_eq!(
+        read("history").await,
+        [
+            "1970-01-01T00:00:00.001Z|6|5|false",
+            "1970-01-01T00:00:00.002Z|7|5|true",
+            "1970-01-01T00:00:00.004Z|6|5|false",
+            // Expired, but 7 was made from it.
+            "1970-01-01T00:00:00.005Z|5|NULL|true",
+            "1970-01-01T00:00:00.006Z|6|5|false",
+            "1970-01-01T00:00:00.006Z|7|5|true",
+        ]
+    );
+    assert_eq!(
+        read("refs").await,
+        ["main|BRANCH|7|NULL|3|NULL", "v1|TAG|6|9|NULL|NULL",]
+    );
+}
+
+/// Metadata without refs (format v1) still has the main branch.
+#[tokio::test]
+async fn the_main_branch_is_always_listed() {
+    let f = Fixture::new().await;
+    let refs = metadata_rows(&f, "00001.metadata.json", "refs").await;
+    assert_eq!(refs, ["main|BRANCH|7|NULL|NULL|NULL"]);
+}
+
+#[test]
+fn metadata_table_names() {
+    use crate::MetadataTable as M;
+    assert_eq!(M::split("a$b$refs"), Some(("a$b", M::Refs)));
+    for name in ["t", "$refs", "t$", "t$nope", "t$REFS", "t$refs$x"] {
+        assert_eq!(M::split(name), None, "{name}");
+    }
+}
+
+/// Parts of nested columns are found by field ID, or by the table's name
+/// mapping in a file without field IDs, whatever the file calls them.
+#[tokio::test]
+async fn nested_columns_follow_schema_changes() {
+    let f = Fixture::new().await;
+    let part = |name: &str, dt: ArrowDataType, id: Option<i32>| match id {
+        Some(id) => field(name, dt, id),
+        None => Field::new(name, dt, true),
+    };
+    // `ids`: whether the file has field IDs. A field `added` was dropped
+    // before the present one of that name was added.
+    let file = |ids: bool, rows: &str| {
+        let id = |id: i32| ids.then_some(id);
+        let element = ArrowDataType::Struct(vec![part("x", ArrowDataType::Int32, id(14))].into());
+        let list = ArrowDataType::List(Arc::new(part("element", element, id(13))));
+        let mut fields = vec![
+            part("l", list, id(12)),
+            part("old_n", ArrowDataType::Int32, id(10)),
+        ];
+        if ids {
+            fields.push(part("added", ArrowDataType::Utf8, id(99)));
+        }
+        let value = ArrowDataType::Struct(vec![part("v", ArrowDataType::Int32, id(17))].into());
+        let entry = vec![
+            part("key", ArrowDataType::Utf8, id(15)).with_nullable(false),
+            part("value", value, id(16)),
+        ];
+        let entry = Field::new("key_value", ArrowDataType::Struct(entry.into()), false);
+        let schema = Arc::new(Schema::new(vec![
+            part("m", ArrowDataType::Map(Arc::new(entry), false), id(2)),
+            part("s", ArrowDataType::Struct(fields.into()), id(1)),
+        ]));
+        let mut json = arrow_json::ReaderBuilder::new(schema.clone())
+            .build(rows.as_bytes())
+            .unwrap();
+        let batch = json.next().unwrap().unwrap();
+        let mut buf = Vec::new();
+        // Without the Arrow schema in the file, as other writers do.
+        let options =
+            parquet::arrow::arrow_writer::ArrowWriterOptions::new().with_skip_arrow_metadata(!ids);
+        let mut w = ArrowWriter::try_new_with_options(&mut buf, schema, options).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        buf
+    };
+    let rows = r#"
+{"s":{"l":[{"x":1},null],"old_n":5,"added":"dropped"},"m":{"k":{"v":7},"j":null}}
+{"s":null,"m":null}
+{"s":{"l":null,"old_n":null},"m":{}}"#;
+    f.put(&format!("{BASE}/data/region=1/a.parquet"), file(true, rows))
+        .await;
+    let rows = r#"{"s":{"l":[],"old_n":6},"m":{"k":{"v":8}}}"#;
+    f.put(
+        &format!("{BASE}/data/region=2/b.parquet"),
+        file(false, rows),
+    )
+    .await;
+
+    let mut metadata: serde_json::Value = serde_json::from_str(&metadata_json(Some(&format!(
+        "{BASE}/metadata/snap-7.avro"
+    ))))
+    .unwrap();
+    metadata["schemas"][0]["fields"] = serde_json::from_str(
+        r#"[
+      {"id": 1, "name": "s", "required": false, "type": {"type": "struct", "fields": [
+        {"id": 10, "name": "n", "required": false, "type": "long"},
+        {"id": 18, "name": "added", "required": false, "type": "string"},
+        {"id": 12, "name": "l", "required": false, "type": {"type": "list", "element-id": 13,
+          "element-required": false, "element": {"type": "struct", "fields": [
+            {"id": 14, "name": "y", "required": false, "type": "long"}]}}}]}},
+      {"id": 2, "name": "m", "required": false, "type": {"type": "map", "key-id": 15,
+        "key": "string", "value-id": 16, "value-required": false,
+        "value": {"type": "struct", "fields": [
+          {"id": 17, "name": "w", "required": false, "type": "long"}]}}},
+      {"id": 3, "name": "t", "required": false,
+        "type": {"type": "list", "element-id": 19, "element-required": false, "element": "time"}}]"#,
+    )
+    .unwrap();
+    metadata["properties"]["schema.name-mapping.default"] = r#"[
+      {"field-id": 1, "names": ["s"], "fields": [
+        {"field-id": 10, "names": ["n", "old_n"]},
+        {"field-id": 18, "names": ["added"]},
+        {"field-id": 12, "names": ["l"], "fields": [
+          {"field-id": 13, "names": ["element"], "fields": [
+            {"field-id": 14, "names": ["y", "x"]}]}]}]},
+      {"field-id": 2, "names": ["m"], "fields": [
+        {"field-id": 15, "names": ["key"]},
+        {"field-id": 16, "names": ["value"], "fields": [
+          {"field-id": 17, "names": ["w", "v"]}]}]}]"#
+        .into();
+    f.put(
+        &format!("{BASE}/metadata/00002.metadata.json"),
+        metadata.to_string().into_bytes(),
+    )
+    .await;
+    let ds = f.source("00002.metadata.json").await.unwrap();
+    // `t` has a part that cannot be read, so it is hidden.
+    let names: Vec<_> = ds.schema().into_iter().map(|c| c.name).collect();
+    assert_eq!(names, ["s", "m"]);
+    let mut rows = Vec::new();
+    for p in 0..ds.partition_count() {
+        let stream = ds.scan(&ScanContext::default(), p).await.unwrap();
+        let mut json = arrow_json::WriterBuilder::new()
+            .with_explicit_nulls(true)
+            .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
+        for batch in collect_stream(stream).await.unwrap() {
+            assert_eq!(batch.schema().fields().len(), 2);
+            json.write(&batch).unwrap();
+        }
+        rows.extend(json.into_inner());
+    }
+    let mut rows: Vec<_> = std::str::from_utf8(&rows).unwrap().lines().collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            r#"{"s":null,"m":null}"#,
+            r#"{"s":{"n":5,"added":null,"l":[{"y":1},null]},"m":{"k":{"w":7},"j":null}}"#,
+            r#"{"s":{"n":6,"added":null,"l":[]},"m":{"k":{"w":8}}}"#,
+            r#"{"s":{"n":null,"added":null,"l":null},"m":{}}"#,
+        ]
+    );
+}

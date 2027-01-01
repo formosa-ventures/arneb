@@ -40,8 +40,9 @@ fn stats_rule_out(file: &DataFile, columns: &[DeltaColumn], ctx: &ScanContext) -
     };
     no_row_passes(ctx, &|index| {
         let column = columns.get(index)?;
-        // The log's partition value counts, whatever a file has.
-        (!matches!(column.place, Place::Partition(..)))
+        // The log's partition value counts, whatever a file has. Statistics
+        // of an array, map or struct are about the values inside.
+        (!matches!(column.place, Place::Partition(..)) && column.nested.is_none())
             .then(|| range(&stats, &column.physical_name, &column.info.data_type))
     })
 }

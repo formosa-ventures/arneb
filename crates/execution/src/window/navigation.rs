@@ -1,18 +1,21 @@
 //! The window functions that read other rows of the partition: LAG, LEAD,
-//! FIRST_VALUE and LAST_VALUE, and NTILE, which needs its row count. The
-//! in-memory path and the pass over a spilled partition share this code.
+//! FIRST_VALUE, LAST_VALUE and NTH_VALUE, and those that need its row count:
+//! NTILE, PERCENT_RANK and CUME_DIST. The in-memory path and the pass over a spilled partition share this code.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 use std::sync::Arc;
 
 use arneb_common::error::{DataErrorKind, ExecutionError};
 use arneb_common::types::ScalarValue;
-use arneb_planner::WindowFunctionDef;
+use arneb_planner::{PlanExpr, WindowFunctionDef};
+use arneb_sql_parser::ast::WindowFrame;
 use arrow::array::{
-    new_null_array, Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch, UInt32Array,
+    new_null_array, Array, ArrayRef, AsArray, BooleanArray, Int64Array, RecordBatch,
+    RecordBatchOptions, UInt32Array,
 };
 use arrow::compute::CastOptions;
-use arrow::datatypes::{DataType as ArrowDataType, Int64Type};
+use arrow::datatypes::{DataType as ArrowDataType, Int64Type, Schema};
 
 use crate::aggregate::Accumulator;
 use crate::expression;
@@ -102,6 +105,185 @@ impl Accumulator for FrameEdgeAccumulator {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// PERCENT_RANK of a row of rank `rank` in a partition of `rows` rows.
+pub(super) fn percent_rank(rank: i64, rows: i64) -> f64 {
+    if rows == 1 {
+        return 0.0;
+    }
+    (rank - 1) as f64 / (rows - 1) as f64
+}
+
+/// CUME_DIST of a row when its last peer is the `through`th row of `rows`.
+pub(super) fn cume_dist(through: i64, rows: i64) -> f64 {
+    through as f64 / rows as f64
+}
+
+fn check_position(position: i64) -> Result<u64, ExecutionError> {
+    u64::try_from(position)
+        .ok()
+        .filter(|&position| position > 0)
+        .ok_or_else(|| {
+            invalid_argument(format!(
+                "the position of NTH_VALUE must be at least 1, not {position}"
+            ))
+        })
+}
+
+/// The position of an NTH_VALUE if it is the same for every row.
+pub(super) fn constant_position(
+    func: &WindowFunctionDef,
+) -> Option<Result<Option<i64>, ExecutionError>> {
+    let position = func.args.get(1)?;
+    let mut value = position;
+    while let PlanExpr::Cast { expr, .. } = value {
+        value = expr;
+    }
+    if !matches!(value, PlanExpr::Literal { .. }) {
+        return None;
+    }
+    let evaluate = || {
+        let options = RecordBatchOptions::new().with_row_count(Some(1));
+        let schema = Arc::new(Schema::empty());
+        let row = RecordBatch::try_new_with_options(schema, vec![], &options)?;
+        let position = expression::evaluate(position, &row, None)?;
+        let position = cast_strict(&position, &ArrowDataType::Int64)?;
+        let position = position.as_primitive::<Int64Type>();
+        Ok(position.iter().next().flatten())
+    };
+    Some(evaluate())
+}
+
+/// NTH_VALUE at a constant position over the rows seen so far.
+pub(super) struct NthValueAccumulator {
+    position: Option<i64>,
+    ignore_nulls: bool,
+    /// Values passed, without the NULL ones under IGNORE NULLS.
+    passed: u64,
+    value: Option<ScalarValue>,
+}
+
+impl NthValueAccumulator {
+    pub(super) fn new(position: Option<i64>, ignore_nulls: bool) -> Self {
+        Self {
+            position,
+            ignore_nulls,
+            passed: 0,
+            value: None,
+        }
+    }
+}
+
+impl Accumulator for NthValueAccumulator {
+    fn update_batch(&mut self, values: &ArrayRef) -> Result<(), ExecutionError> {
+        let Some(position) = self.position.filter(|_| !values.is_empty()) else {
+            return Ok(());
+        };
+        // As in Trino, a wrong position is an error only for a frame that
+        // has rows.
+        let position = check_position(position)?;
+        if self.value.is_some() {
+            return Ok(());
+        }
+        let ahead = usize::try_from(position - 1 - self.passed).unwrap_or(usize::MAX);
+        let (row, passed) = if self.ignore_nulls {
+            let kept = non_null_rows(values);
+            (kept.get(ahead).map(|&row| row as usize), kept.len())
+        } else {
+            (Some(ahead).filter(|&row| row < values.len()), values.len())
+        };
+        self.passed += passed as u64;
+        self.value = row.map(|row| extract_scalar(values, row)).transpose()?;
+        Ok(())
+    }
+
+    /// Used only for frames that start with the partition, which add rows
+    /// and never merge.
+    fn merge(&mut self, _other: &dyn Accumulator) -> Result<(), ExecutionError> {
+        Err(ExecutionError::InvalidOperation(
+            "NthValueAccumulator::merge is not supported".to_string(),
+        ))
+    }
+
+    fn evaluate(&self) -> Result<ScalarValue, ExecutionError> {
+        Ok(self.value.clone().unwrap_or(ScalarValue::Null))
+    }
+
+    fn reset(&mut self) {
+        self.passed = 0;
+        self.value = None;
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+/// The NTH_VALUE column of `batch`, which holds whole partitions, those at
+/// `partitions`. `values` is the function's argument over the batch, and
+/// `changed` the rows that are no peers of the one before, if its frame ends
+/// with the peers of the current row.
+pub(super) fn nth_value_column(
+    func: &WindowFunctionDef,
+    batch: &RecordBatch,
+    values: &ArrayRef,
+    partitions: impl Iterator<Item = (usize, usize)>,
+    changed: &[bool],
+) -> Result<ArrayRef, ExecutionError> {
+    let positions = expression::evaluate(&func.args[1], batch, None)?;
+    let positions = cast_strict(&positions, &ArrowDataType::Int64)?;
+    let positions = positions.as_primitive::<Int64Type>();
+    let kept = func.ignore_nulls.then(|| non_null_rows(values));
+    let nth = |row: usize, frame: Range<usize>| -> Result<Option<u32>, ExecutionError> {
+        if frame.is_empty() || positions.is_null(row) {
+            return Ok(None);
+        }
+        let ahead = check_position(positions.value(row))? - 1;
+        let ahead = usize::try_from(ahead).unwrap_or(usize::MAX);
+        let found = match &kept {
+            Some(kept) => {
+                let first = kept.partition_point(|&row| (row as usize) < frame.start);
+                let found = first.checked_add(ahead).and_then(|i| kept.get(i));
+                found.map(|&row| row as usize)
+            }
+            None => frame.start.checked_add(ahead),
+        };
+        Ok(found.filter(|&row| row < frame.end).map(|row| row as u32))
+    };
+    let mut rows = Vec::with_capacity(batch.num_rows());
+    for (start, end) in partitions {
+        let mut peer_end = start;
+        for row in start..end {
+            let clamp = |offset: i64| {
+                let row = (row as i64).saturating_add(offset);
+                row.clamp(start as i64, end as i64) as usize
+            };
+            let frame = match func.frame {
+                WindowFrame::Rows => start..row + 1,
+                WindowFrame::Range if !changed.is_empty() => {
+                    if row == peer_end {
+                        peer_end = (row + 1..end).find(|&i| changed[i]).unwrap_or(end);
+                    }
+                    start..peer_end
+                }
+                WindowFrame::Range | WindowFrame::Partition => start..end,
+                WindowFrame::RowsBetween {
+                    start: first,
+                    end: last,
+                } => {
+                    first.map_or(start, clamp)
+                        ..last.map_or(end, |last| clamp(last.saturating_add(1)))
+                }
+            };
+            rows.push(nth(row, frame)?);
+        }
+    }
+    Ok(arrow::compute::take(
+        values,
+        &UInt32Array::from(rows),
+        None,
+    )?)
 }
 
 /// A row's place in its partition, for NTILE.

@@ -10,6 +10,7 @@
 
 pub mod access;
 pub mod conformance;
+mod version;
 mod view;
 
 use std::collections::HashMap;
@@ -22,6 +23,7 @@ pub use access::{
     TablePrivilege,
 };
 
+pub use version::{TableVersion, TABLE_VERSION_PROPERTY};
 pub use view::ViewDefinition;
 
 use arneb_common::error::CatalogError;
@@ -211,6 +213,18 @@ pub trait TableProvider: fmt::Debug + Send + Sync {
     /// planner falls back to conservative defaults in that case.
     fn statistics(&self) -> Option<TableStatistics> {
         None
+    }
+
+    /// This table as it was at `version`, with the schema, statistics and
+    /// properties of that state; the properties make the connector read it.
+    /// [`CatalogError::VersionNotFound`] when the table has no such state.
+    /// `None`, the default, from a connector that reads the current state
+    /// only.
+    fn at_version(
+        &self,
+        _version: &TableVersion,
+    ) -> Result<Option<Arc<dyn TableProvider>>, CatalogError> {
+        Ok(None)
     }
 
     /// The query this name stands for, when it is a view: the planner plans
@@ -408,6 +422,8 @@ pub struct CatalogManager {
     /// Set by [`CatalogManager::with_read_only`]: every write is refused,
     /// whatever the access rules allow. Views keep it.
     read_only: bool,
+    /// Set by [`CatalogManager::with_max_recursion_depth`]. Views keep it.
+    max_recursion_depth: Option<usize>,
 }
 
 /// The resolver behind direct file reads and the users allowed to use it.
@@ -461,7 +477,7 @@ pub trait FileSink: Send {
 pub struct FileScanRequest {
     /// A local path or object-store URI, with optional wildcards.
     pub path: String,
-    /// `parquet`, `csv` or `json` from the table function; `None` takes the
+    /// `parquet`, `csv`, `json` or `delta` from the table function; `None` takes the
     /// format from the path's extension.
     pub format: Option<String>,
     /// Named options, names lower-cased, values as literal text.
@@ -521,6 +537,7 @@ impl CatalogManager {
             session_privileges: None,
             files: None,
             read_only: false,
+            max_recursion_depth: None,
         }
     }
 
@@ -535,6 +552,18 @@ impl CatalogManager {
     /// Whether [`Self::with_read_only`] is set.
     pub fn is_read_only(&self) -> bool {
         self.read_only
+    }
+
+    /// Sets how many steps a recursive query may take in this session.
+    /// `None`: the planner's default.
+    pub fn with_max_recursion_depth(mut self, depth: Option<usize>) -> Self {
+        self.max_recursion_depth = depth;
+        self
+    }
+
+    /// The depth set by [`Self::with_max_recursion_depth`].
+    pub fn max_recursion_depth(&self) -> Option<usize> {
+        self.max_recursion_depth
     }
 
     /// Lets queries read files directly through `resolver`. Views made from
@@ -664,6 +693,7 @@ impl CatalogManager {
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
             read_only: self.read_only,
+            max_recursion_depth: self.max_recursion_depth,
         }
     }
 
@@ -687,6 +717,7 @@ impl CatalogManager {
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
             read_only: self.read_only,
+            max_recursion_depth: self.max_recursion_depth,
         }
     }
 
@@ -966,6 +997,7 @@ impl CatalogManager {
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
             read_only: self.read_only,
+            max_recursion_depth: self.max_recursion_depth,
         }
     }
 
@@ -1017,6 +1049,7 @@ impl CatalogManager {
             session_privileges: self.session_privileges.clone(),
             files: self.files.clone(),
             read_only: self.read_only,
+            max_recursion_depth: self.max_recursion_depth,
         }
     }
 

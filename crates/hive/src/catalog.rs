@@ -16,8 +16,9 @@ use arneb_catalog::{
 use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::ColumnInfo;
 use arneb_connectors::storage::StorageRegistry;
+use arneb_delta::DeltaTables;
 
-use crate::datasource::HivePartition;
+use crate::datasource::{HiveConnectorFactory, HivePartition};
 pub use crate::hms::HmsClient;
 pub use crate::metastore::{HiveTableMeta, Metastore};
 
@@ -32,13 +33,13 @@ const RESOLVED_MAX: usize = 1024;
 /// Catalog provider backed by a Hive Metastore.
 ///
 /// Each metastore database maps to a schema. Tables within a database are
-/// discovered lazily through [`HiveSchemaProvider`]. Iceberg tables
-/// (`table_type=ICEBERG`) are redirected to the Iceberg reader, which
-/// needs the catalog's storage to load their metadata.
+/// discovered lazily through [`HiveSchemaProvider`]. Iceberg and Delta
+/// tables are redirected to their respective readers.
 #[derive(Debug)]
 pub struct HiveCatalogProvider {
     client: Arc<dyn Metastore>,
     storage: Arc<StorageRegistry>,
+    delta: Arc<DeltaTables>,
     /// Recently resolved database names: name as requested → stored name.
     resolved: Mutex<HashMap<String, (String, Instant)>>,
 }
@@ -49,9 +50,16 @@ impl HiveCatalogProvider {
     pub fn new(client: Arc<dyn Metastore>, storage: Arc<StorageRegistry>) -> Self {
         Self {
             client,
+            delta: Arc::new(DeltaTables::new(storage.clone())),
             storage,
             resolved: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// The factory for the scans of this catalog's tables. It shares what
+    /// planning read of Delta tables.
+    pub fn connector_factory(&self) -> HiveConnectorFactory {
+        HiveConnectorFactory::with_delta_tables(self.storage.clone(), self.delta.clone())
     }
 
     fn cached(&self, name: &str) -> Option<String> {
@@ -124,6 +132,7 @@ impl CatalogProvider for HiveCatalogProvider {
         Ok(Some(Arc::new(HiveSchemaProvider::new(
             Arc::clone(&self.client),
             Arc::clone(&self.storage),
+            Arc::clone(&self.delta),
             database,
         ))))
     }
@@ -138,19 +147,21 @@ impl CatalogProvider for HiveCatalogProvider {
 pub struct HiveSchemaProvider {
     client: Arc<dyn Metastore>,
     storage: Arc<StorageRegistry>,
+    delta: Arc<DeltaTables>,
     database: String,
 }
 
 impl HiveSchemaProvider {
-    /// Create a new schema provider for the given database.
-    pub fn new(
+    fn new(
         client: Arc<dyn Metastore>,
         storage: Arc<StorageRegistry>,
+        delta: Arc<DeltaTables>,
         database: String,
     ) -> Self {
         Self {
             client,
             storage,
+            delta,
             database,
         }
     }
@@ -215,10 +226,30 @@ fn table_lookup_error(e: ConnectorError, what: &str) -> Result<TableLookup, Cata
 
 impl HiveSchemaProvider {
     async fn load(&self, name: &str, allowed: TableGate<'_>) -> Result<TableLookup, CatalogError> {
+        let mut name = name;
+        let mut iceberg = None;
+
+        // `"orders$snapshots"`, if `orders` is an Iceberg table.
+        if let Some((table, which)) = arneb_iceberg::MetadataTable::split(name) {
+            match self.client.get_table(&self.database, table).await {
+                Ok(meta) if arneb_iceberg::is_iceberg_table(&meta.parameters) => {
+                    name = table;
+                    iceberg = Some((meta, which));
+                }
+                Err(e @ ConnectorError::ConnectionFailed(_)) => {
+                    return Err(CatalogError::Unavailable(e.to_string()))
+                }
+                _ => {}
+            }
+        }
+
         let qualified = format!("{}.{}", self.database, name);
-        let meta = match self.client.get_table(&self.database, name).await {
-            Ok(meta) => meta,
-            Err(e) => return table_lookup_error(e, &qualified),
+        let (meta, metadata_table) = match iceberg {
+            Some((meta, which)) => (meta, Some(which)),
+            None => match self.client.get_table(&self.database, name).await {
+                Ok(meta) => (meta, None),
+                Err(e) => return table_lookup_error(e, &qualified),
+            },
         };
 
         if !allowed(&meta.db_name, &meta.table_name) {
@@ -236,9 +267,19 @@ impl HiveSchemaProvider {
             )
             .await
             {
-                Ok(p) => Ok(TableLookup::Found(Arc::new(
-                    p.with_canonical_name(meta.db_name, meta.table_name),
-                ))),
+                Ok(p) => Ok(TableLookup::Found(
+                    p.with_canonical_name(meta.db_name, meta.table_name)
+                        .or_metadata_table(metadata_table),
+                )),
+                Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),
+            };
+        }
+
+        // Likewise for Delta tables, whose log says which files are live.
+        if let Some(location) = &meta.delta_location {
+            let name = Some((meta.db_name, meta.table_name));
+            return match self.delta.provider(location, name).await {
+                Ok(table) => Ok(TableLookup::Found(table)),
                 Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),
             };
         }
@@ -468,12 +509,13 @@ impl TableProvider for HiveTableProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::metastore::extract_table_stats;
+    use crate::metastore::{delta_location, extract_table_stats};
     use arneb_common::types::DataType;
 
     #[test]
     fn hive_table_meta_construction() {
         let meta = HiveTableMeta {
+            delta_location: None,
             db_name: "db".to_string(),
             table_name: "table".to_string(),
             columns: vec![
@@ -627,6 +669,23 @@ mod tests {
         assert_eq!(provider.input_format(), "MapredParquetInputFormat");
     }
 
+    #[test]
+    fn delta_tables_are_told_by_their_provider() {
+        let of = |provider: Option<&str>, path: Option<&str>| {
+            let parameters = provider
+                .map(|p: &str| ("spark.sql.sources.provider".to_string(), p.to_string()))
+                .into_iter()
+                .collect();
+            delta_location(&parameters, path, "s3://b/sd")
+        };
+        // Spark can leave a placeholder in the storage descriptor.
+        let path = Some("s3://b/t");
+        assert_eq!(of(Some("delta"), path).as_deref(), path);
+        assert_eq!(of(Some("DELTA"), None).as_deref(), Some("s3://b/sd"));
+        assert_eq!(of(Some("parquet"), path), None);
+        assert_eq!(of(None, path), None);
+    }
+
     /// A provider whose metastore refuses connections (nothing listens on
     /// port 1), standing in for an HMS outage.
     async fn unreachable_provider() -> HiveCatalogProvider {
@@ -703,9 +762,11 @@ mod tests {
 
     #[tokio::test]
     async fn hive_schema_provider_debug() {
+        let catalog = unreachable_provider().await;
         let provider = HiveSchemaProvider::new(
-            unreachable_provider().await.client,
-            Arc::new(StorageRegistry::new()),
+            catalog.client,
+            catalog.storage,
+            catalog.delta,
             "default".into(),
         );
         let debug_str = format!("{provider:?}");

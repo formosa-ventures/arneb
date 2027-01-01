@@ -270,11 +270,13 @@ async fn unqualified_pg_class_reports_missing_column() {
 }
 
 #[tokio::test]
-async fn unqualified_pg_class_insert_reports_missing_table() {
+async fn unqualified_pg_class_insert_rejects_snapshot_writes() {
     let client = connect(pg_server().await).await;
     let sql = "INSERT INTO nation SELECT relname, 1 FROM pg_class";
 
-    crate::support::assert_query_error(&client, sql, "table not found").await;
+    let err = client.simple_query(sql).await.unwrap_err();
+
+    assert_eq!(err.code().unwrap().code(), "42501", "{sql}: {err:?}");
 
     let row = single_row(&client, "SELECT count(*) FROM nation").await;
 
@@ -1276,28 +1278,59 @@ async fn simple_query_stays_text() {
     );
 }
 
-/// A struct column is sent in text, over the simple and the extended
-/// protocol, as Arrow displays it; a binary request for it is refused, since
-/// there is no binary composite encoding here.
+/// `bytea` in text is `\x` and hexadecimal digits. Without the `\x` a client
+/// takes the digits themselves for the bytes, in PostgreSQL's old escape
+/// format, and reads `616263` for `abc`.
 #[tokio::test]
-async fn struct_columns_go_as_text_and_refuse_binary() {
+async fn bytea_in_text_has_the_hex_prefix() {
+    let port = pg_server().await;
+    let client = connect(port).await;
+    let sql = "SELECT \"by\", CAST('' AS VARBINARY), CAST('abc' AS VARBINARY), \
+               ARRAY[CAST('ab' AS VARBINARY), NULL] FROM typed WHERE s = -7";
+    let text = [r"\x00ff6162", r"\x", r"\x616263", r#"{"\\x6162",NULL}"#];
+
+    let row = single_row(&client, sql).await;
+    let cells: Vec<_> = (0..row.len()).map(|i: usize| row.get(i).unwrap()).collect();
+    assert_eq!(cells, text);
+
+    let mut stream = raw_connect(port).await;
+    let (formats, cells) = bound_query(&mut stream, sql, &[0]).await.unwrap();
+    assert_eq!(formats, vec![0; 4]);
+    let cells: Vec<_> = cells
+        .into_iter()
+        .map(|c| String::from_utf8(c.unwrap()).unwrap())
+        .collect();
+    assert_eq!(cells, text);
+
+    // The binary format has the bytes, and NULL stays NULL in both.
+    let (_, cells) = bound_query(&mut stream, "SELECT \"by\" FROM typed WHERE s = -7", &[1])
+        .await
+        .unwrap();
+    assert_eq!(cells, [Some(b"\x00\xffab".to_vec())]);
+    for format in [0, 1] {
+        let sql = "SELECT \"by\" FROM typed WHERE s IS NULL";
+        let (_, cells) = bound_query(&mut stream, sql, &[format]).await.unwrap();
+        assert_eq!(cells, [None]);
+    }
+}
+
+/// A struct column is `json`, whose binary format is its text.
+#[tokio::test]
+async fn struct_columns_go_as_json_in_both_formats() {
     let port = pg_server().await;
     let client = connect(port).await;
     let row = single_row(&client, "SELECT p FROM composite").await;
 
-    assert_eq!(row.get(0), Some("{x: 1, n: a}"));
+    assert_eq!(row.get(0), Some(r#"{"x":1,"n":"a"}"#));
 
     let mut stream = raw_connect(port).await;
-    let (formats, cells) = bound_query(&mut stream, "SELECT p FROM composite", &[0])
-        .await
-        .unwrap();
-    assert_eq!(formats, vec![0]);
-    assert_eq!(cells[0].as_deref(), Some(&b"{x: 1, n: a}"[..]));
-
-    let err = bound_query(&mut stream, "SELECT p FROM composite", &[1])
-        .await
-        .unwrap_err();
-    assert!(err.starts_with("0A000"), "{err}");
+    for format in [0, 1] {
+        let (formats, cells) = bound_query(&mut stream, "SELECT p FROM composite", &[format])
+            .await
+            .unwrap();
+        assert_eq!(formats, vec![format]);
+        assert_eq!(cells[0].as_deref(), Some(&br#"{"x":1,"n":"a"}"#[..]));
+    }
 }
 
 fn captured_statement(pred: impl Fn(&str) -> bool) -> String {

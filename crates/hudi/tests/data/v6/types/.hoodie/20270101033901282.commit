@@ -1,0 +1,38 @@
+{
+  "partitionToWriteStats" : {
+    "" : [ {
+      "fileId" : "46ae45f2-fd49-41c1-a6d4-ea6f9ff056f0-0",
+      "path" : "46ae45f2-fd49-41c1-a6d4-ea6f9ff056f0-0_0-4-7_20270101033901282.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 2,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 2,
+      "totalWriteBytes" : 7994,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 7994,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 955
+      }
+    } ]
+  },
+  "compacted" : false,
+  "extraMetadata" : {
+    "schema" : "{\"type\":\"record\",\"name\":\"t_types_record\",\"namespace\":\"hoodie.t_types\",\"fields\":[{\"name\":\"id\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"b\",\"type\":[\"null\",\"boolean\"],\"default\":null},{\"name\":\"i8\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"i16\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"i64\",\"type\":[\"null\",\"long\"],\"default\":null},{\"name\":\"f32\",\"type\":[\"null\",\"float\"],\"default\":null},{\"name\":\"f64\",\"type\":[\"null\",\"double\"],\"default\":null},{\"name\":\"d9\",\"type\":[\"null\",{\"type\":\"fixed\",\"name\":\"fixed\",\"namespace\":\"hoodie.t_types.t_types_record.d9\",\"size\":4,\"logicalType\":\"decimal\",\"precision\":9,\"scale\":2}],\"default\":null},{\"name\":\"d38\",\"type\":[\"null\",{\"type\":\"fixed\",\"name\":\"fixed\",\"namespace\":\"hoodie.t_types.t_types_record.d38\",\"size\":16,\"logicalType\":\"decimal\",\"precision\":38,\"scale\":10}],\"default\":null},{\"name\":\"s\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"bin\",\"type\":[\"null\",\"bytes\"],\"default\":null},{\"name\":\"d\",\"type\":[\"null\",{\"type\":\"int\",\"logicalType\":\"date\"}],\"default\":null},{\"name\":\"ts\",\"type\":[\"null\",{\"type\":\"long\",\"logicalType\":\"timestamp-micros\"}],\"default\":null},{\"name\":\"arr\",\"type\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",\"int\"]}],\"default\":null},{\"name\":\"m\",\"type\":[\"null\",{\"type\":\"map\",\"values\":[\"null\",\"int\"]}],\"default\":null},{\"name\":\"st\",\"type\":[\"null\",{\"type\":\"record\",\"name\":\"st\",\"namespace\":\"hoodie.t_types.t_types_record\",\"fields\":[{\"name\":\"a\",\"type\":[\"null\",\"int\"],\"default\":null},{\"name\":\"l\",\"type\":[\"null\",{\"type\":\"array\",\"items\":[\"null\",{\"type\":\"record\",\"name\":\"l\",\"namespace\":\"hoodie.t_types.t_types_record.st\",\"fields\":[{\"name\":\"x\",\"type\":[\"null\",\"string\"],\"default\":null},{\"name\":\"y\",\"type\":[\"null\",\"int\"],\"default\":null}]}]}],\"default\":null}]}],\"default\":null}]}"
+  },
+  "operationType" : "INSERT"
+}

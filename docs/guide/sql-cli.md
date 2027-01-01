@@ -73,9 +73,10 @@ manifest lists.
   (`OpenOptions::with_read_only` in Rust, `read_only=True` in Python), and
   so does [`arneb mcp --db`](/guide/mcp#local-an-engine-over-your-files),
   but not while it is open for writing.
-- **Space.** Files that a `DELETE` or `DROP TABLE` replaced, or that a
-  failed statement wrote, are deleted when the database is next opened or
-  closed. `DELETE` rewrites the rows it keeps as a new file.
+- **Space.** Files that a `DELETE`, a `DROP TABLE` or a merge replaced, or
+  that a failed statement wrote, are deleted when the database is next
+  opened or closed. `DELETE` rewrites the rows it keeps as a new file, and
+  many small `INSERT`s are merged into one file as they come.
 - **Not kept yet.** Registered files and settings. Views are kept, but one
   over a registered file needs that file registered again.
 

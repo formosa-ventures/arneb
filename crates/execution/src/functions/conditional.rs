@@ -1,4 +1,5 @@
-//! Conditional scalar functions: `GREATEST`, `LEAST`.
+//! Conditional scalar functions: `GREATEST`, `LEAST`, and the internal one
+//! behind `IS [NOT] DISTINCT FROM`.
 //!
 //! `IF(cond, a [, b])` is desugared to `CASE` by the SQL parser and
 //! `TRY(expr)` is handled directly by the expression evaluator (it has
@@ -7,12 +8,17 @@
 
 use std::sync::Arc;
 
-use arneb_common::error::ExecutionError;
+use arneb_common::error::{DataErrorKind, ExecutionError};
 use arneb_common::types::DataType;
 use arneb_planner::analyzer::variadic_supertype;
-use arrow::array::{make_array, Array, ArrayRef, NullArray};
+use arrow::array::{
+    make_array, make_comparator, Array, ArrayRef, AsArray, BooleanArray, GenericListArray,
+    NullArray,
+};
 use arrow::buffer::NullBuffer;
 use arrow::compute::kernels::{cmp, zip::zip};
+use arrow::compute::SortOptions;
+use arrow::datatypes::{DataType as ArrowDataType, Float32Type, Float64Type};
 
 use super::args::{check_arity, invalid};
 use super::registry::ScalarFunction;
@@ -24,6 +30,8 @@ pub(crate) fn all_conditional_functions() -> Vec<Arc<dyn ScalarFunction>> {
         Arc::new(ExtremumFunction { greatest: true }),
         Arc::new(ExtremumFunction { greatest: false }),
         Arc::new(SingleRowCheck),
+        Arc::new(IsDistinctFrom),
+        Arc::new(RecursionLimit),
     ]
 }
 
@@ -61,6 +69,102 @@ impl ScalarFunction for SingleRowCheck {
             ));
         }
         Ok(args[1].clone())
+    }
+}
+
+/// `__recursion_limit(depth)`: internal, planted by the planner over the
+/// step after the last one a recursive query may take. Fails on any row.
+#[derive(Debug)]
+struct RecursionLimit;
+
+impl ScalarFunction for RecursionLimit {
+    fn name(&self) -> &str {
+        "__RECURSION_LIMIT"
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(DataType::Boolean)
+    }
+
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity("__recursion_limit", args, 1, 1)?;
+        if args[0].is_empty() {
+            return Ok(Arc::new(BooleanArray::from(Vec::<bool>::new())));
+        }
+        let depth = arrow::util::display::array_value_to_string(&args[0], 0)?;
+        Err(ExecutionError::Data {
+            kind: DataErrorKind::RecursionLimit,
+            message: format!(
+                "Recursion depth limit exceeded ({depth}). Use 'max_recursion_depth' session \
+                 property to modify the limit."
+            ),
+        })
+    }
+}
+
+/// `__is_distinct_from(a, b)`: internal, planted by the SQL parser for
+/// `a IS [NOT] DISTINCT FROM b`. Never NULL: two NULLs are not distinct, and
+/// neither are two NaNs. Type coercion gives both arguments one type.
+#[derive(Debug)]
+struct IsDistinctFrom;
+
+impl ScalarFunction for IsDistinctFrom {
+    fn name(&self) -> &str {
+        "__IS_DISTINCT_FROM"
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(DataType::Boolean)
+    }
+
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity("__is_distinct_from", args, 2, 2)?;
+        let (left, right) = (one_float_form(&args[0]), one_float_form(&args[1]));
+        if left.data_type() != right.data_type() {
+            return Err(invalid(format!(
+                "IS DISTINCT FROM: arguments of different types: {} and {}",
+                left.data_type(),
+                right.data_type()
+            )));
+        }
+        let nested = left.data_type().is_nested() || left.data_type().is_null();
+        let distinct = if nested {
+            let compare = make_comparator(&left, &right, SortOptions::default())?;
+            (0..left.len())
+                .map(|row| Some(compare(row, row).is_ne()))
+                .collect::<BooleanArray>()
+        } else {
+            cmp::distinct(&left, &right)?
+        };
+        Ok(Arc::new(distinct))
+    }
+}
+
+/// `array` with one zero and one NaN in its floating-point values, those of
+/// array elements included: Arrow compares the bits, which tell `-0.0` from
+/// `0.0`.
+fn one_float_form(array: &ArrayRef) -> ArrayRef {
+    match array.data_type() {
+        ArrowDataType::Float32 => Arc::new(
+            array
+                .as_primitive::<Float32Type>()
+                .unary::<_, Float32Type>(|v| if v.is_nan() { f32::NAN } else { v + 0.0 }),
+        ),
+        ArrowDataType::Float64 => Arc::new(
+            array
+                .as_primitive::<Float64Type>()
+                .unary::<_, Float64Type>(|v| if v.is_nan() { f64::NAN } else { v + 0.0 }),
+        ),
+        ArrowDataType::List(field) => {
+            let list = array.as_list::<i32>();
+            Arc::new(GenericListArray::new(
+                field.clone(),
+                list.offsets().clone(),
+                one_float_form(list.values()),
+                list.nulls().cloned(),
+            ))
+        }
+        _ => array.clone(),
     }
 }
 

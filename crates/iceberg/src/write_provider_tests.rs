@@ -116,6 +116,39 @@ async fn an_aborted_write_leaves_the_files_of_others() {
 }
 
 #[tokio::test]
+async fn the_files_of_a_repeated_query_are_kept_apart() {
+    let env = Env::new().await;
+    let provider = provider(&env).await;
+    let before = env.stored().await;
+    let first = begin(&provider, &[]).await.unwrap();
+    let second = provider.renew(&first).unwrap();
+    let mut files = Vec::new();
+    for handle in [&first, &second] {
+        let mut writer = provider.writer(handle, &pool()).await.unwrap();
+        writer.write(batch()).await.unwrap();
+        files = writer.finish().await.unwrap();
+    }
+    assert_eq!(env.stored().await.len(), before.len() + 2);
+    provider.abort(&first).await;
+    let twice = [files.clone(), files.clone()].concat();
+    match provider.commit(&second, twice).await {
+        CommitOutcome::NotCommitted(e) => assert!(e.to_string().contains("reported twice"), "{e}"),
+        outcome => panic!("{outcome:?}"),
+    }
+    let outcome = provider.commit(&second, files.clone()).await;
+    assert!(matches!(outcome, CommitOutcome::Committed), "{outcome:?}");
+    let path = files[0].state["file_path"].as_str().unwrap();
+    assert!(path.contains("-again/"), "{path}");
+    let stored = env.stored().await;
+    assert!(
+        stored.iter().any(|p| path.ends_with(p.as_str())),
+        "{stored:?}"
+    );
+    provider.abort(&provider.renew(&second).unwrap()).await;
+    assert_eq!(env.stored().await, stored);
+}
+
+#[tokio::test]
 async fn a_table_that_cannot_be_written_faithfully_is_refused() {
     let column = |name: &str, field_type: Value| {
         let fields = json!([
@@ -336,6 +369,25 @@ async fn a_new_table_keeps_not_null_and_has_a_column() {
 
     let e = provider.begin_create(QueryId::new(), &table, &[]).await;
     assert!(e.unwrap_err().to_string().contains("no columns"));
+}
+
+/// `t$refs` is read as the refs of `t`, so a table of that name could not be
+/// read as soon as there is a `t`.
+#[tokio::test]
+async fn a_new_table_does_not_take_the_name_of_a_metadata_table() {
+    let env = Env::without_table().await;
+    let provider = provider(&env).await;
+    let columns = [ColumnInfo {
+        name: "n".into(),
+        data_type: DataType::Int64,
+        nullable: true,
+    }];
+    for name in ["t$snapshots", "t$history", "t$refs"] {
+        let table = named("s", name);
+        let e = provider.begin_create(QueryId::new(), &table, &columns);
+        let e = e.await.unwrap_err().to_string();
+        assert!(e.contains("a metadata table of 't'"), "{e}");
+    }
 }
 
 #[tokio::test]

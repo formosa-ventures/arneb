@@ -6,8 +6,7 @@ use std::sync::Arc;
 
 use arneb_catalog::CatalogManager;
 use arneb_common::diagnostic::SourceFile;
-use arneb_common::stack::planning_step;
-use arneb_common::types::DataType;
+use arneb_common::types::{DataType, TableReference};
 use arneb_connectors::ConnectorRegistry;
 use arrow::array::RecordBatch;
 
@@ -18,6 +17,7 @@ use super::statements::{bind_placeholders, like_match, parse_control, ControlSta
 use super::types::{trino_type_of, OutputColumn, TrinoType};
 use crate::agent::explain::ScanEstimate;
 use crate::handler::{execute_query_capped, BatchSink, DistributedExecutor, RowCap};
+use crate::recursion_depth::MAX_RECURSION_DEPTH;
 
 /// The result of one statement, before paging.
 #[derive(Debug, Default)]
@@ -81,6 +81,21 @@ fn engine_session(session: &ClientSession) -> arneb_engine::Session {
         .with_catalog(session.catalog.clone())
         .with_schema(session.schema.clone())
         .with_read_only(session.read_only)
+}
+
+/// The session's `max_recursion_depth` property; `None` when it is not set.
+fn max_recursion_depth(session: &ClientSession) -> Result<Option<usize>, TrinoError> {
+    session
+        .properties
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case(MAX_RECURSION_DEPTH))
+        .map(|(_, value)| {
+            arneb_planner::parse_max_recursion_depth(value).map_err(|e| {
+                TrinoError::invalid_session_property(format!("{MAX_RECURSION_DEPTH}: {e}"))
+            })
+        })
+        .transpose()
 }
 
 fn filter_like(names: Vec<String>, like: &Option<String>) -> Vec<String> {
@@ -244,9 +259,10 @@ impl Engine {
                 metadata::build_virtual_catalogs(&root, &catalog, sql).await,
             ));
         }
+        let depth = max_recursion_depth(session)?;
         let catalogs = self
             .core
-            .session_catalogs(&engine_session(session))
+            .session_catalogs(&engine_session(session).with_max_recursion_depth(depth))
             .map_err(|e| TrinoError::from_arneb(&e, None))?;
         Ok(StatementScope {
             catalogs,
@@ -438,10 +454,12 @@ impl Engine {
                         Cell::Str(Some(value.clone())),
                         Cell::Str(Some(String::new())),
                         Cell::Str(Some("varchar".to_string())),
-                        Cell::Str(Some(
+                        Cell::Str(Some(if name.eq_ignore_ascii_case(MAX_RECURSION_DEPTH) {
+                            "Maximum number of steps of a recursive query".to_string()
+                        } else {
                             "Accepted by Arneb for client compatibility; not interpreted"
-                                .to_string(),
-                        )),
+                                .to_string()
+                        })),
                     ]);
                 }
                 Ok(QueryOutput::table(b))
@@ -559,36 +577,28 @@ async fn plan_text_and_scans(
         .optimize(plan)
         .map_err(|e| fail(e.into()))?;
     let mut scans = Vec::new();
-    planning_step(collect_scans(&plan, cm, &mut scans)).await;
+    for (table, past) in arneb_engine::scanned_tables(&plan) {
+        scans.push(estimate_scan(table, past, cm).await);
+    }
     Ok((plan.to_string(), scans))
 }
 
-/// One estimate per `TableScan` under `plan` (no de-duplication).
-fn collect_scans<'a>(
-    plan: &'a arneb_planner::LogicalPlan,
-    cm: &'a CatalogManager,
-    out: &'a mut Vec<ScanEstimate>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
-    Box::pin(async move {
-        if let arneb_planner::LogicalPlan::TableScan { table, .. } = plan {
-            let stats = match cm.resolve_table(table).await {
-                Ok(provider) => provider.statistics(),
-                Err(_) => None,
-            };
-            let name = format!(
-                "{}.{}.{}",
-                table.catalog.as_deref().unwrap_or(cm.default_catalog()),
-                table.schema.as_deref().unwrap_or(cm.default_schema()),
-                table.table
-            );
-            out.push(ScanEstimate {
-                table: name,
-                row_count: stats.as_ref().and_then(|s| s.row_count),
-                size_bytes: stats.as_ref().and_then(|s| s.size_bytes),
-            });
-        }
-        for child in arneb_planner::plan_children(plan) {
-            collect_scans(child, cm, out).await;
-        }
-    })
+/// What a scan of `table` reads, by its provider's statistics.
+async fn estimate_scan(table: &TableReference, past: bool, cm: &CatalogManager) -> ScanEstimate {
+    let stats = match cm.resolve_table(table).await {
+        // These are the current ones, which say nothing about a past version.
+        Ok(provider) if !past => provider.statistics(),
+        _ => None,
+    };
+    let name = format!(
+        "{}.{}.{}",
+        table.catalog.as_deref().unwrap_or(cm.default_catalog()),
+        table.schema.as_deref().unwrap_or(cm.default_schema()),
+        table.table
+    );
+    ScanEstimate {
+        table: name,
+        row_count: stats.as_ref().and_then(|s| s.row_count),
+        size_bytes: stats.as_ref().and_then(|s| s.size_bytes),
+    }
 }

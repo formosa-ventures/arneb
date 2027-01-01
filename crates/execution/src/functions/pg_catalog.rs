@@ -1,14 +1,5 @@
-//! PostgreSQL system catalog functions that pgwire clients call while
-//! reading `pg_catalog` (pg-catalog-tables): `format_type`,
-//! `pg_get_userbyid`, `pg_table_is_visible`, `pg_is_other_temp_schema`,
-//! `obj_description`, `col_description` and `to_regtype`; the constraint,
-//! index, default and sequence definition functions SQLAlchemy reflection
-//! calls (Arneb has none of those objects, so they return NULL); and the
-//! runtime `regclass` conversions the planner emits (`__regclass_name`,
-//! `__regclass_oid`); the privilege check `has_table_privilege`,
-//! `has_any_column_privilege` and `has_schema_privilege` plan to
-//! (`__has_privilege`). Clients also read server settings and the version
-//! through `current_setting()` and `version()`.
+//! PostgreSQL catalog functions for pgwire reflection, including server
+//! settings, version, regclass conversions and privilege checks.
 
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
@@ -31,6 +22,7 @@ pub(crate) fn all_pg_catalog_functions() -> Vec<Arc<dyn ScalarFunction>> {
         Arc::new(FormatTypeFunction),
         Arc::new(ToRegtypeFunction),
         Arc::new(GetUserByIdFunction),
+        Arc::new(SizePrettyFunction),
         Arc::new(ConstantBoolFunction {
             name: "PG_TABLE_IS_VISIBLE",
             value: true,
@@ -39,34 +31,14 @@ pub(crate) fn all_pg_catalog_functions() -> Vec<Arc<dyn ScalarFunction>> {
             name: "PG_IS_OTHER_TEMP_SCHEMA",
             value: false,
         }),
-        Arc::new(NoDescriptionFunction {
-            name: "OBJ_DESCRIPTION",
-            min_args: 1,
-        }),
-        Arc::new(NoDescriptionFunction {
-            name: "COL_DESCRIPTION",
-            min_args: 2,
-        }),
-        Arc::new(NullTextFunction {
-            name: "PG_GET_CONSTRAINTDEF",
-            min_args: 1,
-            max_args: 2,
-        }),
-        Arc::new(NullTextFunction {
-            name: "PG_GET_EXPR",
-            min_args: 2,
-            max_args: 3,
-        }),
-        Arc::new(NullTextFunction {
-            name: "PG_GET_INDEXDEF",
-            min_args: 1,
-            max_args: 3,
-        }),
-        Arc::new(NullTextFunction {
-            name: "PG_GET_SERIAL_SEQUENCE",
-            min_args: 2,
-            max_args: 2,
-        }),
+        null_catalog_function("OBJ_DESCRIPTION", 1, 2, DataType::Utf8),
+        null_catalog_function("COL_DESCRIPTION", 2, 2, DataType::Utf8),
+        null_catalog_function("PG_GET_CONSTRAINTDEF", 1, 2, DataType::Utf8),
+        null_catalog_function("PG_GET_EXPR", 2, 3, DataType::Utf8),
+        null_catalog_function("PG_GET_PARTKEYDEF", 1, 1, DataType::Utf8),
+        null_catalog_function("PG_GET_INDEXDEF", 1, 3, DataType::Utf8),
+        null_catalog_function("PG_GET_SERIAL_SEQUENCE", 2, 2, DataType::Utf8),
+        null_catalog_function("PG_TABLE_SIZE", 1, 1, DataType::Int64),
         Arc::new(ConstantBoolFunction {
             name: "PG_COLLATION_IS_VISIBLE",
             value: true,
@@ -602,48 +574,99 @@ impl ScalarFunction for ConstantBoolFunction {
     }
 }
 
-/// `obj_description` / `col_description`: Arneb stores no comments, so
-/// always NULL.
+/// The snapshot lacks PostgreSQL comments, object definitions and storage sizes.
 #[derive(Debug)]
-struct NoDescriptionFunction {
-    name: &'static str,
-    min_args: usize,
-}
-
-impl ScalarFunction for NoDescriptionFunction {
-    fn name(&self) -> &str {
-        self.name
-    }
-    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
-        Ok(DataType::Utf8)
-    }
-    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
-        check_arity(self.name, args, self.min_args, 2)?;
-        Ok(new_null_array(&ArrowDataType::Utf8, args[0].len()))
-    }
-}
-
-/// A definition function (`pg_get_constraintdef`, `pg_get_expr`,
-/// `pg_get_indexdef`, `pg_get_serial_sequence`): Arneb has no constraints,
-/// defaults, indexes or sequences, so the answer is always NULL.
-#[derive(Debug)]
-struct NullTextFunction {
+struct NullCatalogFunction {
     name: &'static str,
     min_args: usize,
     max_args: usize,
+    data_type: DataType,
 }
 
-impl ScalarFunction for NullTextFunction {
+fn null_catalog_function(
+    name: &'static str,
+    min_args: usize,
+    max_args: usize,
+    data_type: DataType,
+) -> Arc<dyn ScalarFunction> {
+    Arc::new(NullCatalogFunction {
+        name,
+        min_args,
+        max_args,
+        data_type,
+    })
+}
+
+impl ScalarFunction for NullCatalogFunction {
     fn name(&self) -> &str {
         self.name
     }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(self.data_type.clone())
+    }
+
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity(self.name, args, self.min_args, self.max_args)?;
+
+        Ok(new_null_array(
+            &self.data_type.clone().into(),
+            args[0].len(),
+        ))
+    }
+}
+
+#[derive(Debug)]
+struct SizePrettyFunction;
+
+impl ScalarFunction for SizePrettyFunction {
+    fn name(&self) -> &str {
+        "PG_SIZE_PRETTY"
+    }
+
     fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
         Ok(DataType::Utf8)
     }
+
     fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
-        check_arity(self.name, args, self.min_args, self.max_args)?;
-        Ok(new_null_array(&ArrowDataType::Utf8, args[0].len()))
+        check_arity(self.name(), args, 1, 1)?;
+
+        let sizes = int64(&args[0], self.name())?;
+        let result: StringArray = sizes
+            .iter()
+            .map(|size: Option<i64>| size.map(pretty_size))
+            .collect();
+
+        Ok(Arc::new(result))
     }
+}
+
+/// PostgreSQL 14 keeps byte counts below 10 KiB exact. Larger values
+/// advance to the next unit when they round to 10240, up to TB.
+fn pretty_size(bytes: i64) -> String {
+    const LIMIT: u64 = 10 * 1024;
+
+    let magnitude = bytes.unsigned_abs();
+
+    if magnitude < LIMIT {
+        return format!("{bytes} bytes");
+    }
+
+    let mut divisor = 1024;
+    let mut unit = "kB";
+
+    for next in ["MB", "GB", "TB"] {
+        if magnitude < LIMIT * divisor - divisor / 2 {
+            break;
+        }
+
+        divisor *= 1024;
+        unit = next;
+    }
+
+    let rounded = (magnitude + divisor / 2) / divisor;
+
+    format!("{} {unit}", bytes.signum() * rounded as i64)
 }
 
 /// The relations a `regclass` conversion sees: its session catalog and
@@ -1144,6 +1167,46 @@ mod tests {
     }
 
     #[test]
+    fn pg_size_pretty_rounds_at_unit_boundaries() {
+        let registry = crate::functions::default_registry();
+        let function = registry.get("pg_size_pretty").unwrap();
+
+        let sizes = ints(&[
+            Some(0),
+            Some(10_239),
+            Some(10_240),
+            Some(-10_752),
+            Some(10 * 1024 * 1024 - 513),
+            Some(10 * 1024 * 1024 - 512),
+            Some(10_i64 << 30),
+            Some(i64::MIN),
+            Some(i64::MAX),
+            None,
+        ]);
+
+        let out = function.evaluate(&[sizes]).unwrap();
+        let out = out.as_any().downcast_ref::<StringArray>().unwrap();
+
+        assert_eq!(
+            out.iter().collect::<Vec<_>>(),
+            [
+                Some("0 bytes"),
+                Some("10239 bytes"),
+                Some("10 kB"),
+                Some("-11 kB"),
+                Some("10239 kB"),
+                Some("10 MB"),
+                Some("10 GB"),
+                Some("-8388608 TB"),
+                Some("8388608 TB"),
+                None,
+            ]
+        );
+
+        assert!(function.evaluate(&[]).is_err());
+    }
+
+    #[test]
     fn owner_and_predicates() {
         let out = GetUserByIdFunction
             .evaluate(&[ints(&[Some(pg_oid::OWNER_ROLE_OID), Some(7)])])
@@ -1161,14 +1224,6 @@ mod tests {
         let visible = visible.as_any().downcast_ref::<BooleanArray>().unwrap();
         assert!(visible.value(0));
         assert!(visible.is_null(1));
-
-        let none = NoDescriptionFunction {
-            name: "COL_DESCRIPTION",
-            min_args: 2,
-        }
-        .evaluate(&[ints(&[Some(1)]), ints(&[Some(1)])])
-        .unwrap();
-        assert_eq!(none.null_count(), 1);
     }
 
     fn scope_args(first: ArrayRef) -> Vec<ArrayRef> {
@@ -1384,14 +1439,32 @@ mod tests {
     }
 
     #[test]
-    fn definition_functions_are_null() {
-        let out = NullTextFunction {
-            name: "PG_GET_CONSTRAINTDEF",
-            min_args: 1,
-            max_args: 2,
+    fn unavailable_catalog_values_return_typed_nulls() {
+        let registry = crate::functions::default_registry();
+        let ids = ints(&[Some(1), None]);
+
+        for (name, min_args, max_args, expected) in [
+            ("obj_description", 1, 2, ArrowDataType::Utf8),
+            ("col_description", 2, 2, ArrowDataType::Utf8),
+            ("pg_get_constraintdef", 1, 2, ArrowDataType::Utf8),
+            ("pg_get_expr", 2, 3, ArrowDataType::Utf8),
+            ("pg_get_partkeydef", 1, 1, ArrowDataType::Utf8),
+            ("pg_get_indexdef", 1, 3, ArrowDataType::Utf8),
+            ("pg_get_serial_sequence", 2, 2, ArrowDataType::Utf8),
+            ("pg_table_size", 1, 1, ArrowDataType::Int64),
+        ] {
+            let function = registry.get(name).unwrap();
+            let args = vec![Arc::clone(&ids); max_args + 1];
+
+            assert!(function.evaluate(&args[..min_args - 1]).is_err(), "{name}");
+            assert!(function.evaluate(&args).is_err(), "{name}");
+
+            for count in min_args..=max_args {
+                let out = function.evaluate(&args[..count]).unwrap();
+
+                assert_eq!(out.data_type(), &expected, "{name}");
+                assert_eq!(out.null_count(), ids.len(), "{name}");
+            }
         }
-        .evaluate(&[ints(&[Some(1), Some(2)])])
-        .unwrap();
-        assert_eq!(out.null_count(), 2);
     }
 }

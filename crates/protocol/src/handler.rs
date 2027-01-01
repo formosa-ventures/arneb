@@ -8,6 +8,7 @@ use arneb_catalog::CatalogManager;
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_execution::ExecutionPlan;
 use arneb_planner::QueryPlanner;
+use arrow::datatypes::FieldRef;
 use async_trait::async_trait;
 use futures::stream;
 use futures::{Sink, SinkExt};
@@ -30,7 +31,7 @@ use crate::auth::{AuthMethod, AuthStartupHandler};
 use crate::encoding::{
     column_info_to_field_info, encode_record_batches, with_described_types, with_result_formats,
 };
-use crate::parameter_literal::{float4_literal, float_literal, signed_literal};
+use crate::parameter_literal::{binary_literal, float4_literal, float_literal, signed_literal};
 use crate::session::{handle_search_path, SearchPath};
 use crate::statement::{AdvanceError, Outcome, Protocol, StatementResources, TrackedStatement};
 use arneb_scheduler::{KillSwitch, QueryState};
@@ -134,6 +135,15 @@ fn start_statement(
     (statement, switch)
 }
 
+/// The connection's `max_recursion_depth`.
+fn recursion_depth<C: ClientInfo>(client: &C) -> crate::recursion_depth::SessionDepth {
+    client
+        .session_extensions()
+        .get::<crate::recursion_depth::SessionDepth>()
+        .map(|depth| *depth)
+        .unwrap_or_default()
+}
+
 /// The query tags `client` has `SET`.
 fn session_tags<C: ClientInfo>(client: &C) -> crate::client_tags::SessionTags {
     client
@@ -195,6 +205,12 @@ impl ConnectionHandler {
         use crate::client_tags::{Command, SessionTags};
         if crate::timeout::is_reset_all(sql) {
             client.session_extensions().insert(SessionTags::default());
+            client
+                .session_extensions()
+                .insert(crate::recursion_depth::SessionDepth::default());
+        }
+        if let Some(response) = self.recursion_depth_command(client, sql, format) {
+            return Some(response);
         }
         let command = match crate::client_tags::parse(sql) {
             None => return self.timeout_command(client, sql, format),
@@ -214,6 +230,30 @@ impl ConnectionHandler {
             }
         };
         Some(metadata_to_response(response, format))
+    }
+
+    /// Handle `SET` / `SHOW` / `RESET max_recursion_depth`. An invalid value
+    /// is `ERROR 22023`.
+    fn recursion_depth_command<C: ClientInfo>(
+        &self,
+        client: &C,
+        sql: &str,
+        format: &Format,
+    ) -> Option<PgWireResult<Response>> {
+        use crate::recursion_depth::{parse, Command, SessionDepth};
+        let response = match parse(sql)? {
+            Err(message) => return Some(Err(invalid_parameter(message))),
+            Ok(Command::Show) => recursion_depth(client).show(),
+            Ok(Command::Set(depth, tag)) => {
+                client.session_extensions().insert(SessionDepth(depth));
+                Ok(crate::metadata::MetadataResponse::Command(tag.to_owned()))
+            }
+        };
+        Some(
+            response
+                .map_err(invalid_operation)
+                .and_then(|resp| metadata_to_response(resp, format)),
+        )
     }
 
     /// Handle `SET` / `SHOW` / `RESET statement_timeout`, and reset it on
@@ -431,6 +471,7 @@ impl ConnectionHandler {
         let session = arneb_engine::Session::new(user)
             .with_catalog(catalog)
             .with_schema(schema)
+            .with_max_recursion_depth(recursion_depth(client).0)
             .with_read_only(
                 client
                     .session_extensions()
@@ -442,8 +483,8 @@ impl ConnectionHandler {
             .map_err(|e| arneb_error_to_pg_error(&e))
     }
 
-    /// Run catalog reads over the session's catalog tables. Only an explicit
-    /// schema-qualified reference can select a fixed result on failure.
+    /// Run catalog reads against the session's read-only snapshot before
+    /// trying a compatibility response for client reflection queries.
     async fn metadata(
         &self,
         sql: &str,
@@ -451,44 +492,45 @@ impl ConnectionHandler {
         catalog_manager: &CatalogManager,
         cache: &crate::pg_catalog::CatalogCache,
         read: &crate::pg_catalog::CatalogRead,
-    ) -> Option<crate::metadata::MetadataResult> {
-        if read.has_tables {
-            let error = match crate::pg_catalog::run(
-                sql,
-                read,
-                catalog_manager,
-                self.engine.access_rules().current(),
-                Some(cache),
-                self.engine.memory_pool(),
-            )
-            .await
-            {
-                Ok(response) => return Some(Ok(response)),
-                Err(error) => error,
-            };
-
-            let Some(fixed) = crate::metadata::fixed_catalog(read, catalog_manager).await else {
-                return Some(Err(error.to_string()));
-            };
-
-            arneb_common::metrics::pg_catalog_fallback();
-
-            let error_text = match template {
-                Some(_) => error.without_values(),
-                None => error.to_string(),
-            };
-
-            tracing::warn!(
-                target: "arneb::protocol",
-                error = %error_text,
-                sql = template.unwrap_or(sql),
-                "pg_catalog statement answered with the fixed result"
-            );
-
-            return Some(fixed);
+    ) -> Option<PgWireResult<crate::metadata::MetadataResponse>> {
+        if !read.has_tables {
+            return Some(crate::metadata::try_handle_metadata(sql)?.map_err(invalid_operation));
         }
 
-        crate::metadata::try_handle_metadata(sql)
+        let error = match crate::pg_catalog::run(
+            sql,
+            read,
+            catalog_manager,
+            self.engine.access_rules().current(),
+            Some(cache),
+            self.engine.memory_pool(),
+        )
+        .await
+        {
+            Ok(response) => return Some(Ok(response)),
+            Err(error) => error,
+        };
+
+        let Some(fixed) = crate::metadata::catalog_fallback(read, &error, catalog_manager).await
+        else {
+            return Some(Err(arneb_error_to_pg_error(&error)));
+        };
+
+        arneb_common::metrics::pg_catalog_fallback();
+
+        let error_text = match template {
+            Some(_) => error.without_values(),
+            None => error.to_string(),
+        };
+
+        tracing::warn!(
+            target: "arneb::protocol",
+            error = %error_text,
+            sql = template.unwrap_or(sql),
+            "pg_catalog statement answered with the fixed result"
+        );
+
+        Some(fixed.map_err(invalid_operation))
     }
 
     /// Handle `SET`/`SHOW`/`RESET search_path` (updating the connection's
@@ -499,8 +541,9 @@ impl ConnectionHandler {
         sql: &str,
         template: Option<&str>,
         catalog_manager: &CatalogManager,
-    ) -> Option<crate::metadata::MetadataResult> {
+    ) -> Option<PgWireResult<crate::metadata::MetadataResponse>> {
         let current = client.session_extensions().get::<SearchPath>();
+
         if let Some((result, new_path)) = handle_search_path(
             sql,
             self.engine.catalog_manager(),
@@ -512,7 +555,8 @@ impl ConnectionHandler {
             if let Some(path) = new_path {
                 client.session_extensions().insert(path);
             }
-            return Some(result);
+
+            return Some(result.map_err(invalid_operation));
         }
 
         let read = crate::pg_catalog::catalog_read(template.unwrap_or(sql));
@@ -574,20 +618,13 @@ impl ConnectionHandler {
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
-                let field_info: Vec<FieldInfo> = fields
-                    .iter()
-                    .map(|f| {
-                        let pg_type = arrow_type_to_pg(f.data_type());
-                        FieldInfo::new(f.name().clone(), None, None, pg_type, FieldFormat::Text)
-                    })
-                    .collect();
-
-                return Ok(describe(field_info, InferredTypes::new()));
+                return Ok(describe(metadata_fields(&fields), InferredTypes::new()));
             }
             Some(Ok(crate::metadata::MetadataResponse::Command(_))) => {
                 return Ok(describe(Vec::new(), InferredTypes::new()));
             }
-            _ => {}
+            Some(Err(error)) => return Err(error),
+            None => {}
         }
 
         let runtime = runtime_queries::runtime_catalog_for_describe(sql);
@@ -684,10 +721,14 @@ impl ConnectionHandler {
         template: Option<&str>,
         catalog_manager: &CatalogManager,
         read: &crate::pg_catalog::CatalogRead,
-    ) -> Option<crate::metadata::MetadataResult> {
+    ) -> Option<PgWireResult<crate::metadata::MetadataResponse>> {
         match crate::client_tags::parse(sql) {
             Some(Ok(crate::client_tags::Command::Show(parameter))) => {
-                return Some(session_tags(client).show(parameter, client.metadata()))
+                return Some(
+                    session_tags(client)
+                        .show(parameter, client.metadata())
+                        .map_err(invalid_operation),
+                )
             }
             // Execute reports an invalid value; Describe answers `SET`.
             Some(command) => {
@@ -698,11 +739,30 @@ impl ConnectionHandler {
             }
             None => {}
         }
+
+        match crate::recursion_depth::parse(sql) {
+            Some(Ok(crate::recursion_depth::Command::Show)) => {
+                return Some(recursion_depth(client).show().map_err(invalid_operation))
+            }
+            // As above.
+            Some(command) => {
+                let tag = match command {
+                    Ok(crate::recursion_depth::Command::Set(_, tag)) => tag,
+                    _ => "SET",
+                };
+                return Some(Ok(crate::metadata::MetadataResponse::Command(
+                    tag.to_owned(),
+                )));
+            }
+            None => {}
+        }
+
         match crate::timeout::parse(sql) {
             Some(Ok(command)) => {
                 return Some(match command.tag() {
                     Some(tag) => Ok(crate::metadata::MetadataResponse::Command(tag.to_owned())),
-                    None => crate::timeout::show_result(self.effective_timeout(client)),
+                    None => crate::timeout::show_result(self.effective_timeout(client))
+                        .map_err(invalid_operation),
                 });
             }
             // Execute reports the invalid value; Describe answers `SET`.
@@ -713,7 +773,9 @@ impl ConnectionHandler {
             }
             None => {}
         }
+
         let current = client.session_extensions().get::<SearchPath>();
+
         if let Some((result, _)) = handle_search_path(
             sql,
             self.engine.catalog_manager(),
@@ -722,8 +784,9 @@ impl ConnectionHandler {
         )
         .await
         {
-            return Some(result);
+            return Some(result.map_err(invalid_operation));
         }
+
         self.metadata(sql, template, catalog_manager, &catalog_cache(client), read)
             .await
     }
@@ -753,12 +816,8 @@ impl SimpleQueryHandler for ConnectionHandler {
             .intercept(client, trimmed, None, &catalog_manager)
             .await
         {
-            return match meta_result {
-                Ok(resp) => metadata_to_response(resp, &Format::UnifiedText).map(|r| vec![r]),
-                Err(e) => Err(arneb_error_to_pg_error(&ArnebError::Execution(
-                    arneb_common::error::ExecutionError::InvalidOperation(e),
-                ))),
-            };
+            return metadata_to_response(meta_result?, &Format::UnifiedText)
+                .map(|r: Response| vec![r]);
         }
 
         // Capture the submitted SQL as a `SourceFile` so diagnostic
@@ -871,6 +930,7 @@ fn extract_params(
                                     | Type::BPCHAR
                                     | Type::FLOAT4
                                     | Type::FLOAT8
+                                    | Type::BYTEA
                             )
                     })
                 })
@@ -882,6 +942,7 @@ fn extract_params(
             Ok(literal.unwrap_or_else(|| match *input {
                 Type::FLOAT4 => "CAST(NULL AS REAL)".to_string(),
                 Type::FLOAT8 => "CAST(NULL AS DOUBLE PRECISION)".to_string(),
+                Type::BYTEA => "CAST(NULL AS VARBINARY)".to_string(),
                 _ => "NULL".to_string(),
             }))
         })
@@ -922,6 +983,7 @@ fn param_literal(
                 .as_deref()
                 .map(binary_numeric_literal)
                 .transpose()?,
+            Type::BYTEA => portal.parameters[i].as_deref().map(binary_literal),
             Type::BOOL => get!(bool, declared).map(bool_literal),
             Type::DATE => get!(chrono::NaiveDate, declared).map(|d| format!("DATE '{d}'")),
             Type::TIMESTAMP => get!(chrono::NaiveDateTime, declared).map(timestamp_literal),
@@ -946,9 +1008,14 @@ fn param_literal(
             }
         });
     }
-    let Some(value) = get!(String, &Type::TEXT) else {
+    // Not `portal.parameter::<String>`: it reads the text as the inside of a SQL
+    // literal and turns `''` into `'`.
+    let Some(raw) = portal.parameters[i].as_deref() else {
         return Ok(None);
     };
+    let value = std::str::from_utf8(raw)
+        .map_err(|e| parameter_error("22021", format!("parameter ${}: {e}", i + 1)))?
+        .to_owned();
 
     let text = value.trim();
 
@@ -961,6 +1028,9 @@ fn param_literal(
             _ => return Err(invalid_parameter_text(declared)),
         },
         Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME => quoted(value),
+        Type::BYTEA => arneb_common::pg_bytea::parse(&value)
+            .map(|bytes| binary_literal(&bytes))
+            .ok_or_else(|| invalid_parameter_text(declared))?,
         Type::INT2 | Type::INT4 | Type::INT8 => {
             let number =
                 text.parse::<i64>()
@@ -1300,7 +1370,8 @@ async fn plan_for_schema(
     catalog_manager: &CatalogManager,
 ) -> Result<Vec<pgwire::api::results::FieldInfo>, PgWireError> {
     let statement = arneb_sql_parser::parse(sql).map_err(|e| arneb_error_to_pg_error(&e.into()))?;
-    let planner = QueryPlanner::new(catalog_manager);
+    let planner = QueryPlanner::new(catalog_manager)
+        .with_constant_evaluator(arneb_execution::evaluate_constant);
     let plan = planner
         .plan_statement(&statement)
         .await
@@ -1329,6 +1400,7 @@ async fn plan_for_describe(
             Some(Type::TEXT | Type::VARCHAR | Type::BPCHAR) => DataType::Utf8,
             Some(Type::FLOAT4) => DataType::Float32,
             Some(Type::FLOAT8) => DataType::Float64,
+            Some(Type::BYTEA) => DataType::Binary,
             _ => continue,
         };
 
@@ -1337,6 +1409,7 @@ async fn plan_for_describe(
 
     let planner = QueryPlanner::new(catalog_manager)
         .for_describe()
+        .with_constant_evaluator(arneb_execution::evaluate_constant)
         .with_parameter_types(declared_types);
 
     let (plan, ctx) = planner.plan_statement_with_context(&parsed).await?;
@@ -1557,12 +1630,7 @@ impl ExtendedQueryHandler for ConnectionHandler {
             .intercept(client, trimmed, bound.template, &catalog_manager)
             .await
         {
-            return match meta_result {
-                Ok(resp) => metadata_to_response(resp, format),
-                Err(e) => Err(arneb_error_to_pg_error(&ArnebError::Execution(
-                    arneb_common::error::ExecutionError::InvalidOperation(e),
-                ))),
-            };
+            return metadata_to_response(meta_result?, format);
         }
 
         let source = SourceFile::new("<query>", trimmed);
@@ -1632,22 +1700,16 @@ impl ExtendedQueryHandler for ConnectionHandler {
             .await
         {
             Some(Ok(crate::metadata::MetadataResponse::Query(fields, _))) => {
-                let field_info: Vec<FieldInfo> = fields
-                    .iter()
-                    .map(|f| {
-                        let pg_type = arrow_type_to_pg(f.data_type());
-                        FieldInfo::new(f.name().clone(), None, None, pg_type, FieldFormat::Text)
-                    })
-                    .collect();
                 return Ok(DescribePortalResponse::new(describe_formats(
-                    field_info,
+                    metadata_fields(&fields),
                     &target.result_column_format,
                 )));
             }
             Some(Ok(crate::metadata::MetadataResponse::Command(_))) => {
                 return Ok(DescribePortalResponse::no_data());
             }
-            _ => {}
+            Some(Err(error)) => return Err(error),
+            None => {}
         }
 
         let runtime = runtime_queries::runtime_catalog_for_describe(trimmed);
@@ -1691,7 +1753,18 @@ fn command_response(command: &arneb_engine::CommandExec) -> Response {
     Response::Execution(tag)
 }
 
-/// A session command's result as a pgwire response, in the result
+fn metadata_fields(fields: &[FieldRef]) -> Vec<FieldInfo> {
+    fields
+        .iter()
+        .map(|field: &FieldRef| {
+            let pg_type = arrow_type_to_pg(field.data_type());
+
+            FieldInfo::new(field.name().clone(), None, None, pg_type, FieldFormat::Text)
+        })
+        .collect()
+}
+
+/// A metadata query or session command as a pgwire response, in the result
 /// `format` the client asked for (text for the simple protocol).
 fn metadata_to_response(
     resp: crate::metadata::MetadataResponse,
@@ -1699,20 +1772,9 @@ fn metadata_to_response(
 ) -> PgWireResult<Response> {
     match resp {
         crate::metadata::MetadataResponse::Query(fields, batches) => {
-            let field_info: Vec<FieldInfo> = fields
-                .iter()
-                .map(|f| {
-                    FieldInfo::new(
-                        f.name().clone(),
-                        None,
-                        None,
-                        arrow_type_to_pg(f.data_type()),
-                        FieldFormat::Text,
-                    )
-                })
-                .collect();
-            let schema = Arc::new(with_result_formats(field_info, format)?);
+            let schema = Arc::new(with_result_formats(metadata_fields(&fields), format)?);
             let (rows, _) = encode_record_batches(&schema, &batches)?;
+
             Ok(Response::Query(QueryResponse::new(
                 schema,
                 stream::iter(rows),
@@ -3143,7 +3205,7 @@ mod tests {
                 "window frame",
             ),
             (
-                "SELECT percent_rank() OVER (ORDER BY id) FROM w",
+                "SELECT max_by(v, id) OVER (ORDER BY id) FROM w",
                 "not supported",
             ),
             ("SELECT id FROM w WHERE row_number() OVER () > 1", "window"),

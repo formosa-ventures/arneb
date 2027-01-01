@@ -409,7 +409,8 @@ fn writable(
         .is_some_and(|f| f.write_provider().is_some())
     {
         return Err(ConnectorError::UnsupportedOperation(format!(
-            "{statement}: catalog {catalog} takes only INSERT, CREATE TABLE [AS] and DROP TABLE"
+            "{statement}: catalog {catalog} takes only INSERT, and unless it is \
+             a Hive catalog CREATE TABLE [AS] and DROP TABLE"
         ))
         .into());
     }
@@ -419,7 +420,7 @@ fn writable(
         .ok_or_else(|| {
             ExecutionError::InvalidOperation(format!(
                 "{statement}: catalog {catalog} is read-only (the memory catalog \
-                 takes writes, and an Iceberg REST catalog with writes_enabled)"
+                 takes writes, and an Iceberg REST or Hive catalog with writes_enabled)"
             ))
             .into()
         })

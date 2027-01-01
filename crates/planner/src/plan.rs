@@ -1435,15 +1435,23 @@ pub enum SrfKind {
     /// `information_schema._pg_expandarray(array)`: one
     /// `STRUCT(x elem, n INT4)` per element, `n` its 1-based subscript.
     ExpandArray,
+    /// `unnest(array)` of a `LEFT JOIN UNNEST(...)`: a row for which every
+    /// array is NULL or empty is kept, with NULL in the columns of all the
+    /// functions beside it.
+    UnnestOuter,
+    /// `WITH ORDINALITY`: the number of each row among those of its input
+    /// row, a BIGINT from 1. The argument is a NULL literal.
+    Ordinality,
 }
 
 impl SrfKind {
     /// The SQL function name.
     pub fn name(self) -> &'static str {
         match self {
-            SrfKind::Unnest => "unnest",
+            SrfKind::Unnest | SrfKind::UnnestOuter => "unnest",
             SrfKind::GenerateSubscripts => "generate_subscripts",
             SrfKind::ExpandArray => "_pg_expandarray",
+            SrfKind::Ordinality => "ordinality",
         }
     }
 
@@ -1466,8 +1474,11 @@ impl SrfKind {
     /// type for `unnest`, `Int32` for `generate_subscripts`.
     pub fn output_type(self, array: &DataType) -> DataType {
         match (self, array) {
-            (SrfKind::Unnest, DataType::List(element)) => (**element).clone(),
-            (SrfKind::Unnest, _) => DataType::Null,
+            (SrfKind::Unnest | SrfKind::UnnestOuter, DataType::List(element)) => {
+                (**element).clone()
+            }
+            (SrfKind::Unnest | SrfKind::UnnestOuter, _) => DataType::Null,
+            (SrfKind::Ordinality, _) => DataType::Int64,
             (SrfKind::GenerateSubscripts, _) => DataType::Int32,
             (SrfKind::ExpandArray, DataType::List(element)) => DataType::Struct(vec![
                 ("x".to_string(), (**element).clone()),
@@ -1481,6 +1492,8 @@ impl SrfKind {
     pub fn display(self, arg: &PlanExpr) -> String {
         match self {
             SrfKind::Unnest => format!("unnest({arg})"),
+            SrfKind::UnnestOuter => format!("outer unnest({arg})"),
+            SrfKind::Ordinality => "ordinality".to_string(),
             SrfKind::GenerateSubscripts => format!("generate_subscripts({arg}, 1)"),
             SrfKind::ExpandArray => format!("_pg_expandarray({arg})"),
         }
@@ -1501,7 +1514,7 @@ pub struct WindowFunctionDef {
     /// The rows of the partition the function reads for each row. LAG, LEAD,
     /// NTILE and the ranking functions read the partition whatever it says.
     pub frame: ast::WindowFrame,
-    /// Whether LAG, LEAD, FIRST_VALUE and LAST_VALUE skip NULL values.
+    /// Whether LAG, LEAD, FIRST_VALUE, LAST_VALUE and NTH_VALUE skip NULL values.
     pub ignore_nulls: bool,
     /// Output column name.
     pub output_name: String,
@@ -1509,17 +1522,19 @@ pub struct WindowFunctionDef {
 
 impl WindowFunctionDef {
     /// Result type of this window function — the type `WindowExec` produces:
-    /// BIGINT for the ranking functions and COUNT; SUM/AVG/MIN/MAX use the
+    /// BIGINT for the ranking functions and COUNT, but DOUBLE for
+    /// PERCENT_RANK and CUME_DIST; SUM/AVG/MIN/MAX use the
     /// Trino result types of their GROUP BY form (`function_return_type`),
     /// e.g. `SUM(bigint)` → BIGINT, `SUM(decimal(p,s))` → DECIMAL(38,s),
     /// `AVG(decimal(p,s))` → DECIMAL(p,s), MIN/MAX → the argument type.
-    /// FIRST_VALUE and LAST_VALUE have the argument's type, LAG and LEAD the
+    /// FIRST_VALUE, LAST_VALUE and NTH_VALUE have the argument's type, LAG and LEAD the
     /// common type of the value and the default.
     /// `input_schema` is the schema the arguments are evaluated against.
     pub fn output_type(&self, input_schema: &[ColumnInfo]) -> DataType {
         match self.name.to_ascii_uppercase().as_str() {
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => DataType::Int64,
-            "FIRST_VALUE" | "LAST_VALUE" => self
+            "PERCENT_RANK" | "CUME_DIST" => DataType::Float64,
+            "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE" => self
                 .args
                 .first()
                 .and_then(|value| crate::analyzer::plan_expr_type(value, input_schema))
@@ -1868,8 +1883,26 @@ impl LogicalPlan {
 // Display implementations
 // ---------------------------------------------------------------------------
 
+impl PlanExpr {
+    /// The operands of `a IS DISTINCT FROM b`.
+    fn distinct_from_operands(&self) -> Option<(&PlanExpr, &PlanExpr)> {
+        match self {
+            PlanExpr::Function { name, args, .. } if name == ast::IS_DISTINCT_FROM => {
+                match &args[..] {
+                    [left, right] => Some((left, right)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for PlanExpr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((left, right)) = self.distinct_from_operands() {
+            return write!(f, "{left} IS DISTINCT FROM {right}");
+        }
         with_room(|| self.fmt_node(f))
     }
 }
@@ -1882,7 +1915,12 @@ impl PlanExpr {
             PlanExpr::BinaryOp {
                 left, op, right, ..
             } => write!(f, "{left} {op} {right}"),
-            PlanExpr::UnaryOp { op, expr, .. } => write!(f, "{op} {expr}"),
+            PlanExpr::UnaryOp { op, expr, .. } => match expr.distinct_from_operands() {
+                Some((left, right)) if *op == ast::UnaryOp::Not => {
+                    write!(f, "{left} IS NOT DISTINCT FROM {right}")
+                }
+                _ => write!(f, "{op} {expr}"),
+            },
             PlanExpr::Function {
                 name,
                 args,
@@ -2006,6 +2044,19 @@ impl PlanExpr {
     }
 }
 
+/// What a scan reads: the table's name, with the version when the query asks
+/// for a past one. Data sources are registered under it, since one query can
+/// read several versions of a table.
+pub fn scan_name(
+    table: &TableReference,
+    properties: &std::collections::HashMap<String, String>,
+) -> String {
+    match properties.get(arneb_catalog::TABLE_VERSION_PROPERTY) {
+        Some(version) => format!("{table} {version}"),
+        None => table.to_string(),
+    }
+}
+
 impl fmt::Display for LogicalPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         with_planning_stack(|| fmt_plan(self, f, 0))
@@ -2022,7 +2073,7 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
             properties,
             ..
         } => {
-            write!(f, "{pad}TableScan: {table}")?;
+            write!(f, "{pad}TableScan: {}", scan_name(table, properties))?;
             if let Some(a) = alias {
                 write!(f, " AS {a}")?;
             }

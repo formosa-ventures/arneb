@@ -6,29 +6,39 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use arneb_common::error::{ArnebError, ExecutionError};
-use arneb_common::float_zero::unify_zeros;
+use arneb_common::float_zero::{positive_zero_f32, positive_zero_f64};
 use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
 use arneb_common::stream::{RecordBatchStream, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, ScalarValue};
 use arneb_planner::{PlanExpr, WindowFunctionDef};
 use arneb_sql_parser::ast::WindowFrame;
-use arrow::array::{Array, ArrayRef, Int64Array, RecordBatch, UInt32Array};
-use arrow::datatypes::{DataType as ArrowDataType, Field, Schema, SchemaRef};
+use arrow::array::{
+    make_array, Array, ArrayData, ArrayRef, ArrowNativeTypeOp, Float64Array, Int64Array,
+    PrimitiveArray, RecordBatch, UInt32Array,
+};
+use arrow::datatypes::{
+    ArrowPrimitiveType, DataType as ArrowDataType, Field, Float16Type, Float32Type, Float64Type,
+    Schema, SchemaRef,
+};
+use arrow::row::{RowConverter, Rows, SortField};
 use async_trait::async_trait;
 use futures::{Stream, StreamExt};
 
 use crate::aggregate::{create_accumulator, Accumulator};
 use crate::expression;
 use crate::fast_hash::FastHasher;
-use crate::operator::{record_batch_bytes, scalars_to_array, ExecutionPlan, COALESCE_TARGET_ROWS};
+use crate::operator::{
+    materialize_dictionary_array, record_batch_bytes, scalars_to_array, ExecutionPlan,
+    COALESCE_TARGET_ROWS,
+};
 use crate::spill::{SpillFile, SpillReader, SpillWriter};
 
 mod navigation;
 mod sliding;
 
 use navigation::{
-    lag_offset, lag_or_lead, ntile_buckets, ntile_column, FrameEdgeAccumulator, NtileRow,
-    ValueQueue,
+    constant_position, cume_dist, lag_offset, lag_or_lead, nth_value_column, ntile_buckets,
+    ntile_column, percent_rank, FrameEdgeAccumulator, NthValueAccumulator, NtileRow, ValueQueue,
 };
 use sliding::FrameCursor;
 
@@ -62,9 +72,11 @@ use sliding::FrameCursor;
 /// one pass; aggregates under the default RANGE frame (peers of the
 /// current row, or the whole partition without ORDER BY) or a frame of
 /// the whole partition with a second reader that runs one group ahead,
-/// and so for the row count that NTILE needs. FIRST_VALUE and LAST_VALUE
-/// run as aggregates. A frame with its ends some rows from the current one
-/// has its own reader and holds the frame's rows ([`FrameCursor`]); one from
+/// and so for the row counts that NTILE, PERCENT_RANK and CUME_DIST need.
+/// FIRST_VALUE and LAST_VALUE run as aggregates, and so does NTH_VALUE if
+/// its position is a constant and its frame starts with the partition; any
+/// other NTH_VALUE is not spilled, but fails. A frame with its ends some rows
+/// from the current one has its own reader and holds the frame's rows ([`FrameCursor`]); one from
 /// there to the end of the partition is not spilled, but fails. LAG keeps the last values it has read, LEAD reads
 /// ahead by its offset. Results are identical to the
 /// in-memory path: same rows, same order, same accumulation order. Only
@@ -128,7 +140,7 @@ fn compute_window_function(
             Ok(Arc::new(Int64Array::from(results)))
         }
         "RANK" => {
-            let order_vals = order_values(func, batch)?;
+            let changed = order_changes(func, batch, &mut Vec::new())?;
 
             let mut results = vec![0i64; num_rows];
             let mut prev_partition = u64::MAX;
@@ -142,8 +154,7 @@ fn compute_window_function(
                     counter = 1;
                 } else {
                     counter += 1;
-                    let same = row > 0 && same_order_values(&order_vals, row, row - 1);
-                    if !same {
+                    if changed[row] {
                         rank = counter;
                     }
                 }
@@ -152,7 +163,7 @@ fn compute_window_function(
             Ok(Arc::new(Int64Array::from(results)))
         }
         "DENSE_RANK" => {
-            let order_vals = order_values(func, batch)?;
+            let changed = order_changes(func, batch, &mut Vec::new())?;
 
             let mut results = vec![0i64; num_rows];
             let mut prev_partition = u64::MAX;
@@ -162,15 +173,46 @@ fn compute_window_function(
                 if partition_ids[row] != prev_partition {
                     prev_partition = partition_ids[row];
                     rank = 1;
-                } else {
-                    let same = row > 0 && same_order_values(&order_vals, row, row - 1);
-                    if !same {
-                        rank += 1;
-                    }
+                } else if changed[row] {
+                    rank += 1;
                 }
                 results[row] = rank;
             }
             Ok(Arc::new(Int64Array::from(results)))
+        }
+        "PERCENT_RANK" | "CUME_DIST" => {
+            let changed = order_changes(func, batch, &mut Vec::new())?;
+            let mut results = Vec::with_capacity(num_rows);
+            for (start, end) in partition_runs(partition_ids) {
+                let rows = (end - start) as i64;
+                let mut peer = start;
+                while peer < end {
+                    let peer_end = (peer + 1..end).find(|&i| changed[i]).unwrap_or(end);
+                    let value = if name_upper == "CUME_DIST" {
+                        cume_dist((peer_end - start) as i64, rows)
+                    } else {
+                        percent_rank((peer - start) as i64 + 1, rows)
+                    };
+                    results.extend(std::iter::repeat_n(value, peer_end - peer));
+                    peer = peer_end;
+                }
+            }
+            Ok(Arc::new(Float64Array::from(results)))
+        }
+        "NTH_VALUE" => {
+            let values = typed_argument(func, batch, output_type)?;
+            let changed = if func.frame == WindowFrame::Range && !func.order_by.is_empty() {
+                order_changes(func, batch, &mut Vec::new())?
+            } else {
+                Vec::new()
+            };
+            nth_value_column(
+                func,
+                batch,
+                &values,
+                partition_runs(partition_ids),
+                &changed,
+            )
         }
         "LAG" | "LEAD" => {
             let values = typed_argument(func, batch, output_type)?;
@@ -211,8 +253,11 @@ fn compute_window_function(
                 }
                 return typed_values(func, &out, output_type);
             }
-            let order_vals = order_values(func, batch)?;
-            let has_order = !order_vals.is_empty();
+            let changed = if func.frame == WindowFrame::Range && !func.order_by.is_empty() {
+                order_changes(func, batch, &mut Vec::new())?
+            } else {
+                Vec::new()
+            };
 
             // One value per peer group (or per partition without ORDER BY),
             // expanded to every row with `take`.
@@ -228,9 +273,9 @@ fn compute_window_function(
                 while peer < end {
                     let peer_end = match func.frame {
                         WindowFrame::Rows => peer + 1,
-                        WindowFrame::Range if has_order => (peer + 1..end)
-                            .find(|&i| !same_order_values(&order_vals, i, peer))
-                            .unwrap_or(end),
+                        WindowFrame::Range if !changed.is_empty() => {
+                            (peer + 1..end).find(|&i| changed[i]).unwrap_or(end)
+                        }
                         WindowFrame::Range | WindowFrame::Partition => end,
                         WindowFrame::RowsBetween { .. } => unreachable!("returned above"),
                     };
@@ -293,61 +338,149 @@ fn partition_ids(
 ) -> Result<Vec<u64>, ExecutionError> {
     let keys: Vec<ArrayRef> = partition_by
         .iter()
-        .map(|e| expression::evaluate(e, batch, None).map(|v| unify_zeros(&v)))
+        .map(|e| expression::evaluate(e, batch, None))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(compute_partition_ids(&keys, batch.num_rows()))
+    compute_partition_ids(&keys, batch.num_rows())
 }
 
-fn compute_partition_ids(keys: &[ArrayRef], num_rows: usize) -> Vec<u64> {
-    use std::hash::{Hash, Hasher};
-
-    (0..num_rows)
-        .map(|row| {
-            let mut hasher = FastHasher::default();
-            for key in keys {
-                // NULL is its own partition, distinct from an empty string.
-                key.is_null(row).hash(&mut hasher);
-                let s = arrow::util::display::array_value_to_string(key, row).unwrap_or_default();
-                s.hash(&mut hasher);
-            }
-            hasher.finish()
-        })
-        .collect()
-}
-
-/// The ORDER BY values of `func` over `batch`, only to be compared: `-0.0`
-/// is `0.0`.
-fn order_values(
-    func: &WindowFunctionDef,
-    batch: &RecordBatch,
-) -> Result<Vec<ArrayRef>, ExecutionError> {
-    func.order_by
-        .iter()
-        .map(|s| expression::evaluate(&s.expr, batch, None).map(|v| unify_zeros(&v)))
-        .collect()
-}
-
-fn same_order_values(order_vals: &[ArrayRef], row_a: usize, row_b: usize) -> bool {
-    order_values_equal(order_vals, row_a, order_vals, row_b)
-}
-
-/// Whether row `row_a` of `left` and row `row_b` of `right` (the same
-/// ORDER BY expressions over two batches) are peers.
-fn order_values_equal(left: &[ArrayRef], row_a: usize, right: &[ArrayRef], row_b: usize) -> bool {
-    for (left, right) in left.iter().zip(right) {
-        if left.is_null(row_a) || right.is_null(row_b) {
-            if left.is_null(row_a) != right.is_null(row_b) {
-                return false;
-            }
-            continue;
+/// Arrow rows preserve the bits of floats. Give both signs of zero and all
+/// NaNs one representation each, including in children of nested keys.
+/// Only rebuild arrays on the path to a changed float.
+fn normalize_floats(data: &ArrayData) -> Result<Option<ArrayData>, ExecutionError> {
+    fn normalize<T: ArrowPrimitiveType>(
+        data: &ArrayData,
+        canonical: impl Fn(T::Native) -> T::Native,
+    ) -> Option<ArrayData> {
+        let values = PrimitiveArray::<T>::from(data.clone());
+        let changed = values
+            .values()
+            .iter()
+            .fold(false, |found, &v| found | v.is_ne(canonical(v)));
+        changed.then(|| values.unary::<_, T>(canonical).into_data())
+    }
+    match data.data_type() {
+        ArrowDataType::Float16 => {
+            type Float = <Float16Type as ArrowPrimitiveType>::Native;
+            Ok(normalize::<Float16Type>(data, |v| {
+                if v.is_nan() {
+                    Float::NAN
+                } else if v.is_zero() {
+                    Float::ZERO
+                } else {
+                    v
+                }
+            }))
         }
-        let a = arrow::util::display::array_value_to_string(left, row_a).unwrap_or_default();
-        let b = arrow::util::display::array_value_to_string(right, row_b).unwrap_or_default();
-        if a != b {
-            return false;
+        ArrowDataType::Float32 => Ok(normalize::<Float32Type>(data, positive_zero_f32)),
+        ArrowDataType::Float64 => Ok(normalize::<Float64Type>(data, positive_zero_f64)),
+        _ => {
+            let mut children = None;
+            for (i, child) in data.child_data().iter().enumerate() {
+                if let Some(normalized) = normalize_floats(child)? {
+                    children.get_or_insert_with(|| data.child_data().to_vec())[i] = normalized;
+                }
+            }
+            match children {
+                Some(children) => Ok(Some(
+                    data.clone().into_builder().child_data(children).build()?,
+                )),
+                None => Ok(None),
+            }
         }
     }
-    true
+}
+
+/// Use the same self-delimiting row encoding as GROUP BY. Reuse the scratch
+/// space in chunks, since a sorted input can be one very large batch.
+fn key_chunks(keys: &[ArrayRef], mut visit: impl FnMut(&Rows)) -> Result<(), ExecutionError> {
+    let keys = keys
+        .iter()
+        .map(|key| {
+            let key = materialize_dictionary_array(key)?;
+            let ty = key.data_type();
+            if !ty.is_floating()
+                && !ty.is_nested()
+                && !matches!(ty, ArrowDataType::RunEndEncoded(..))
+            {
+                return Ok(key);
+            }
+            Ok(normalize_floats(&key.to_data())?
+                .map(make_array)
+                .unwrap_or(key))
+        })
+        .collect::<Result<Vec<_>, ExecutionError>>()?;
+    let fields = keys
+        .iter()
+        .map(|k| SortField::new(k.data_type().clone()))
+        .collect();
+    let converter = RowConverter::new(fields)?;
+    let len = keys[0].len();
+    if (1..=COALESCE_TARGET_ROWS).contains(&len) {
+        visit(&converter.convert_columns(&keys)?);
+        return Ok(());
+    }
+    let mut rows = converter.empty_rows(len.min(COALESCE_TARGET_ROWS), 0);
+    for start in (0..len).step_by(COALESCE_TARGET_ROWS) {
+        let n = (len - start).min(COALESCE_TARGET_ROWS);
+        let chunk: Vec<_> = keys.iter().map(|k| k.slice(start, n)).collect();
+        rows.clear();
+        converter.append(&mut rows, &chunk)?;
+        visit(&rows);
+    }
+    Ok(())
+}
+
+fn compute_partition_ids(keys: &[ArrayRef], num_rows: usize) -> Result<Vec<u64>, ExecutionError> {
+    use std::hash::{Hash, Hasher};
+
+    if keys.is_empty() {
+        return Ok(vec![0; num_rows]);
+    }
+    let mut ids = Vec::with_capacity(num_rows);
+    key_chunks(keys, |rows| {
+        ids.extend(rows.iter().map(|row| {
+            let mut hasher = FastHasher::default();
+            row.hash(&mut hasher);
+            hasher.finish()
+        }));
+    })?;
+    Ok(ids)
+}
+
+fn order_changes(
+    func: &WindowFunctionDef,
+    batch: &RecordBatch,
+    previous: &mut Vec<u8>,
+) -> Result<Vec<bool>, ExecutionError> {
+    let keys = func
+        .order_by
+        .iter()
+        .map(|s| expression::evaluate(&s.expr, batch, None))
+        .collect::<Result<Vec<_>, _>>()?;
+    key_changes(&keys, batch.num_rows(), previous)
+}
+
+/// Compare adjacent rows exactly. Only the final key needs to survive the
+/// chunk, including when the next chunk comes from another spill batch.
+fn key_changes(
+    keys: &[ArrayRef],
+    num_rows: usize,
+    previous: &mut Vec<u8>,
+) -> Result<Vec<bool>, ExecutionError> {
+    if keys.is_empty() {
+        return Ok(vec![false; num_rows]);
+    }
+    let mut changed = Vec::with_capacity(num_rows);
+    key_chunks(keys, |rows| {
+        let mut prev = previous.as_slice();
+        for row in rows {
+            changed.push(row.data() != prev);
+            prev = row.data();
+        }
+        previous.clear();
+        previous.extend_from_slice(rows.row(rows.num_rows() - 1).data());
+    })?;
+    Ok(changed)
 }
 
 /// Bytes of one row's partition id.
@@ -418,15 +551,22 @@ fn chunk_end(ids: &[u64], start: usize, target: usize) -> usize {
 
 /// Bytes `compute_window_function` allocates beyond its result column
 /// for `rows` rows holding `partitions` partitions: the
-/// result vector of the ranking functions; for the aggregates the
-/// evaluated argument, the per-row group index and one value per
+/// result vector of the ranking functions, peer changes where needed,
+/// and for the aggregates the evaluated argument, the per-row group
+/// index and one value per
 /// group (per peer group or row with ORDER BY or a ROWS frame, else
 /// per partition) before it is expanded with `take`; for LAG and LEAD the
 /// evaluated argument, the row and partition of each value and, per row,
-/// the value it takes; for NTILE the bucket count and the row's position.
+/// the value it takes; for NTILE the bucket count and the row's position;
+/// for NTH_VALUE the position, the rows that are not NULL, the peer changes
+/// and the row it takes.
 fn workspace_bytes(func: &WindowFunctionDef, rows: usize, partitions: usize) -> usize {
     match func.name.to_uppercase().as_str() {
+        "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" => {
+            rows.saturating_mul(std::mem::size_of::<i64>() + std::mem::size_of::<bool>())
+        }
         "LAG" | "LEAD" => rows.saturating_mul(ID_BYTES * 8),
+        "NTH_VALUE" => rows.saturating_mul(ID_BYTES * 4),
         "NTILE" => {
             rows.saturating_mul(2 * std::mem::size_of::<i64>() + std::mem::size_of::<NtileRow>())
         }
@@ -439,6 +579,9 @@ fn workspace_bytes(func: &WindowFunctionDef, rows: usize, partitions: usize) -> 
             let groups = if per_partition { partitions } else { rows };
             let held = match func.frame {
                 WindowFrame::RowsBetween { start, end } => sliding::frame_bytes(start, end, rows),
+                WindowFrame::Range if !func.order_by.is_empty() => {
+                    rows * std::mem::size_of::<bool>()
+                }
                 _ => 0,
             };
             rows.saturating_mul(ID_BYTES + std::mem::size_of::<u32>())
@@ -946,8 +1089,8 @@ impl WindowState {
 #[derive(Default)]
 struct Boundaries {
     prev_id: Option<u64>,
-    /// The previous row's ORDER BY values (one-row copies).
-    prev_order: Vec<ArrayRef>,
+    /// The previous row's encoded ORDER BY values.
+    prev_order: Vec<u8>,
 }
 
 impl Boundaries {
@@ -957,32 +1100,16 @@ impl Boundaries {
     fn mark(
         &mut self,
         ids: &[u64],
-        order: &[ArrayRef],
+        spec: &WindowFunctionDef,
+        batch: &RecordBatch,
     ) -> Result<(Vec<bool>, Vec<bool>), ExecutionError> {
-        let n = ids.len();
-        let mut partition_start = Vec::with_capacity(n);
-        let mut peer_start = Vec::with_capacity(n);
-        for i in 0..n {
-            let (new_partition, same_peers) = if i == 0 {
-                let new = self.prev_id != Some(ids[0]);
-                (
-                    new,
-                    !new && order_values_equal(order, 0, &self.prev_order, 0),
-                )
-            } else {
-                let new = ids[i] != ids[i - 1];
-                (new, !new && same_order_values(order, i, i - 1))
-            };
-            partition_start.push(new_partition);
-            peer_start.push(!same_peers);
-        }
-        if n > 0 {
-            self.prev_id = Some(ids[n - 1]);
-            let last = UInt32Array::from(vec![(n - 1) as u32]);
-            self.prev_order = order
-                .iter()
-                .map(|a| arrow::compute::take(a, &last, None))
-                .collect::<Result<_, _>>()?;
+        let mut partition_start = Vec::with_capacity(ids.len());
+        let mut peer_start = order_changes(spec, batch, &mut self.prev_order)?;
+        for (&id, peer) in ids.iter().zip(&mut peer_start) {
+            let start = self.prev_id != Some(id);
+            partition_start.push(start);
+            *peer |= start;
+            self.prev_id = Some(id);
         }
         Ok((partition_start, peer_start))
     }
@@ -1009,8 +1136,7 @@ fn read_marked(
             continue;
         }
         let ids = partition_ids(&spec.partition_by, &batch)?;
-        let order = order_values(spec, &batch)?;
-        let (partition_start, peer_start) = bounds.mark(&ids, &order)?;
+        let (partition_start, peer_start) = bounds.mark(&ids, spec, &batch)?;
         return Ok(Some(MarkedBatch {
             batch,
             partition_start,
@@ -1028,7 +1154,7 @@ fn aggregate_argument(
     output_type: &ArrowDataType,
 ) -> Result<ArrayRef, ExecutionError> {
     match func.args.first() {
-        Some(_) if is_frame_edge(func) => typed_argument(func, batch, output_type),
+        Some(_) if is_frame_value(func) => typed_argument(func, batch, output_type),
         Some(arg) => expression::evaluate(arg, batch, None),
         None => Ok(Arc::new(Int64Array::from(vec![0i64; batch.num_rows()]))),
     }
@@ -1064,31 +1190,51 @@ fn typed_values(
 
 /// Whether [`SpilledWindow`] can compute `func`: it reads a partition from
 /// its start, so not when a frame needs the total of the rows to the end.
+/// NTH_VALUE must find the same value for every row whose frame has it.
 fn can_spill(func: &WindowFunctionDef) -> bool {
+    if func.name.eq_ignore_ascii_case("NTH_VALUE") {
+        let from_start = match func.frame {
+            WindowFrame::RowsBetween { start, end } => start.is_none() && end.is_some(),
+            WindowFrame::Rows | WindowFrame::Range | WindowFrame::Partition => true,
+        };
+        return from_start && constant_position(func).is_some();
+    }
     !is_aggregate(func) || !matches!(func.frame, WindowFrame::RowsBetween { end: None, .. })
 }
 
 /// Whether `func` is computed from the rows of its frame with an
 /// accumulator.
 fn is_aggregate(func: &WindowFunctionDef) -> bool {
-    is_frame_edge(func)
+    is_frame_value(func)
         || matches!(
             func.name.to_uppercase().as_str(),
             "SUM" | "AVG" | "COUNT" | "MIN" | "MAX"
         )
 }
 
-fn is_frame_edge(func: &WindowFunctionDef) -> bool {
+/// Whether `func` is the value of one row of its frame.
+fn is_frame_value(func: &WindowFunctionDef) -> bool {
     matches!(
         func.name.to_uppercase().as_str(),
-        "FIRST_VALUE" | "LAST_VALUE"
+        "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
     )
 }
 
 /// The accumulator of a function that [`is_aggregate`].
 fn window_accumulator(func: &WindowFunctionDef) -> Result<Box<dyn Accumulator>, ExecutionError> {
     let name = func.name.to_uppercase();
-    if is_frame_edge(func) {
+    if name == "NTH_VALUE" {
+        let position = constant_position(func).ok_or_else(|| {
+            ExecutionError::InvalidOperation(
+                "NTH_VALUE: the position is not a constant".to_string(),
+            )
+        })?;
+        return Ok(Box::new(NthValueAccumulator::new(
+            position?,
+            func.ignore_nulls,
+        )));
+    }
+    if is_frame_value(func) {
         return Ok(Box::new(FrameEdgeAccumulator::new(
             name == "LAST_VALUE",
             func.ignore_nulls,
@@ -1123,6 +1269,21 @@ struct GroupCursor {
 struct BatchGroups {
     values: Vec<Vec<ScalarValue>>,
     row_group: UInt32Array,
+}
+
+impl BatchGroups {
+    /// The value of each row, from a COUNT(*) at `index`.
+    fn row_counts(&self, index: usize) -> Result<Vec<i64>, ExecutionError> {
+        let groups = self.row_group.values().iter();
+        groups
+            .map(|&group| match self.values[index][group as usize] {
+                ScalarValue::Int64(count) => Ok(count),
+                _ => Err(ExecutionError::InvalidOperation(
+                    "spilled window: a group without a row count".to_string(),
+                )),
+            })
+            .collect()
+    }
 }
 
 struct CursorBatch {
@@ -1269,6 +1430,19 @@ enum RunningState {
         position: u64,
         rows: CursorValue,
     },
+    /// PERCENT_RANK: the rank and the place of the last row, and the
+    /// partition's row count.
+    PercentRank {
+        rank: i64,
+        count: i64,
+        rows: CursorValue,
+    },
+    /// CUME_DIST: the rows through the current one's last peer, and the
+    /// partition's row count.
+    CumeDist {
+        through: CursorValue,
+        rows: CursorValue,
+    },
     /// LAG, over the last values read.
     Lag(ValueQueue),
     Lead(Box<LeadCursor>),
@@ -1340,7 +1514,8 @@ fn number_partitions(partition_start: &[bool], count: &mut u64) -> Vec<u64> {
 /// the rows back one batch at a time and appends their window columns,
 /// with O(1) state per function (ROW_NUMBER, RANK, DENSE_RANK, running
 /// aggregates under ROWS), a read-ahead cursor (aggregates under the
-/// default RANGE frame and over the whole partition, NTILE) or the values
+/// default RANGE frame and over the whole partition, NTILE, PERCENT_RANK,
+/// CUME_DIST) or the values
 /// within the offset (LAG, LEAD).
 /// Each output batch owns its rows, read back from disk.
 struct SpilledWindow {
@@ -1384,21 +1559,28 @@ impl SpilledWindow {
                     index: cursor.len() - 1,
                 }
             };
+            let row_count = || WindowFunctionDef {
+                name: "COUNT".to_string(),
+                args: vec![],
+                ..func.clone()
+            };
             states.push(match func.name.to_uppercase().as_str() {
                 "ROW_NUMBER" => RunningState::RowNumber(0),
                 "RANK" => RunningState::Rank { rank: 0, count: 0 },
                 "DENSE_RANK" => RunningState::DenseRank(0),
-                "NTILE" => {
-                    let count = WindowFunctionDef {
-                        name: "COUNT".to_string(),
-                        args: vec![],
-                        ..func.clone()
-                    };
-                    RunningState::Ntile {
-                        position: 0,
-                        rows: in_cursor(count, true),
-                    }
-                }
+                "NTILE" => RunningState::Ntile {
+                    position: 0,
+                    rows: in_cursor(row_count(), true),
+                },
+                "PERCENT_RANK" => RunningState::PercentRank {
+                    rank: 0,
+                    count: 0,
+                    rows: in_cursor(row_count(), true),
+                },
+                "CUME_DIST" => RunningState::CumeDist {
+                    through: in_cursor(row_count(), func.order_by.is_empty()),
+                    rows: in_cursor(row_count(), true),
+                },
                 "LAG" => RunningState::Lag(ValueQueue::default()),
                 "LEAD" => RunningState::Lead(Box::new(LeadCursor {
                     reader: file.open_reader()?,
@@ -1599,18 +1781,12 @@ impl SpilledWindow {
                     arrow::compute::take(&values, &groups.row_group, None)?
                 }
                 RunningState::Ntile { position, rows } => {
-                    let groups = groups_of(rows);
-                    let counts = &groups.values[rows.index];
+                    let counts = groups_of(rows).row_counts(rows.index)?;
                     let mut out = Vec::with_capacity(n);
-                    for (&start, &group) in partition_start.iter().zip(groups.row_group.values()) {
+                    for (&start, count) in partition_start.iter().zip(counts) {
                         if start {
                             *position = 0;
                         }
-                        let ScalarValue::Int64(count) = counts[group as usize] else {
-                            return Err(ExecutionError::InvalidOperation(
-                                "spilled window: a partition without a row count".to_string(),
-                            ));
-                        };
                         out.push(NtileRow {
                             position: *position,
                             partition_rows: count as u64,
@@ -1618,6 +1794,28 @@ impl SpilledWindow {
                         *position += 1;
                     }
                     ntile_column(&ntile_buckets(func, &batch)?, &out)?
+                }
+                RunningState::PercentRank { rank, count, rows } => {
+                    let counts = groups_of(rows).row_counts(rows.index)?;
+                    let mut out = Vec::with_capacity(n);
+                    for ((&start, &peer), rows) in
+                        partition_start.iter().zip(&peer_start).zip(counts)
+                    {
+                        *count = if start { 1 } else { *count + 1 };
+                        if peer {
+                            *rank = *count;
+                        }
+                        out.push(percent_rank(*rank, rows));
+                    }
+                    Arc::new(Float64Array::from(out))
+                }
+                RunningState::CumeDist { through, rows } => {
+                    let through = groups_of(through).row_counts(through.index)?;
+                    let counts = groups_of(rows).row_counts(rows.index)?;
+                    let out = through.into_iter().zip(counts);
+                    Arc::new(Float64Array::from_iter_values(
+                        out.map(|(through, rows)| cume_dist(through, rows)),
+                    ))
                 }
                 RunningState::Lag(queue) => {
                     let values = typed_argument(func, &batch, output_type)?;
@@ -1952,8 +2150,8 @@ mod tests {
         ]
     }
 
-    /// The functions that read other rows of the partition, and frames of
-    /// the whole partition.
+    /// The functions that read other rows of the partition or its row count,
+    /// and frames of the whole partition.
     fn navigation_specs(partitioned: bool, ordered: bool) -> Vec<Vec<WindowFunctionDef>> {
         let f = |name: &str, args: Vec<PlanExpr>, frame: WindowFrame, ignore_nulls: bool| {
             let mut f = func(name, args, partitioned, ordered, false);
@@ -1980,11 +2178,17 @@ mod tests {
             for ignore_nulls in [false, true] {
                 edges.push(f("FIRST_VALUE", vec![col(2)], frame, ignore_nulls));
                 edges.push(f("LAST_VALUE", vec![col(2)], frame, ignore_nulls));
+                for position in [1, 2_500, i64::MAX] {
+                    let args = vec![col(2), int(position)];
+                    edges.push(f("NTH_VALUE", args, frame, ignore_nulls));
+                }
             }
         }
         let partition = vec![
             f("NTILE", vec![int(7)], Range, false),
             f("NTILE", vec![int(50_000)], Range, false),
+            f("PERCENT_RANK", vec![], Range, false),
+            f("CUME_DIST", vec![], Range, false),
             f("SUM", vec![col(3)], Partition, false),
             f("SUM", vec![col(3)], Range, false),
             f("COUNT", vec![], Partition, false),
@@ -2019,6 +2223,10 @@ mod tests {
                 f.ignore_nulls = ignore_nulls;
                 f
             };
+            let position = |v: i64| PlanExpr::Literal {
+                value: ScalarValue::Int64(v),
+                span: None,
+            };
             vec![
                 f("SUM", vec![col(2)], false),
                 f("AVG", vec![col(3)], false),
@@ -2028,6 +2236,8 @@ mod tests {
                 f("MAX", vec![col(3)], false),
                 f("FIRST_VALUE", vec![col(2)], false),
                 f("LAST_VALUE", vec![col(2)], true),
+                f("NTH_VALUE", vec![col(2), position(2)], false),
+                f("NTH_VALUE", vec![col(2), position(40)], true),
             ]
         })
         .collect()
@@ -2087,18 +2297,29 @@ mod tests {
             if end.is_none() || start.is_some_and(|s| s < -1_000) {
                 continue;
             }
-            for functions in functions.chunks(2) {
+            let (spilled, refused): (Vec<_>, Vec<_>) = functions.into_iter().partition(can_spill);
+            let nth_only = refused.iter().all(|f| f.name == "NTH_VALUE");
+            assert!(nth_only && refused.is_empty() == start.is_none());
+            for functions in spilled.chunks(2) {
                 assert_spills_and_matches(functions, &input, &[1_000], 5 << 19).await;
             }
         }
-        let tail = &frame_specs(true, true)[9][..1];
-        let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let error = run(tail, split(&input, &[1_000]), pool.clone())
-            .await
-            .unwrap_err();
-        assert!(arneb_common::error::is_resource_exhausted(&error));
-        assert!(error.to_string().contains("cannot be spilled"), "{error}");
-        assert_eq!(pool.reserved(), 0);
+        // A frame to the end, an NTH_VALUE in a frame whose start moves, and
+        // one at a position that is not the same for every row.
+        let by_row = func("NTH_VALUE", vec![col(2), col(2)], true, true, false);
+        for function in [
+            frame_specs(true, true)[9][0].clone(),
+            frame_specs(true, true)[0][8].clone(),
+            by_row,
+        ] {
+            let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
+            let error = run(&[function], split(&input, &[1_000]), pool.clone())
+                .await
+                .unwrap_err();
+            assert!(arneb_common::error::is_resource_exhausted(&error));
+            assert!(error.to_string().contains("cannot be spilled"), "{error}");
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 
     /// The values of LAG and LEAD, looked up row by row.
@@ -2234,6 +2455,161 @@ mod tests {
             assert_eq!(out.iter().map(RecordBatch::num_rows).sum::<usize>(), 0);
             assert_eq!(pool.reserved(), 0);
         }
+    }
+
+    /// Rows that must be told apart, each once: two equal rows of them would
+    /// make every check below fail.
+    fn distinct_keys() -> Vec<ArrayRef> {
+        use arrow::array::{Int32Array, ListArray, StructArray};
+        use arrow::buffer::{NullBuffer, OffsetBuffer};
+        let text = |values: Vec<Option<&str>>| Arc::new(StringArray::from(values)) as ArrayRef;
+        // [], [NULL], [''], ['a, b'], ['a', 'b'], ['NULL'], NULL
+        let values = text(vec![
+            None,
+            Some(""),
+            Some("a, b"),
+            Some("a"),
+            Some("b"),
+            Some("NULL"),
+        ]);
+        let list: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", arrow::datatypes::DataType::Utf8, true)),
+            OffsetBuffer::from_lengths([0, 1, 1, 1, 2, 1, 0]),
+            values,
+            Some(NullBuffer::from(vec![
+                true, true, true, true, true, true, false,
+            ])),
+        ));
+        // (NULL, 1), ('', 1), ('', NULL), (NULL, NULL), NULL, ('a, n: 1', 2), ('a', 1)
+        let columns = vec![
+            text(vec![
+                None,
+                Some(""),
+                Some(""),
+                None,
+                None,
+                Some("a, n: 1"),
+                Some("a"),
+            ]),
+            Arc::new(Int32Array::from(vec![
+                Some(1),
+                Some(1),
+                None,
+                None,
+                None,
+                Some(2),
+                Some(1),
+            ])) as ArrayRef,
+        ];
+        let fields = arrow::datatypes::Fields::from(vec![
+            Field::new("s", arrow::datatypes::DataType::Utf8, true),
+            Field::new("n", arrow::datatypes::DataType::Int32, true),
+        ]);
+        let row: ArrayRef = Arc::new(StructArray::new(
+            fields,
+            columns,
+            Some(NullBuffer::from(vec![
+                true, true, true, true, false, true, true,
+            ])),
+        ));
+        // Lists of lists: [], [[]], [[NULL]], [[''], []], [[], ['']], NULL
+        let inner = ListArray::new(
+            Arc::new(Field::new("item", arrow::datatypes::DataType::Utf8, true)),
+            OffsetBuffer::from_lengths([0, 1, 1, 0, 0, 1]),
+            text(vec![None, Some(""), Some("")]),
+            None,
+        );
+        let lists: ArrayRef = Arc::new(ListArray::new(
+            Arc::new(Field::new("item", inner.data_type().clone(), true)),
+            OffsetBuffer::from_lengths([0, 1, 1, 2, 2, 0]),
+            Arc::new(inner),
+            Some(NullBuffer::from(vec![true, true, true, true, true, false])),
+        ));
+        vec![
+            list,
+            row,
+            lists,
+            text(vec![None, Some(""), Some("NULL"), Some("a")]),
+            Arc::new(Float64Array::from(vec![
+                None,
+                Some(0.0),
+                Some(f64::NAN),
+                Some(1.5),
+            ])),
+        ]
+    }
+
+    /// A row's partition is told by its values, not by how they print:
+    /// `[]`, `[NULL]` and `['']` print alike.
+    #[test]
+    fn partitions_and_peers_are_told_apart_by_value() {
+        let ids = |keys: &[ArrayRef]| compute_partition_ids(keys, keys[0].len()).unwrap();
+        // Whether a row of `left` and a row of the next batch are peers.
+        let peers = |left: &ArrayRef, a: usize, right: &ArrayRef, b: usize| {
+            let mut previous = Vec::new();
+            key_changes(&[left.slice(a, 1)], 1, &mut previous).unwrap();
+            !key_changes(&[right.slice(b, 1)], 1, &mut previous).unwrap()[0]
+        };
+        for keys in distinct_keys() {
+            let name = keys.data_type().to_string();
+            let rows = keys.len();
+            let expected = ids(std::slice::from_ref(&keys));
+            for a in 0..rows {
+                for b in 0..rows {
+                    assert_eq!(expected[a] == expected[b], a == b, "{name}: rows {a}, {b}");
+                    assert_eq!(peers(&keys, a, &keys, b), a == b, "{name}: peers {a}, {b}");
+                }
+            }
+            // The same values in another batch, cut out of a longer one, and
+            // together with a second key.
+            let twice = arrow::compute::concat(&[&keys, &keys]).unwrap();
+            let again = twice.slice(rows, rows);
+            assert_eq!(ids(std::slice::from_ref(&again)), expected, "{name}");
+            assert_eq!(
+                ids(&[twice.slice(rows + 1, rows - 1)]),
+                expected[1..],
+                "{name}"
+            );
+            for row in 0..rows {
+                assert!(
+                    peers(&keys, row, &again, row),
+                    "{name}: row {row} in another batch"
+                );
+            }
+            let pairs = ids(&[keys.clone(), again]);
+            let distinct: std::collections::HashSet<_> = pairs.iter().collect();
+            assert_eq!(distinct.len(), rows, "{name}: two keys");
+        }
+    }
+
+    /// Neighbours are compared across the chunks a large batch is encoded in,
+    /// and the last row is kept for the next batch.
+    #[test]
+    fn peers_across_chunks_and_batches() {
+        let rows = 2 * COALESCE_TARGET_ROWS + 3;
+        let keys: ArrayRef = Arc::new(Int64Array::from_iter_values(
+            (0..rows as i64).map(|row| (row + 1) / 5),
+        ));
+        let changed = |sizes: &[usize]| {
+            let (mut out, mut previous, mut start, mut i) = (Vec::new(), Vec::new(), 0, 0);
+            while start < rows {
+                let n = sizes[i % sizes.len()].min(rows - start);
+                out.extend(key_changes(&[keys.slice(start, n)], n, &mut previous).unwrap());
+                (start, i) = (start + n, i + 1);
+            }
+            out
+        };
+        let expected: Vec<bool> = (0..rows)
+            .map(|row| row == 0 || (row + 1) % 5 == 0)
+            .collect();
+        assert_eq!(changed(&[rows]), expected);
+        assert_eq!(changed(&[1, 7, 4096]), expected);
+        // Both zeros are one value, and so are all NaNs.
+        let floats: ArrayRef = Arc::new(Float64Array::from(vec![0.0, -0.0, f64::NAN, -f64::NAN]));
+        assert_eq!(
+            key_changes(&[floats], 4, &mut Vec::new()).unwrap(),
+            [true, false, true, false]
+        );
     }
 
     #[test]
@@ -2373,8 +2749,8 @@ mod tests {
         }
     }
 
-    /// The same for LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTILE and frames of
-    /// the whole partition, whose values can come from other batches of the
+    /// The same for LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE, NTILE,
+    /// PERCENT_RANK, CUME_DIST and frames of the whole partition, whose values can come from other batches of the
     /// file.
     #[tokio::test]
     async fn navigation_functions_spill_and_match() {

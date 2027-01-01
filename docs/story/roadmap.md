@@ -18,14 +18,13 @@ the v0.3.x work.
 | Release | Planned |
 |---|---|
 | next | **Publishing the [Python](/guide/python) package** to PyPI. It shipped in 0.3.2; since 0.3.7 each release has wheels to install until then. |
-| later | The rest of the **[database on disk](/guide/embedding#databases-on-disk)**, whose first part shipped in 0.3.6: compaction of many small `INSERT` files. Publishing the [TypeScript client](/guide/http-api#typed-clients) to npm. |
+| later | The rest of the **[database on disk](/guide/embedding#databases-on-disk)**, whose first part shipped in 0.3.6: keeping registered files and other catalog definitions. Publishing the [TypeScript client](/guide/http-api#typed-clients) to npm. |
 
 ## After Phase 3
 
-Candidates for a later phase: more Iceberg writes (partitioned tables,
-`DELETE`, `MERGE`), Delta Lake, AWS Glue, writes to
-PostgreSQL catalogs, task-level retry with exchange spooling, and more
-connectors (SQL Server, BigQuery, Snowflake). The
+Candidates for a later phase: more Iceberg writes (`DELETE`, `MERGE`),
+AWS Glue, writes to PostgreSQL catalogs, task-level retry with exchange
+spooling, and more connectors (BigQuery, Snowflake). The
 [connector tracking issue](https://github.com/formosa-ventures/arneb/issues/629)
 has the proposed order.
 

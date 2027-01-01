@@ -43,9 +43,14 @@ arneb-sql-parser = { path = "../sql-parser" }
 arneb-hive = { path = "../hive" }
 arneb-iceberg = { path = "../iceberg" }
 arneb-delta = { path = "../delta" }
+arneb-hudi = { path = "../hudi" }
 arneb-postgresql = { path = "../postgresql" }
 arneb-mysql = { path = "../mysql" }
+arneb-sqlserver = { path = "../sqlserver" }
 arneb-clickhouse = { path = "../clickhouse" }
+arneb-kafka = { path = "../kafka" }
+arneb-mongodb = { path = "../mongodb" }
+arneb-elasticsearch = { path = "../elasticsearch" }
 arrow = { workspace = true, features = ["prettyprint"] }
 arrow-csv = { workspace = true }
 arrow-json = { workspace = true }

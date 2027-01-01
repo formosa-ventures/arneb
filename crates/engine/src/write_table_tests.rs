@@ -113,6 +113,14 @@ impl TableWriteProvider for Provider {
         }
     }
 
+    fn renew(&self, handle: &WriteHandle) -> Result<WriteHandle, ConnectorError> {
+        self.0.note("renew");
+        Ok(WriteHandle {
+            state: "again".into(),
+            ..handle.clone()
+        })
+    }
+
     async fn writer(
         &self,
         _: &WriteHandle,
@@ -130,8 +138,11 @@ impl TableWriteProvider for Provider {
         outcome.unwrap_or(CommitOutcome::Committed)
     }
 
-    async fn abort(&self, _: &WriteHandle) {
-        self.0.note("abort");
+    async fn abort(&self, handle: &WriteHandle) {
+        self.0.note(match handle.state.as_str() {
+            Some(state) => format!("abort {state}"),
+            None => "abort".into(),
+        });
     }
 }
 
@@ -392,6 +403,154 @@ async fn a_statement_dropped_during_the_commit_still_commits() {
     assert!(!lake.log().iter().any(|e| e.contains("abort")));
 }
 
+/// A cluster whose workers write. The first run loses a worker, once with
+/// files written.
+struct WritingCluster {
+    lake: Arc<Lake>,
+    lost: bool,
+}
+
+/// The rows of one task's plan.
+#[derive(Debug)]
+struct Rows(Vec<RecordBatch>);
+
+#[async_trait]
+impl arneb_execution::ExecutionPlan for Rows {
+    fn schema(&self) -> Vec<ColumnInfo> {
+        columns()
+    }
+
+    async fn execute(
+        &self,
+        _: usize,
+    ) -> Result<arneb_common::stream::SendableRecordBatchStream, arneb_common::error::ExecutionError>
+    {
+        Ok(arneb_common::stream::stream_from_batches(
+            self.0[0].schema(),
+            self.0.clone(),
+        ))
+    }
+
+    fn display_name(&self) -> &str {
+        "Rows"
+    }
+}
+
+/// Runs a task that writes `rows` as told by `write`, which goes there as
+/// JSON.
+async fn task(
+    lake: &Arc<Lake>,
+    write: &RemoteWrite,
+    rows: Vec<RecordBatch>,
+) -> Result<RecordBatch, arneb_common::error::ExecutionError> {
+    use futures::StreamExt;
+    let write = serde_json::to_string(write).unwrap();
+    let write: RemoteWrite = serde_json::from_str(&write).unwrap();
+    assert_eq!(write.catalog(), "lake");
+    let pool = Arc::new(UnboundedMemoryPool::default());
+    let plan = write.over(Arc::new(Rows(rows)), &Factory(Arc::clone(lake)), pool)?;
+    let files = plan.execute(0).await?.next().await.unwrap().unwrap();
+    assert_eq!(files.num_columns(), plan.schema().len());
+    Ok(files)
+}
+
+#[async_trait]
+impl DistributedExecutor for WritingCluster {
+    async fn execute(
+        &self,
+        _: LogicalPlan,
+        _: &ExecutionContext,
+    ) -> Result<Vec<RecordBatch>, ArnebError> {
+        unreachable!()
+    }
+
+    async fn execute_into(
+        &self,
+        _: LogicalPlan,
+        _: &ExecutionContext,
+        sink: &mut dyn BatchSink,
+    ) -> Result<(), ArnebError> {
+        sink.reset();
+        if self.lost {
+            let write = sink.remote_write().unwrap();
+            let files = task(&self.lake, &write, vec![batch(&[1, 2])]).await?;
+            sink.push_files(RemoteWrite::files(&files)?);
+            sink.reset();
+        }
+        let write = sink.remote_write().unwrap();
+        for rows in [vec![batch(&[1, 2]), batch(&[3])], vec![batch(&[4, 5])]] {
+            let files = task(&self.lake, &write, rows).await?;
+            sink.push_files(RemoteWrite::files(&files)?);
+        }
+        Ok(())
+    }
+
+    fn has_workers(&self) -> bool {
+        true
+    }
+}
+
+#[tokio::test]
+async fn files_of_workers_are_committed_once() {
+    let lake = Arc::new(Lake::default());
+    let cluster = |lost| WritingCluster {
+        lake: Arc::clone(&lake),
+        lost,
+    };
+    let written = run(&lake, INSERT, Some(&cluster(false))).await;
+    assert_eq!(written, Ok(Some(5)));
+    let log = lake.log();
+    assert_eq!(log[0], "begin lake.s.t 0");
+    assert_eq!(log.iter().filter(|e| *e == "writer").count(), 2);
+    assert_eq!(log.last().unwrap(), "commit 2 files");
+
+    // Run again, only the files of the last run count, and the others go.
+    lake.log.lock().unwrap().clear();
+    let written = run(&lake, INSERT, Some(&cluster(true))).await;
+    assert_eq!(written, Ok(Some(5)));
+    lake.seen("abort").await;
+    let log = lake.log();
+    assert!(log.contains(&"renew".into()));
+    assert_eq!(log[log.len() - 2..], ["commit 2 files", "abort"]);
+}
+
+#[tokio::test]
+async fn a_worker_that_cannot_write_fails_the_statement() {
+    let lake = Arc::new(Lake {
+        writes_left: Some(AtomicUsize::new(1)),
+        ..Default::default()
+    });
+    let cluster = WritingCluster {
+        lake: Arc::clone(&lake),
+        lost: false,
+    };
+    let e = run(&lake, INSERT, Some(&cluster)).await.unwrap_err();
+    assert!(e.contains("the disk is full"), "{e}");
+    lake.seen("abort").await;
+    lake.seen("writer abort").await;
+    assert!(!lake.log().iter().any(|e| e.contains("commit")));
+
+    let write = RemoteWrite::new(WriteHandle {
+        query_id: arneb_common::identifiers::QueryId::new(),
+        table: TableReference {
+            catalog: Some("lake".into()),
+            schema: Some("s".into()),
+            table: "t".into(),
+        },
+        schema: columns(),
+        state: Default::default(),
+    });
+    let off = Arc::new(Lake {
+        off: true,
+        ..Default::default()
+    });
+    let e = task(&off, &write, vec![]).await.unwrap_err().to_string();
+    assert!(e.contains("takes no writes on this worker"), "{e}");
+    // An older worker sends the rows themselves.
+    let e = RemoteWrite::files(&batch(&[1])).unwrap_err().to_string();
+    assert!(e.contains("did not describe the files"), "{e}");
+}
+
 /// A cluster that delivers a batch, loses it, and then does as told.
 struct Cluster {
     then: Then,
@@ -521,10 +680,7 @@ async fn other_statements_are_refused() {
         "CREATE VIEW lake.s.v AS SELECT 1 AS n",
     ] {
         let e = run(&lake, sql, None).await.unwrap_err();
-        assert!(
-            e.contains("takes only INSERT, CREATE TABLE [AS] and DROP TABLE"),
-            "{sql}: {e}"
-        );
+        assert!(e.contains("takes only INSERT, and unless"), "{sql}: {e}");
     }
     assert_eq!(lake.log(), [""; 0]);
 }

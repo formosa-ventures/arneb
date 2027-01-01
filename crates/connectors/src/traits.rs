@@ -128,6 +128,16 @@ pub trait ConnectorFactory: Send + Sync + Debug {
     /// Returns the connector type name (e.g., "memory", "file").
     fn name(&self) -> &str;
 
+    /// Return only the scan properties changed by static pruning, or
+    /// `None` to keep the original properties. The engine retains the row
+    /// filters and skips this hook when scans share a registration key.
+    fn prune_scan(
+        &self,
+        _scan: &arneb_planner::pushdown::ScanPath<'_>,
+    ) -> Option<HashMap<String, String>> {
+        None
+    }
+
     /// Creates a data source for the given table.
     ///
     /// `properties` contains connector-specific metadata from the catalog

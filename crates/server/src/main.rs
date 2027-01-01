@@ -98,6 +98,7 @@ pub mod memory_probe;
 pub mod memory_profile;
 mod oauth;
 mod plan_json;
+mod shared_stages;
 mod sql;
 pub mod task_manager;
 mod web;
@@ -848,10 +849,11 @@ async fn run(
         "default catalog and schema (the first [[catalogs]] entry if served, else the \
          first served catalog by name, else file or memory)"
     );
-    // Read (and log on `arneb::config`) the I/O runtime switches now, next
+    // Read (and log on `arneb::config`) these switches now, next
     // to the other effective values, rather than at the first connection.
     let _ = arneb_rpc::flight_io_threads();
     let _ = arneb_connectors::storage::storage_io_threads();
+    let _ = arneb_planner::default_max_recursion_depth();
     // 5.1. Files read directly in SQL. Every node registers the connector
     // that reads them, so workers can scan what the coordinator planned;
     // only a coordinator or standalone node with `[files] enabled` lets
@@ -859,14 +861,18 @@ async fn run(
     let files_storage = Arc::new(StorageRegistry::with_config(
         config.storage.to_cloud_config(),
     ));
+    let delta_tables = Arc::new(arneb_delta::DeltaTables::new(files_storage.clone()));
     let files_enabled = config.files.enabled && !matches!(role, ServerRole::Worker);
     let mut catalog_manager = CatalogManager::new(default_catalog, default_schema);
     if files_enabled {
         catalog_manager = catalog_manager
             .with_file_resolver(
-                Arc::new(arneb_connectors::files::FilesResolver::new(Arc::clone(
-                    &files_storage,
-                ))),
+                Arc::new(arneb_delta::DeltaFilesResolver::new(
+                    Arc::new(arneb_connectors::files::FilesResolver::new(Arc::clone(
+                        &files_storage,
+                    ))),
+                    delta_tables.clone(),
+                )),
                 config.files.users.clone(),
             )
             .with_file_writes(config.files.writes);
@@ -895,6 +901,10 @@ async fn run(
             files_storage,
         )),
     );
+    connector_registry.register(
+        arneb_delta::DELTA_CATALOG,
+        Arc::new(arneb_delta::DeltaConnectorFactory::new(delta_tables)),
+    );
 
     // 6. Register file tables from config
     let global_cloud_config = config.storage.to_cloud_config();
@@ -910,8 +920,8 @@ async fn run(
                         .register_table(&table.name, &table.path, format, schema)
                         .await
                 }
-                TableFormat::Delta => {
-                    register_delta_table(&file_factory, &file_storage_registry, table)
+                TableFormat::Delta | TableFormat::Hudi => {
+                    register_format_table(&file_factory, &file_storage_registry, table, format)
                 }
             };
             if let Err(e) = registered {
@@ -2686,6 +2696,8 @@ enum TableFormat {
     File(FileFormat),
     /// A Delta Lake table's directory.
     Delta,
+    /// An Apache Hudi table's directory.
+    Hudi,
 }
 
 /// A `[[tables]]` entry, its format and, for CSV, its columns.
@@ -2695,22 +2707,27 @@ type FileTable<'a> = (
     Option<Vec<arneb_common::types::ColumnInfo>>,
 );
 
-/// Registers a Delta table by its path alone. Every query reads its log
-/// anew, so one that is not there yet, or that cannot be read now, is
+/// Registers a Delta or Hudi table by its path alone. Every query reads its
+/// log anew, so one that is not there yet, or that cannot be read now, is
 /// registered too, and a query on it says why.
-fn register_delta_table(
+fn register_format_table(
     factory: &FileConnectorFactory,
     storage: &Arc<StorageRegistry>,
     table: &config::TableConfig,
+    format: TableFormat,
 ) -> Result<(), arneb_common::error::ConnectorError> {
-    let delta = arneb_delta::DeltaTable::new(storage.clone(), &table.path)?;
-    factory.register_format_table(&table.name, Arc::new(delta));
+    let storage = storage.clone();
+    let format_table: Arc<dyn arneb_connectors::file::FormatTable> = match format {
+        TableFormat::Hudi => Arc::new(arneb_hudi::HudiTable::new(storage, &table.path)?),
+        _ => Arc::new(arneb_delta::DeltaTable::new(storage, &table.path)?),
+    };
+    factory.register_format_table(&table.name, format_table);
     Ok(())
 }
 
 /// Each `[[tables]]` entry with its format and, for CSV, its schema. An
-/// unsupported format, a CSV table without a schema, a Delta table with one
-/// or a bad column type refuses the start; checked before the state store is written.
+/// unsupported format, a CSV table without a schema, a Delta or Hudi
+/// table with one or a bad column type refuses the start; checked before the state store is written.
 fn parse_file_tables(tables: &[config::TableConfig]) -> Result<Vec<FileTable<'_>>> {
     tables
         .iter()
@@ -2719,6 +2736,7 @@ fn parse_file_tables(tables: &[config::TableConfig]) -> Result<Vec<FileTable<'_>
                 "csv" => TableFormat::File(FileFormat::Csv),
                 "parquet" => TableFormat::File(FileFormat::Parquet),
                 "delta" => TableFormat::Delta,
+                "hudi" => TableFormat::Hudi,
                 other => bail!(
                     "unsupported table format '{}' for table '{}'",
                     other,
@@ -2749,10 +2767,10 @@ fn parse_file_tables(tables: &[config::TableConfig]) -> Result<Vec<FileTable<'_>
                     Some(columns?)
                 }
                 TableFormat::File(FileFormat::Parquet) => None,
-                TableFormat::Delta => {
+                TableFormat::Delta | TableFormat::Hudi => {
                     if table.schema.is_some() {
                         bail!(
-                            "Delta table '{}' takes no schema: its log has one",
+                            "{format:?} table '{}' takes no schema: its log has one",
                             table.name
                         );
                     }
@@ -3177,11 +3195,13 @@ mod tests {
             "[[tables]]\nname = \"a\"\npath = \"/a.parquet\"\nformat = \"parquet\"\n\
              [[tables]]\nname = \"b\"\npath = \"/b.csv\"\nformat = \"csv\"\n\
              schema = [{name = \"x\", type = \"int64\"}]\n\
-             [[tables]]\nname = \"d\"\npath = \"/d\"\nformat = \"delta\"",
+             [[tables]]\nname = \"d\"\npath = \"/d\"\nformat = \"delta\"\n\
+             [[tables]]\nname = \"h\"\npath = \"/h\"\nformat = \"hudi\"",
         );
         let parsed = parse_file_tables(&ok).unwrap();
-        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[2].1, TableFormat::Delta);
+        assert_eq!(parsed[3].1, TableFormat::Hudi);
         assert!(parsed[0].2.is_none() && parsed[1].2.as_ref().unwrap().len() == 1);
         for (bad, says) in [
             (
@@ -3195,7 +3215,12 @@ mod tests {
             (
                 "[[tables]]\nname = \"d\"\npath = \"/d\"\nformat = \"delta\"\n\
                  schema = [{name = \"x\", type = \"int64\"}]",
-                "takes no schema",
+                "Delta table 'd' takes no schema",
+            ),
+            (
+                "[[tables]]\nname = \"h\"\npath = \"/h\"\nformat = \"hudi\"\n\
+                 schema = [{name = \"x\", type = \"int64\"}]",
+                "Hudi table 'h' takes no schema",
             ),
             (
                 "[[tables]]\nname = \"b\"\npath = \"/b\"\nformat = \"csv\"\n\

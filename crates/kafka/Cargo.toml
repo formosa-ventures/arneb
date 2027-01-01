@@ -1,0 +1,48 @@
+[package]
+name = "arneb-kafka"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arneb-common = { path = "../common" }
+arneb-catalog = { path = "../catalog" }
+arneb-connectors = { path = "../connectors" }
+arneb-execution = { path = "../execution" }
+arneb-planner = { path = "../planner" }
+# Only its TLS settings: Kafka is not a SQL database.
+arneb-rdbms = { path = "../rdbms" }
+arneb-sql-parser = { path = "../sql-parser" }
+arrow.workspace = true
+async-stream = "0.3"
+async-trait.workspace = true
+# PBKDF2 and HMAC for SCRAM.
+aws-lc-rs = "1"
+base64 = "0.23"
+bytes.workspace = true
+futures.workspace = true
+# The encoding of Kafka's messages and record batches; the client is ours.
+kafka-protocol = "0.19"
+# Compiles the Protobuf schemas of the registry, and decodes with them.
+prost-reflect = { version = "0.16", default-features = false }
+protox = { version = "0.10", default-features = false }
+# For the schema registry.
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+# Writes Protobuf messages for the tests.
+prost = "0.14"
+# A schema registry that fails in the ways a test asks for.
+axum.workspace = true
+# Writes the messages that the tests decode with our own reader.
+apache-avro = { version = "0.23", default-features = false }
+arneb-engine = { path = "../engine" }
+tokio = { workspace = true, features = ["rt", "macros"] }
+tracing-subscriber.workspace = true

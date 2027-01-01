@@ -172,6 +172,85 @@ impl DataType {
     }
 }
 
+impl DataType {
+    /// The SQL name of the type, as Trino's `typeof` gives it: `bigint`,
+    /// `decimal(12,2)`, `row("a" integer)`.
+    pub fn sql_name(&self) -> String {
+        let precision = |unit: &TimeUnit| match unit {
+            TimeUnit::Second => 0,
+            TimeUnit::Millisecond => 3,
+            TimeUnit::Microsecond => 6,
+            TimeUnit::Nanosecond => 9,
+        };
+        match self {
+            DataType::Null => "unknown".into(),
+            DataType::Boolean => "boolean".into(),
+            DataType::Int8 => "tinyint".into(),
+            DataType::Int16 => "smallint".into(),
+            DataType::Int32 => "integer".into(),
+            DataType::Int64 => "bigint".into(),
+            DataType::Float32 => "real".into(),
+            DataType::Float64 => "double".into(),
+            DataType::Decimal128 { precision, scale }
+            | DataType::Decimal64 { precision, scale } => {
+                format!("decimal({precision},{scale})")
+            }
+            DataType::Utf8 | DataType::LargeUtf8 => "varchar".into(),
+            DataType::Varchar(length) => format!("varchar({length})"),
+            DataType::Char(length) => format!("char({length})"),
+            DataType::Json => "json".into(),
+            DataType::Binary => "varbinary".into(),
+            DataType::Date32 => "date".into(),
+            DataType::Timestamp { unit, timezone } => {
+                let zone = timezone.as_ref().map_or("", |_| " with time zone");
+                format!("timestamp({}){zone}", precision(unit))
+            }
+            DataType::List(element) => format!("array({})", element.sql_name()),
+            DataType::Map(key, value) => {
+                format!("map({}, {})", key.sql_name(), value.sql_name())
+            }
+            DataType::Struct(fields) => {
+                let fields: Vec<String> = fields
+                    .iter()
+                    .map(|(name, t)| format!("\"{}\" {}", name.replace('"', "\"\""), t.sql_name()))
+                    .collect();
+                format!("row({})", fields.join(", "))
+            }
+        }
+    }
+
+    /// Whether this is a map, or an array or struct with a map in it.
+    pub fn contains_map(&self) -> bool {
+        match self {
+            DataType::Map(..) => true,
+            DataType::List(element) => element.contains_map(),
+            DataType::Struct(fields) => fields.iter().any(|(_, t)| t.contains_map()),
+            _ => false,
+        }
+    }
+}
+
+/// The position of the struct field that `name` means among `fields`: the one
+/// spelled like it, else the only one that is equal ignoring case. `None` if
+/// there is none, or several and none is spelled like it.
+pub fn struct_field_position<'a>(
+    fields: impl Iterator<Item = &'a str>,
+    name: &str,
+) -> Option<usize> {
+    let mut any_case = None;
+    let mut several = false;
+    for (position, field) in fields.enumerate() {
+        if field == name {
+            return Some(position);
+        }
+        if field.eq_ignore_ascii_case(name) {
+            several |= any_case.is_some();
+            any_case = Some(position);
+        }
+    }
+    any_case.filter(|_| !several)
+}
+
 impl fmt::Display for DataType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -540,7 +619,11 @@ impl fmt::Display for ScalarValue {
             ScalarValue::Float32(v) => write!(f, "{v}"),
             ScalarValue::Float64(v) => write!(f, "{v}"),
             ScalarValue::Utf8(v) => write!(f, "'{v}'"),
-            ScalarValue::Binary(v) => write!(f, "<binary({} bytes)>", v.len()),
+            ScalarValue::Binary(v) => {
+                write!(f, "X'")?;
+                v.iter().try_for_each(|byte| write!(f, "{byte:02x}"))?;
+                write!(f, "'")
+            }
             ScalarValue::Decimal128 {
                 value,
                 precision,

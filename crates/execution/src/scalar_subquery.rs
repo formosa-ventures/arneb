@@ -7,7 +7,7 @@ use arneb_common::error::ExecutionError;
 use arneb_common::stream::{collect_stream, stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, ScalarValue};
 use arneb_planner::{LogicalPlan, PlanExpr};
-use arrow::array::{Array, AsArray, RecordBatch};
+use arrow::array::{Array, RecordBatch};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
 use async_trait::async_trait;
 
@@ -30,11 +30,6 @@ pub fn scalar_subquery_value(batches: &[RecordBatch]) -> Result<ScalarValue, Exe
     match col.data_type() {
         // The untyped NULL of `(SELECT NULL)`: its array has no null buffer.
         ArrowDataType::Null => Ok(ScalarValue::Null),
-        // Not in `extract_scalar`, which DISTINCT and ARRAY_AGG share: they
-        // reject VARBINARY.
-        ArrowDataType::Binary if col.is_valid(0) => Ok(ScalarValue::Binary(
-            col.as_binary::<i32>().value(0).to_vec(),
-        )),
         _ => extract_scalar(col, 0),
     }
 }

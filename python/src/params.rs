@@ -5,7 +5,7 @@
 use arneb::Value;
 use pyo3::prelude::*;
 use pyo3::sync::PyOnceLock;
-use pyo3::types::{PyBool, PyDict, PyFloat, PyInt, PyString, PyType};
+use pyo3::types::{PyBool, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyString, PyType};
 
 use crate::errors;
 
@@ -137,6 +137,9 @@ fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
     if obj.is_instance_of::<PyString>() {
         return Ok(Value::Text(obj.extract()?));
     }
+    if obj.is_instance_of::<PyBytes>() || obj.is_instance_of::<PyByteArray>() {
+        return Ok(Value::Bytes(obj.extract()?));
+    }
     // datetime before date: a datetime is a date.
     if obj.is_instance(class(py, &DATETIME, "datetime", "datetime")?)? {
         if !obj.call_method0("utcoffset")?.is_none() {
@@ -167,7 +170,7 @@ fn to_value(obj: &Bound<'_, PyAny>) -> PyResult<Value> {
         return Ok(Value::Decimal(digits));
     }
     Err(errors::not_supported(format!(
-        "cannot bind a parameter of type {}: use None, bool, int, float, str, \
+        "cannot bind a parameter of type {}: use None, bool, int, float, str, bytes, \
          decimal.Decimal, datetime.date or datetime.datetime",
         obj.get_type().name()?
     )))

@@ -762,6 +762,38 @@ mod tests {
     }
 
     #[test]
+    fn exchanges_under_a_join_of_any_type_send_only_the_columns_read() {
+        // `SELECT a.c1, b.c2 FROM a <type> JOIN b ON a.c0 = b.c0`.
+        for join_type in [
+            arneb_sql_parser::ast::JoinType::Inner,
+            arneb_sql_parser::ast::JoinType::Left,
+            arneb_sql_parser::ast::JoinType::Right,
+            arneb_sql_parser::ast::JoinType::Full,
+        ] {
+            let root = LogicalPlan::Projection {
+                input: Box::new(LogicalPlan::Join {
+                    left: Box::new(exchange(1)),
+                    right: Box::new(exchange(2)),
+                    join_type,
+                    condition: arneb_planner::JoinCondition::On(PlanExpr::BinaryOp {
+                        left: Box::new(column(0, "c0")),
+                        op: arneb_sql_parser::ast::BinaryOp::Eq,
+                        right: Box::new(column(4, "c0")),
+                        span: None,
+                    }),
+                    dynamic_filter_ids: vec![],
+                }),
+                exprs: vec![column(1, "c1"), column(6, "c2")],
+                schema: cols(&["c1", "c2"]),
+            };
+            let parent = pruned_parent(root, &[1, 2]);
+            assert_eq!(child_columns(&parent, 1), ["c0", "c1"], "{join_type:?}");
+            assert_eq!(child_columns(&parent, 2), ["c0", "c2"], "{join_type:?}");
+            assert_eq!(names_of(&parent.root), ["c1", "c2"], "{join_type:?}");
+        }
+    }
+
+    #[test]
     fn an_aggregate_under_a_window_asks_its_child_for_only_what_it_reads() {
         // TPC-DS q44's shape: the window's fragment aggregates what a scan
         // fragment sends, and reads one of its four columns.

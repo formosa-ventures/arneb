@@ -9,12 +9,17 @@ Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
   3. Arneb, Trino and Spark take turns writing one table;
   4. a proxy in front of the catalog loses answers, and the server is killed
      while it writes, before its commit and after it. Trino then checks that
-     the table has all rows of a statement or none, and never twice.
+     the table has all rows of a statement or none, and never twice;
+  5. the two workers of a cluster write, and one of them is killed;
+  6. Arneb and Trino read the same rows of earlier snapshots;
+  7. Arneb and Trino write tables of a Hive Metastore at the same time, with
+     and without its locks, also when its answers get lost.
 
 Needs psql, and these services:
 
   docker compose up -d --wait s3 && docker compose run --rm s3-init
-  docker compose up -d --no-deps iceberg-rest iceberg-spark trino trino-worker-1
+  docker compose up -d --no-deps iceberg-rest iceberg-spark trino trino-worker-1 \
+    hive-metastore
   cargo build --bin arneb && scripts/iceberg-write-smoke.py
 
 Environment:
@@ -22,6 +27,8 @@ Environment:
   TRINO_CMD   the Trino CLI (default: docker compose exec -T trino trino)
   SPARK_CMD   spark-sql (default: docker compose exec -T iceberg-spark ...)
   REST_URL    the catalog (default http://127.0.0.1:8181)
+  HMS         host:port of the Hive Metastore (default 127.0.0.1:9083);
+              empty: leave out the part that needs it
   S3_URL      the object store (default http://127.0.0.1:9000)
   CATALOG_SETTINGS  more lines for Arneb's [[catalogs]] entry, such as the
               warehouse and the credential
@@ -30,6 +37,7 @@ Environment:
 
 import concurrent.futures
 import http.server
+import json
 import os
 import re
 import shlex
@@ -49,6 +57,7 @@ SPARK = shlex.split(
     ENV("SPARK_CMD", "docker compose exec -T iceberg-spark /opt/spark/bin/spark-sql")
 )
 REST = ENV("REST_URL", "http://127.0.0.1:8181").rstrip("/")
+HMS = ENV("HMS", "127.0.0.1:9083")
 S3 = ENV("S3_URL", "http://127.0.0.1:9000")
 CATALOG = ENV("TRINO_CATALOG", "iceberg_rest")
 SETTINGS = ENV("CATALOG_SETTINGS", "")
@@ -127,6 +136,47 @@ class Proxy(http.server.BaseHTTPRequestHandler):
         cls.fault = fault
 
 
+class Metastore:
+    """Passes connections on to the Hive Metastore, but cuts one that alters a
+    table as `fault` says."""
+
+    fault = None
+
+    def __init__(self):
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.address = f"127.0.0.1:{self.server.getsockname()[1]}"
+        threading.Thread(target=self.accept, daemon=True).start()
+
+    def accept(self):
+        host, port = HMS.rsplit(":", 1)
+        while True:
+            client, _ = self.server.accept()
+            server = socket.create_connection((host, int(port)))
+            cut = threading.Event()
+            for ends in ((client, server, True), (server, client, False)):
+                threading.Thread(target=self.copy, args=(*ends, cut), daemon=True).start()
+
+    def copy(self, source, target, requests, cut):
+        try:
+            while data := source.recv(1 << 16):
+                if requests and self.fault and b"alter_table" in data:
+                    fault, self.fault = self.fault, None
+                    if fault == "lose":
+                        break
+                    cut.set()
+                # The answer to it.
+                elif not requests and cut.is_set():
+                    break
+                target.sendall(data)
+        except OSError:
+            pass
+        for end in (source, target):
+            try:
+                end.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+
 def free_port():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
@@ -134,6 +184,9 @@ def free_port():
 
 
 class Arneb:
+    options = ["serve", "--no-trino"]
+    catalog_type = 'type = "iceberg"\nuri'
+
     def __init__(self, directory, catalog_url):
         self.directory = directory
         self.port = free_port()
@@ -141,46 +194,48 @@ class Arneb:
         catalog = f"""
 [[catalogs]]
 name = "%s"
-type = "iceberg"
-uri = "{catalog_url}"
+{self.catalog_type} = "{catalog_url}"
 writes_enabled = %s
 {SETTINGS}
 """
-        with open(self.config, "w") as f:
-            f.write(
-                f"""bind_address = "127.0.0.1"
-port = {self.port}
+        self.rpc_port = free_port()
+        storage = f"""
 [storage.s3]
 region = "us-east-1"
 endpoint = "{S3}"
 allow_http = true
 access_key_id = "s3admin"
 secret_access_key = "s3adminsecret"
-[cluster]
-rpc_port = {free_port()}
 """
+        self.settings = f'bind_address = "127.0.0.1"\n{storage}'
+        with open(self.config, "w") as f:
+            f.write(
+                f"port = {self.port}\n{self.settings}[cluster]\nrpc_port = {self.rpc_port}\n"
                 + catalog % ("lake", "true")
                 + catalog % ("readonly", "false")
             )
         self.start()
 
     def start(self):
-        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
-        env["RUST_LOG"] = "warn,arneb_engine=info"
-        self.log = open(os.path.join(self.directory, "arneb.log"), "a")
-        self.process = subprocess.Popen(
-            [ARNEB, "serve", "--config", self.config, "--no-trino"],
-            cwd=self.directory,
-            env=env,
-            stdout=self.log,
-            stderr=self.log,
-        )
+        self.process = self.run(*self.options, "--config", self.config)
         for _ in range(120):
             if self.psql("SELECT 1").returncode == 0:
                 return
             assert self.process.poll() is None, "arneb has stopped"
             time.sleep(0.5)
         raise AssertionError("arneb does not start")
+
+    def run(self, *arguments):
+        env = {k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}
+        env["RUST_LOG"] = "warn,arneb_engine=info"
+        # The nodes of a cluster refuse each other without one once a
+        # catalog has a password.
+        env["ARNEB_CLUSTER_SECRET"] = "only-for-the-nodes-of-this-smoke-test"
+        env["ARNEB_RETRY_POLICY"] = getattr(self, "retry", "none")
+        log = open(os.path.join(self.directory, "arneb.log"), "a")
+        return subprocess.Popen(
+            [ARNEB, *arguments], cwd=self.directory, env=env, stdout=log, stderr=log
+        )
 
     def kill(self):
         self.process.send_signal(signal.SIGKILL)
@@ -209,19 +264,67 @@ rpc_port = {free_port()}
         assert done.returncode != 0 and reason in done.stderr, f"{sql}: {done}"
 
 
+class OnHive(Arneb):
+    catalog_type = 'type = "hive"\nmetastore_uri'
+
+
+class Cluster(Arneb):
+    """A coordinator and two workers, which get the catalogs from it."""
+
+    options = [*Arneb.options, "--role", "coordinator"]
+    workers = ()
+    retry = "none"
+
+    def start(self):
+        super().start()
+        self.workers = [self.start_worker(n) for n in (1, 2)]
+        self.wait_for_workers(2)
+
+    def start_worker(self, n):
+        config = os.path.join(self.directory, f"worker-{n}.toml")
+        with open(config, "w") as f:
+            f.write(
+                f"""{self.settings}[cluster]
+rpc_port = {free_port()}
+coordinator_address = "127.0.0.1:{self.rpc_port}"
+worker_id = "worker-{n}"
+"""
+            )
+        return self.run("worker", "--config", config)
+
+    def wait_for_workers(self, n):
+        url = f"http://127.0.0.1:{self.port + 1000}/api/v1/cluster/workers"
+        for _ in range(120):
+            with OPENER.open(url, timeout=10) as answer:
+                workers = json.load(answer)
+            if len([w for w in workers if w["alive"] and w["state"] == "active"]) == n:
+                return
+            time.sleep(0.5)
+        raise AssertionError(f"not {n} workers: {workers}")
+
+    def kill(self):
+        for process in (*self.workers, self.process):
+            process.kill()
+            process.wait()
+
+
 def run(command):
     done = subprocess.run(command, capture_output=True, text=True)
     assert done.returncode == 0, f"{command}: {done.stdout}{done.stderr}"
     return done.stdout
 
 
-def trino(sql):
-    out = run([*TRINO, "--catalog", CATALOG, "--schema", "smoke", "--execute", sql])
+def trino(sql, catalog=CATALOG):
+    out = run([*TRINO, "--catalog", catalog, "--schema", "smoke", "--execute", sql])
     return [line.strip().strip('"') for line in out.splitlines() if line.strip()]
 
 
+ONE_SPARK = threading.Lock()  # Its embedded metastore takes one process.
+
+
 def spark(*statements):
-    out = run([*SPARK, "-e", "USE lake.smoke; " + "; ".join(statements)])
+    with ONE_SPARK:
+        out = run([*SPARK, "-e", "USE lake.smoke; " + "; ".join(statements)])
     return [line.strip() for line in out.splitlines() if line.strip()]
 
 
@@ -414,6 +517,74 @@ def partitioning(arneb):
     arneb.refuses(many, "ORDER BY")
 
 
+def on_workers(arneb):
+    """The workers write, each its part of the rows."""
+    trino("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS copied; DROP TABLE IF EXISTS joined; "
+          "DROP TABLE IF EXISTS copied_parts; DROP TABLE IF EXISTS twice; DROP TABLE IF EXISTS strict; "
+          "CREATE TABLE facts WITH (partitioning = ARRAY['part']) AS "
+          "SELECT a * 1000 + b AS n, mod(b, 8) AS part, CAST(a AS varchar) AS s "
+          "FROM UNNEST(sequence(0, 999)) x(a) CROSS JOIN UNNEST(sequence(0, 999)) y(b); "
+          "CREATE TABLE copied (n bigint, part bigint, s varchar); "
+          "CREATE TABLE strict (n integer NOT NULL); "
+          "CREATE TABLE copied_parts (n bigint, part bigint, s varchar) "
+          "WITH (partitioning = ARRAY['part', 'bucket(s, 3)'])")
+    facts = "SELECT count(*), count(DISTINCT n), sum(n) FROM "
+    everything = ['1000000","1000000","499999500000']
+
+    def files(table):
+        return int(trino(f'SELECT count(*) FROM "{table}$files"')[0])
+
+    arneb.sql("INSERT INTO lake.smoke.copied SELECT * FROM lake.smoke.facts")
+    check("workers copy a table", trino(facts + "copied"), everything)
+    assert files("copied") >= 2, "one node has written all rows"
+    arneb.sql("INSERT INTO lake.smoke.copied_parts SELECT * FROM lake.smoke.facts")
+    check("into partitions", trino(facts + "copied_parts"), everything)
+    check("each with its rows", trino("SELECT count(*) FROM copied_parts WHERE part = 3"), ["125000"])
+    arneb.sql(
+        "CREATE TABLE lake.smoke.joined AS SELECT a.s, count(*) AS n, sum(b.n) AS total "
+        "FROM lake.smoke.facts a JOIN lake.smoke.copied b ON a.n = b.n GROUP BY a.s "
+        "UNION ALL SELECT s, 0, n FROM lake.smoke.facts WHERE n < 10"
+    )
+    check("a join, an aggregate and a union", trino("SELECT count(*), sum(n), sum(total) FROM joined"),
+          ['1010","1000000","499999500045'])
+    # Two stages with the same plan. Each has to write files of its own.
+    arneb.sql("CREATE TABLE lake.smoke.twice AS SELECT * FROM lake.smoke.facts UNION ALL SELECT * FROM lake.smoke.facts")
+    check("the same rows twice", trino(facts + "twice"), ['2000000","1000000","999999000000'])
+    check("in different files", trino('SELECT count(*) - count(DISTINCT file_path) FROM "twice$files"'), ["0"])
+    arneb.sql("INSERT INTO lake.smoke.copied SELECT * FROM lake.smoke.facts ORDER BY n DESC LIMIT 5")
+    check("a limit stays one", trino("SELECT count(*) FROM copied"), ["1000005"])
+    check("Spark reads them", spark("SELECT count(*) FROM copied"), ["1000005"])
+
+    arneb.refuses("INSERT INTO lake.smoke.strict SELECT nullif(n, 999999) FROM lake.smoke.facts", "not-null")
+    arneb.refuses("INSERT INTO lake.smoke.strict SELECT 1 / (n - 5) FROM lake.smoke.facts", "zero")
+    check("a failure on a worker writes nothing", trino("SELECT count(*) FROM strict"), ["0"])
+
+    def lose_a_worker(times):
+        """Kills one during an INSERT of `times` million rows."""
+        insert = arneb.begin(
+            "INSERT INTO lake.smoke.copied SELECT a.* FROM lake.smoke.facts a, "
+            f"lake.smoke.facts b WHERE b.n < {times}"
+        )
+        time.sleep(3)
+        assert insert.poll() is None, "too fast to kill a worker"
+        arneb.workers[0].kill()
+        arneb.workers[0].wait()
+        return insert.wait(300)
+
+    before = trino("SELECT count(*) FROM copied")
+    assert lose_a_worker(40) != 0
+    check("a lost worker: nothing is written", trino("SELECT count(*) FROM copied"), before)
+    arneb.wait_for_workers(1)
+    arneb.sql("INSERT INTO lake.smoke.copied SELECT * FROM lake.smoke.facts WHERE n < 10")
+    check("the other one goes on", trino("SELECT count(*) FROM copied"), ["1000015"])
+
+    arneb.kill()
+    arneb.retry = "query"
+    arneb.start()
+    assert lose_a_worker(10) == 0
+    check("run again: every row once", trino("SELECT count(*) FROM copied"), ["11000015"])
+
+
 def taking_turns(arneb):
     spark(
         "DROP TABLE IF EXISTS turns",
@@ -434,6 +605,50 @@ def taking_turns(arneb):
     spark(NO_VECTORS, "CALL lake.system.rewrite_data_files(table => 'smoke.turns', options => map('min-input-files', '1'))")
     trino("ALTER TABLE turns EXECUTE optimize")
     check("the table can be compacted", trino(rows), ['8","4","22'])
+
+
+def time_travel(arneb):
+    trino(
+        "DROP TABLE IF EXISTS travel; CREATE TABLE travel (id bigint, name varchar);"
+        "INSERT INTO travel VALUES (1, 'a'), (2, 'b'), (3, 'c');"
+        "ALTER TABLE travel RENAME COLUMN name TO label;"
+        "ALTER TABLE travel ADD COLUMN extra integer;"
+        "INSERT INTO travel VALUES (4, 'd', 40);"
+        "DELETE FROM travel WHERE id = 2"
+    )
+    versions = 'FROM "travel$snapshots" ORDER BY committed_at'
+    created, first, second, deleted = trino(f"SELECT snapshot_id {versions}")
+    times = trino(f"SELECT cast(committed_at AT TIME ZONE 'UTC' AS timestamp(3)) {versions}")
+    rows = (
+        "SELECT count(*), coalesce(max(id), 0), coalesce(cast(max({}) AS varchar), '-') "
+        "FROM {}travel FOR {} AS OF {}"
+    )
+    for what, column, clause, value in [
+        ("an empty snapshot", "name", "VERSION", created),
+        ("a snapshot with the old columns", "name", "VERSION", first),
+        ("a snapshot before a DELETE", "label", "VERSION", second),
+        ("the state at a time", "name", "TIMESTAMP", f"TIMESTAMP '{times[1]}'"),
+        ("the main branch", "extra", "VERSION", "'main'"),
+    ]:
+        theirs = trino(rows.format(column, "", clause, value))
+        ours = arneb.sql(rows.format(column, "lake.smoke.", clause, value))
+        check(f"time travel to {what}", ours.split("|"), theirs[0].split('","'))
+    gone = arneb.sql(
+        f"SELECT old.id, old.label FROM lake.smoke.travel FOR VERSION AS OF {second} AS old "
+        "LEFT JOIN lake.smoke.travel AS now ON now.id = old.id WHERE now.id IS NULL"
+    )
+    check("two versions in one query", gone, "2|b")
+    arneb.refuses("SELECT * FROM lake.smoke.travel FOR VERSION AS OF 1", "no such snapshot")
+    for table, columns in [
+        ("snapshots", "snapshot_id, coalesce(parent_id, 0), operation, manifest_list, "
+            "summary['total-records']"),
+        ("history", "snapshot_id, coalesce(parent_id, 0)"),
+        ("refs", "name, type, snapshot_id"),
+    ]:
+        rows = f'SELECT {columns} FROM {{}}"travel${table}" ORDER BY snapshot_id'
+        ours = arneb.sql(rows.format("lake.smoke.")).splitlines()
+        check(f"${table}", [r.split("|") for r in ours], [r.split('","') for r in trino(rows.format(""))])
+    arneb.refuses(f"SELECT label FROM lake.smoke.travel FOR VERSION AS OF {first}", "label")
 
 
 def refusals(arneb):
@@ -560,12 +775,75 @@ def faults_creating(arneb, proxy):
         arneb.start()
 
 
-def on_server(catalog_url, *parts):
+def on_hive(arneb, metastore):
+    """Tables of a Hive Metastore, which Trino's catalog `iceberg` has, too."""
+
+    def theirs(sql):
+        return trino(sql, "iceberg")
+
+    run([*TRINO, "--execute", "CREATE SCHEMA IF NOT EXISTS iceberg.smoke "
+         "WITH (location = 's3a://warehouse/hive-smoke')"])
+    theirs("DROP TABLE IF EXISTS src; DROP TABLE IF EXISTS dst;" + TYPES)
+    arneb.sql("INSERT INTO lake.smoke.dst SELECT * FROM lake.smoke.src")
+    check("Hive: every type reads the same in Trino", theirs(
+        "SELECT count(*) FROM ((SELECT * FROM src EXCEPT SELECT * FROM dst) "
+        "UNION ALL (SELECT * FROM dst EXCEPT SELECT * FROM src))"), ["0"])
+
+    for table, lock in (("locked", "true"), ("unlocked", "false")):
+        theirs(
+            f"DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (w varchar, n bigint) WITH "
+            "(partitioning = ARRAY['w'], extra_properties = "
+            f"MAP(ARRAY['engine.hive.lock-enabled'], ARRAY['{lock}']))"
+        )
+
+        def write(w):
+            written = 0
+            for n in range(10):
+                done = arneb.psql(f"INSERT INTO lake.smoke.{table} VALUES ('{w}', {n})")
+                assert done.returncode == 0 or "write conflict" in done.stderr, done
+                written += done.returncode == 0
+            return written
+
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            ours = [pool.submit(write, w) for w in ("arneb1", "arneb2")]
+            for n in range(10):
+                theirs(f"INSERT INTO {table} VALUES ('trino', {n})")
+        count = theirs(f"SELECT w, count(*), count(DISTINCT n) FROM {table} GROUP BY w ORDER BY w")
+        expected = [f'arneb{i}","{n.result()}","{n.result()}' for i, n in enumerate(ours, 1)]
+        check(f"Hive: at the same time as Trino, {table}", count, [*expected, 'trino","10","10'])
+
+        for n, fault in ((100, "lose"), (101, "drop answer")):
+            metastore.fault = fault
+            arneb.sql(f"INSERT INTO lake.smoke.{table} VALUES ('fault', {n})")
+            assert metastore.fault is None
+            check(f"Hive: {fault}, {table}",
+                  theirs(f"SELECT count(*) FROM {table} WHERE n = {n}"), ["1"])
+
+    theirs("ALTER TABLE locked EXECUTE optimize; DELETE FROM locked WHERE n = 100")
+    check("Hive: Trino goes on", arneb.sql("SELECT count(*) FROM lake.smoke.locked WHERE n > 99"), "1")
+    arneb.sql("INSERT INTO lake.smoke.locked VALUES ('last', 102)")
+    # Iceberg's Java library is stricter about metadata than Trino. Spark's
+    # client for Hive is too old for Hive 4, so the REST catalog gets it.
+    files = 'SELECT file FROM "locked$metadata_log_entries" ORDER BY timestamp DESC LIMIT 1'
+    # A name of its own: once the files are gone, it could not be dropped.
+    name = f"registered_{os.getpid()}"
+    got = spark(NO_VECTORS, f"CALL lake.system.register_table('smoke.{name}', '{theirs(files)[0]}')",
+                f"SELECT count(*) FROM {name} WHERE n > 100", f"DROP TABLE {name}")
+    check("Hive: Spark reads the metadata", got[-1:], ["2"])
+
+    run([*TRINO, "--execute", "DROP TABLE IF EXISTS hive.smoke.plain; "
+         "CREATE TABLE hive.smoke.plain (n bigint)"])
+    arneb.refuses("INSERT INTO lake.smoke.plain VALUES (1)", "only Iceberg tables")
+    arneb.refuses("CREATE TABLE lake.smoke.new AS SELECT 1 AS n", "takes only INSERT")
+    arneb.refuses("DROP TABLE lake.smoke.locked", "takes only INSERT")
+
+
+def on_server(catalog_url, *parts, server=Arneb):
     """Runs the parts one after the other on an Arneb of their own."""
     with tempfile.TemporaryDirectory(prefix="arneb-iceberg-") as directory:
         arneb = None
         try:
-            arneb = Arneb(directory, catalog_url)
+            arneb = server(directory, catalog_url)
             for part in parts:
                 part(arneb)
         except BaseException:
@@ -586,10 +864,15 @@ def main():
     with concurrent.futures.ThreadPoolExecutor() as pool:
         groups = [
             pool.submit(on_server, REST, same_values, creating, bare, partitioning),
-            pool.submit(on_server, REST, taking_turns, refusals),
+            pool.submit(on_server, REST, taking_turns, time_travel, refusals),
+            pool.submit(on_server, REST, on_workers, server=Cluster),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
             pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),
         ]
+        if HMS:
+            metastore = Metastore()
+            groups.append(pool.submit(
+                on_server, metastore.address, lambda arneb: on_hive(arneb, metastore), server=OnHive))
     for group in groups:
         group.result()
 

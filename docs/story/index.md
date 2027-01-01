@@ -35,7 +35,9 @@ each one is the foundation of the next.
 | 2026-12-20 | **v0.3.5.** `arneb admin`, an OpenAPI 3.1 document for `/api/v2`, guardrails for agent statements (read-only, scan-byte budget, query tags), and set operations that compare rows by value. |
 | 2026-12-26 | **v0.3.6.** Databases on disk, prebuilt binaries and a Helm chart on GHCR, a typed TypeScript client, MySQL join pushdown, and a round of fixes for wrong results. |
 | 2026-12-28 | **v0.3.7.** Iceberg REST catalogs with `INSERT`, a ClickHouse connector, an Arrow Flight SQL endpoint, views, `CUBE`, `GROUPING SETS` and `LAG`/`LEAD`, read-only API tokens, and more fixes for wrong results. |
-| December 2026 | **v0.3.8.** `CREATE TABLE AS` in Iceberg REST catalogs, more Parquet column types, `arneb mcp` over a database on disk, the embedded engine on Windows, and errors where a value or a clause used to be lost without a message. |
+| 2026-12-29 | **v0.3.8.** `CREATE TABLE AS` in Iceberg REST catalogs, more Parquet column types, `arneb mcp` over a database on disk, the embedded engine on Windows, and errors where a value or a clause used to be lost without a message. |
+| 2026-12-31 | **v0.3.9.** Delta Lake, SQL Server, Kafka, MariaDB, StarRocks and Doris; array, map and struct columns with `UNNEST`; Iceberg time travel and partitioned writes; and errors for the clauses that used to be ignored. |
+| January 2027 | **v0.3.10.** MongoDB, Elasticsearch and OpenSearch; Avro and Protobuf messages in Kafka; `INSERT` into the Iceberg tables of a Hive Metastore; bytes as query parameters; and `RIGHT` and `FULL` joins that read only the columns they need. |
 
 ## Three principles that never changed
 

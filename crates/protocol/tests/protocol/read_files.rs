@@ -399,6 +399,101 @@ async fn read_csv_finds_codes_in_later_files() {
     assert!(client.simple_query(&sql).await.is_err());
 }
 
+/// `types` gives columns their type instead of the inferred one (#707).
+#[tokio::test]
+async fn read_csv_takes_column_types() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("a.csv"),
+        "zip,Unit Price,n,empty,at\n94110,0.125,1,,2025-01-02 03:04:05\n10001,,2,,\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("b.csv"),
+        "zip,Unit Price,n,empty,at\n01234,1e2,3,7,\n",
+    )
+    .unwrap();
+    std::fs::create_dir(dir.path().join("more")).unwrap();
+    std::fs::write(dir.path().join("more/a.csv"), "id\n1\n").unwrap();
+    std::fs::write(dir.path().join("more/b.csv"), "Code,ID\n5,2\n").unwrap();
+    let client = client(true).await;
+    let dir = dir.path().display();
+    let all = format!("{dir}/*.csv");
+    let more = format!("{dir}/more/*.csv");
+
+    for (sql, expected) in [
+        // Exact decimals, rounded as CAST does; a column without a value in
+        // the first file; and names in any case, quoted if they need it.
+        (
+            format!(
+                "SELECT \"Unit Price\", empty + 1, typeof(n), typeof(at), typeof(zip) \
+                 FROM read_csv('{all}', types => '\"unit price\" DECIMAL(10,2), EMPTY bigint, \
+                 n SMALLINT, at VARCHAR') ORDER BY n"
+            ),
+            vec![
+                vec!["0.13", "NULL", "smallint", "varchar", "varchar"],
+                vec!["NULL", "NULL", "smallint", "varchar", "varchar"],
+                vec!["100.00", "8", "smallint", "varchar", "varchar"],
+            ],
+        ),
+        // Only some of the columns are read, and in another order.
+        (
+            format!(
+                "SELECT n, zip FROM read_csv('{dir}/a.csv', types => 'zip VARCHAR, n DOUBLE') \
+                 WHERE zip = '94110'"
+            ),
+            vec![vec!["1", "94110"]],
+        ),
+        // A number can be asked for where a code makes the column text.
+        (
+            format!("SELECT sum(zip) FROM read_csv('{all}', types => 'zip INTEGER')"),
+            vec![vec!["105345"]],
+        ),
+        (
+            format!(
+                "SELECT column_2 FROM read_csv('{dir}/more/b.csv', header => false, \
+                 types => 'column_1 VARCHAR, column_2 VARCHAR')"
+            ),
+            vec![vec!["ID"], vec!["2"]],
+        ),
+        // A column that only a later file has.
+        (
+            format!(
+                "SELECT id, code FROM read_csv('{more}', union_by_name => true, \
+                 types => 'code VARCHAR, id DECIMAL(5,1)') ORDER BY id"
+            ),
+            vec![vec!["1.0", "NULL"], vec!["2.0", "5"]],
+        ),
+    ] {
+        let got = client.simple_query(&sql).await.expect(&sql);
+        assert_eq!(rows(&got), expected, "{sql}");
+    }
+
+    for (options, message) in [
+        ("types => 'zap VARCHAR'", "names the column zap"),
+        (
+            "types => 'code VARCHAR', union_by_name => true",
+            "names the column code",
+        ),
+        ("types => 'zip'", "option types must be a list"),
+        (
+            "types => 'zip VARCHAR NOT NULL'",
+            "option types must be a list",
+        ),
+        ("types => 'zip VARCHAR, ZIP BIGINT'", "given twice"),
+        ("types => 'zip VARCHAR(3)'", "use VARCHAR"),
+        ("types => 'zip DECIMAL(39,2)'", "precision"),
+        ("types => 'zip VARBINARY'", "cannot be read as"),
+        // A value that does not fit is an error, never NULL.
+        ("types => 'zip SMALLINT'", "94110"),
+    ] {
+        let sql = format!("SELECT * FROM read_csv('{all}', {options})");
+        let err = client.simple_query(&sql).await.expect_err(&sql);
+        let err = err.as_db_error().expect("a server error").message();
+        assert!(err.contains(message), "{sql}: {err}");
+    }
+}
+
 /// Files are decoded by position, so CSV files whose headers name the
 /// columns in another order are rejected at planning, naming both files.
 #[tokio::test]

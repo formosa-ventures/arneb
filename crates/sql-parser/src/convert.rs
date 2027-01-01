@@ -22,6 +22,7 @@ use crate::clauses;
 use crate::nesting::{
     check_depth, check_links, copy_nodes, count_nodes, Level, MAX_EXPRESSION_DEPTH,
 };
+use crate::recursion;
 
 /// Convert a `sqlparser` [`sp::Statement`] into a arneb [`ast::Statement`].
 pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, ParseError> {
@@ -221,6 +222,13 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
             };
             let table_ref = match from_tables.into_iter().next() {
                 Some(twj) => match twj.relation {
+                    sp::TableFactor::Table {
+                        version: Some(_), ..
+                    } => {
+                        return Err(ParseError::InvalidSyntax(
+                            "DELETE takes no FOR VERSION / TIMESTAMP AS OF".to_string(),
+                        ))
+                    }
                     sp::TableFactor::Table { name, .. } => object_name_to_table_reference(&name)?,
                     _ => {
                         return Err(ParseError::UnsupportedFeature(
@@ -247,7 +255,7 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
         sp::Statement::CreateView(cv) => {
             check_view_options(&cv)?;
             let view_name = object_name_to_table_reference(&cv.name)?;
-            let sql = cv.query.to_string();
+            let sql = crate::table_version::to_sql((*cv.query).clone());
             let q = convert_query(*cv.query)?;
             Ok(ast::Statement::CreateView {
                 name: view_name,
@@ -382,7 +390,12 @@ pub(crate) fn convert_query(query: sp::Query) -> Result<ast::Query, ParseError> 
                 clauses::check_cte(&cte)?;
                 let column_aliases = convert_table_alias_columns(&cte.alias)?;
                 let name = cte.alias.name.value;
-                let q = convert_query(*cte.query)?;
+                let recursive = recursive && recursion::reads_itself(&name, &cte.query)?;
+                let q = if recursive {
+                    convert_recursive_query(*cte.query)?
+                } else {
+                    convert_query(*cte.query)?
+                };
                 Ok(ast::CTEDefinition {
                     name,
                     column_aliases,
@@ -479,6 +492,35 @@ fn convert_set_expr(expr: sp::SetExpr) -> Result<ast::QueryBody, ParseError> {
         }
     }
     Ok(union_all(branches))
+}
+
+/// Converts `base UNION [ALL] step`, a query that reads itself. The two stay
+/// the operands of the top set operation, however many branches `base` has.
+fn convert_recursive_query(mut query: sp::Query) -> Result<ast::Query, ParseError> {
+    let values = Box::new(sp::SetExpr::Values(sp::Values {
+        explicit_row: false,
+        value_keyword: false,
+        rows: vec![],
+    }));
+    match *std::mem::replace(&mut query.body, values) {
+        sp::SetExpr::SetOperation {
+            op,
+            set_quantifier,
+            left,
+            right,
+        } => {
+            let op = convert_set_operator(op, set_quantifier)?;
+            query.body = left;
+            let mut query = convert_query(query)?;
+            let step = convert_set_expr(*right)?;
+            query.body = set_operation(op, query.body, step);
+            Ok(query)
+        }
+        body => {
+            query.body = Box::new(body);
+            convert_query(query)
+        }
+    }
 }
 
 fn set_operation(
@@ -903,10 +945,22 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                     span,
                 })
             }
-            _ => Err(ParseError::UnsupportedFeature(format!(
-                "compound identifier with {} parts",
-                idents.len()
-            ))),
+            // More parts than a table's full name and a column: the others
+            // are fields of a struct column.
+            _ => {
+                let mut idents = idents;
+                let fields = idents.split_off(idents.len().min(4));
+                let _levels = Level::enter(fields.len())?;
+                let mut expr = convert_expr(sp::Expr::CompoundIdentifier(idents))?;
+                for field in fields {
+                    expr = ast::Expr::FieldAccess {
+                        expr: Box::new(expr),
+                        field: field.value,
+                        span,
+                    };
+                }
+                Ok(expr)
+            }
         },
         sp::Expr::Value(val_with_span) => {
             // Recognise extended-query protocol placeholders
@@ -1145,7 +1199,10 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                     "CAST(... FORMAT ...)".to_string(),
                 ));
             }
-            let e = convert_expr(*expr)?;
+            let mut e = convert_expr(*expr)?;
+            if matches!(data_type, sp::DataType::Bytea) {
+                e = bytea_operand(e)?;
+            }
             // `'name'::regclass` / `::regtype` are resolved by the planner
             // (pg-catalog-tables).
             let cast = if let Some(reg) = ["regclass", "regtype"]
@@ -1163,7 +1220,14 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                 ast::Expr::Cast {
                     expr: Box::new(e),
                     length: varchar_length(&data_type),
-                    data_type: convert_data_type(data_type)?,
+                    data_type: match data_type {
+                        // Only here: no table can be created with JSON
+                        // columns.
+                        sp::DataType::JSON => DataType::Json,
+                        // Only here too: `bytea_operand` has read the text.
+                        sp::DataType::Bytea => DataType::Binary,
+                        data_type => convert_data_type(data_type)?,
+                    },
                     span,
                 }
             };
@@ -1315,6 +1379,8 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
         sp::Expr::IsNotTrue(expr) => truth_test(*expr, false, false, span),
         sp::Expr::IsFalse(expr) => truth_test(*expr, true, true, span),
         sp::Expr::IsNotFalse(expr) => truth_test(*expr, true, false, span),
+        sp::Expr::IsDistinctFrom(left, right) => distinct_from(*left, *right, false, span),
+        sp::Expr::IsNotDistinctFrom(left, right) => distinct_from(*left, *right, true, span),
         sp::Expr::IsUnknown(expr) => Ok(ast::Expr::IsNull {
             expr: Box::new(convert_expr(*expr)?),
             span,
@@ -1448,6 +1514,60 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
     }
 }
 
+/// `left IS [NOT] DISTINCT FROM right`, a comparison that is never NULL:
+/// a call of `__is_distinct_from`, or a NULL test against a literal NULL.
+#[inline(never)]
+fn distinct_from(
+    left: sp::Expr,
+    right: sp::Expr,
+    negated: bool,
+    span: Span,
+) -> Result<ast::Expr, ParseError> {
+    let left = convert_expr(left)?;
+    let right = convert_expr(right)?;
+    let is_null = |expr: &ast::Expr| {
+        matches!(
+            expr,
+            ast::Expr::Literal {
+                value: ScalarValue::Null,
+                ..
+            }
+        )
+    };
+    let tested = match (is_null(&left), is_null(&right)) {
+        (_, true) => Some(left.clone()),
+        (true, false) => Some(right.clone()),
+        (false, false) => None,
+    };
+    if let Some(expr) = tested {
+        let expr = Box::new(expr);
+        return Ok(if negated {
+            ast::Expr::IsNull { expr, span }
+        } else {
+            ast::Expr::IsNotNull { expr, span }
+        });
+    }
+    let distinct = ast::Expr::Function {
+        order_by: vec![],
+        name: ast::IS_DISTINCT_FROM.to_string(),
+        args: vec![
+            ast::FunctionArg::Unnamed(left),
+            ast::FunctionArg::Unnamed(right),
+        ],
+        distinct: false,
+        span,
+    };
+    Ok(if negated {
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOp::Not,
+            expr: Box::new(distinct),
+            span,
+        }
+    } else {
+        distinct
+    })
+}
+
 /// `expr IS [NOT] TRUE` and `expr IS [NOT] FALSE`, which are never NULL:
 /// `CASE WHEN expr THEN matches ELSE NOT matches END`, over `NOT expr` for
 /// the tests against FALSE.
@@ -1518,14 +1638,28 @@ fn simplify_truth_test(term: &mut sp::Expr) {
 
 /// `root[i]...` and `(root).field...`: array subscripts and composite field
 /// accesses, applied left to right. Slices (`[a:b]`) are refused.
+///
+/// The names before the first subscript of `t.tags[1]` are one dotted name,
+/// as in `t.tags`: the planner tells tables, columns and fields apart.
 #[inline(never)]
 fn convert_compound_access(
-    root: sp::Expr,
-    access_chain: Vec<sp::AccessExpr>,
+    mut root: sp::Expr,
+    mut access_chain: Vec<sp::AccessExpr>,
     span: Span,
 ) -> Result<ast::Expr, ParseError> {
     // The caller has counted one of them.
     let _levels = Level::enter(access_chain.len().saturating_sub(1))?;
+    if let sp::Expr::Identifier(first) = &root {
+        let mut name = vec![first.clone()];
+        name.extend(access_chain.iter().map_while(|access| match access {
+            sp::AccessExpr::Dot(sp::Expr::Identifier(ident)) => Some(ident.clone()),
+            _ => None,
+        }));
+        if name.len() > 1 {
+            access_chain.drain(..name.len() - 1);
+            root = sp::Expr::CompoundIdentifier(name);
+        }
+    }
     let mut expr = convert_expr(root)?;
     for access in access_chain {
         expr = match access {
@@ -2377,6 +2511,7 @@ fn convert_ordered_set_aggregate(
 
 /// `listagg(x [, sep]) WITHIN GROUP (ORDER BY ...)` is
 /// `array_join(array_agg(x ORDER BY ...) FILTER (WHERE x IS NOT NULL), sep)`.
+/// `DISTINCT` goes to the `array_agg`.
 fn convert_listagg(
     func: sp::Function,
     within_group: Vec<sp::OrderByExpr>,
@@ -2398,11 +2533,7 @@ fn convert_listagg(
             "listagg takes a value and an optional separator".to_string(),
         ));
     };
-    if list.duplicate_treatment == Some(sp::DuplicateTreatment::Distinct) {
-        return Err(ParseError::UnsupportedFeature(
-            "DISTINCT in listagg(...)".to_string(),
-        ));
-    }
+    let distinct = list.duplicate_treatment == Some(sp::DuplicateTreatment::Distinct);
     if let Some(clause) = list.clauses.first() {
         return Err(ParseError::UnsupportedFeature(format!(
             "{clause} inside listagg(...)"
@@ -2469,7 +2600,7 @@ fn convert_listagg(
             keep,
             span,
         )?,
-        distinct: false,
+        distinct,
         order_by,
         span,
     };
@@ -2552,7 +2683,12 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
                 column_aliases,
             })
         }
-        sp::TableFactor::Table { name, alias, .. } => {
+        sp::TableFactor::Table {
+            name,
+            alias,
+            version,
+            ..
+        } => {
             let table_ref = object_name_to_table_reference(&name)?;
             let column_aliases = alias
                 .as_ref()
@@ -2562,6 +2698,10 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
             let alias_name = alias.map(|a| a.name.value);
             Ok(ast::TableFactor::Table {
                 name: table_ref,
+                version: version
+                    .map(convert_table_version)
+                    .transpose()?
+                    .map(Box::new),
                 alias: alias_name,
                 column_aliases,
             })
@@ -2616,14 +2756,81 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
                 column_aliases,
             })
         }
+        sp::TableFactor::UNNEST {
+            alias,
+            array_exprs,
+            with_ordinality,
+            ..
+        } => convert_unnest(array_exprs, with_ordinality, alias),
+        // `LATERAL UNNEST(...)`: UNNEST is lateral without the word.
+        sp::TableFactor::Function {
+            name,
+            args,
+            with_ordinality,
+            alias,
+            ..
+        } if is_unnest(&name) => {
+            let arrays = args
+                .into_iter()
+                .map(|arg| match arg {
+                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(expr)) => Ok(expr),
+                    other => Err(ParseError::InvalidSyntax(format!(
+                        "UNNEST takes arrays and maps, not {other}"
+                    ))),
+                })
+                .collect::<Result<_, _>>()?;
+            convert_unnest(arrays, with_ordinality, alias)
+        }
         _ => Err(ParseError::UnsupportedFeature(
             "unsupported table factor".to_string(),
         )),
     }
 }
 
+fn convert_table_version(version: sp::TableVersion) -> Result<ast::TableVersion, ParseError> {
+    match version {
+        sp::TableVersion::VersionAsOf(e) => Ok(ast::TableVersion::Version(convert_expr(e)?)),
+        sp::TableVersion::TimestampAsOf(e) => Ok(ast::TableVersion::Timestamp(convert_expr(e)?)),
+        _ => unreachable!("check_table_factor refused the others"),
+    }
+}
+
+fn is_unnest(name: &sp::ObjectName) -> bool {
+    matches!(
+        name.0.as_slice(),
+        [sp::ObjectNamePart::Identifier(ident)] if ident.value.eq_ignore_ascii_case("unnest")
+    )
+}
+
+/// `UNNEST(...)` as a FROM item.
+fn convert_unnest(
+    arrays: Vec<sp::Expr>,
+    with_ordinality: bool,
+    alias: Option<sp::TableAlias>,
+) -> Result<ast::TableFactor, ParseError> {
+    if arrays.is_empty() {
+        return Err(ParseError::InvalidSyntax(
+            "UNNEST needs an array or a map".to_string(),
+        ));
+    }
+    let column_aliases = alias
+        .as_ref()
+        .map(convert_table_alias_columns)
+        .transpose()?
+        .unwrap_or_default();
+    Ok(ast::TableFactor::Unnest {
+        arrays: arrays
+            .into_iter()
+            .map(convert_expr)
+            .collect::<Result<_, _>>()?,
+        with_ordinality,
+        alias: alias.map(|a| a.name.value),
+        column_aliases,
+    })
+}
+
 /// `FROM 'path'`: a one-part name written as a single-quoted string.
-fn is_quoted_path(name: &sp::ObjectName) -> bool {
+pub(crate) fn is_quoted_path(name: &sp::ObjectName) -> bool {
     matches!(
         name.0.as_slice(),
         [sp::ObjectNamePart::Identifier(ident)] if ident.quote_style == Some('\'')
@@ -2653,7 +2860,7 @@ fn convert_file_scan(
     .ok_or_else(|| {
         ParseError::UnsupportedFeature(format!(
             "table function {function}: the supported table functions are read_parquet, \
-             read_csv and read_json"
+             read_csv, read_json and read_delta"
         ))
     })?;
     if args.settings.is_some() {
@@ -2696,7 +2903,11 @@ fn convert_file_scan(
     }
     let path = path.ok_or_else(|| {
         ParseError::InvalidSyntax(format!(
-            "{function} needs a path: {function}('data/*.parquet')"
+            "{function} needs a path: {function}('{}')",
+            match format {
+                ast::FileScanFormat::Delta => "data/table",
+                _ => "data/*.parquet",
+            }
         ))
     })?;
     Ok(ast::FileScan {
@@ -2867,12 +3078,66 @@ pub(crate) fn convert_value(value: sp::Value) -> Result<ScalarValue, ParseError>
         }
         sp::Value::SingleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
         sp::Value::DoubleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
+        sp::Value::HexStringLiteral(s) => binary_literal(&s),
         sp::Value::Boolean(b) => Ok(ScalarValue::Boolean(b)),
         sp::Value::Null => Ok(ScalarValue::Null),
         other => Err(ParseError::UnsupportedFeature(format!(
             "literal value: {other}"
         ))),
     }
+}
+
+/// The operand of a cast to PostgreSQL's `BYTEA`, whose text is not the bytes
+/// themselves: `'\x6162'::bytea` is `ab`. `CAST(x AS VARBINARY)` takes the
+/// UTF-8 bytes of its text, so only a constant, read here, can use this cast.
+fn bytea_operand(operand: ast::Expr) -> Result<ast::Expr, ParseError> {
+    match operand {
+        ast::Expr::Literal {
+            value: ScalarValue::Utf8(text),
+            span,
+        } => match arneb_common::pg_bytea::parse(&text) {
+            Some(bytes) => Ok(ast::Expr::Literal {
+                value: ScalarValue::Binary(bytes),
+                span,
+            }),
+            None => Err(ParseError::InvalidSyntax(format!(
+                "invalid input syntax for type bytea: '{text}'"
+            ))),
+        },
+        ast::Expr::Literal {
+            value: ScalarValue::Binary(_) | ScalarValue::Null,
+            ..
+        }
+        | ast::Expr::Cast {
+            data_type: DataType::Binary,
+            ..
+        }
+        | ast::Expr::Parameter { .. } => Ok(operand),
+        _ => Err(ParseError::UnsupportedFeature(
+            "a cast to BYTEA of anything but a string or a parameter; use VARBINARY, which takes \
+             the text's UTF-8 bytes"
+                .to_string(),
+        )),
+    }
+}
+
+/// The bytes of a `VARBINARY` literal, `X'65683F'`. As in Trino, the digits
+/// may have white space between them.
+fn binary_literal(digits: &str) -> Result<ScalarValue, ParseError> {
+    let invalid = |why: &str| ParseError::InvalidSyntax(format!("X'{digits}': {why}"));
+    let nibbles: Vec<u8> = digits
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .map(|c| c.to_digit(16).map(|digit| digit as u8))
+        .collect::<Option<_>>()
+        .ok_or_else(|| invalid("a binary literal can only contain hexadecimal digits"))?;
+    if !nibbles.len().is_multiple_of(2) {
+        return Err(invalid(
+            "a binary literal must contain an even number of digits",
+        ));
+    }
+    let bytes = nibbles.chunks(2).map(|pair| (pair[0] << 4) | pair[1]);
+    Ok(ScalarValue::Binary(bytes.collect()))
 }
 
 /// Types a literal like `100.00` as Trino does: DECIMAL(p,s) where `s` is
@@ -3050,6 +3315,34 @@ pub(crate) fn convert_data_type(dt: sp::DataType) -> Result<DataType, ParseError
             "data type: {other}"
         ))),
     }
+}
+
+/// [`convert_data_type`] for a column that is read as that type: what the
+/// conversion would drop is an error.
+pub(crate) fn convert_column_type(dt: sp::DataType) -> Result<DataType, ParseError> {
+    match &dt {
+        sp::DataType::Varchar(Some(_))
+        | sp::DataType::CharacterVarying(Some(_))
+        | sp::DataType::String(Some(_)) => {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "{dt} as the type of a column; use VARCHAR"
+            )));
+        }
+        sp::DataType::Decimal(info) | sp::DataType::Dec(info) | sp::DataType::Numeric(info) => {
+            let (precision, scale) = match *info {
+                sp::ExactNumberInfo::PrecisionAndScale(p, s) => (p, s),
+                sp::ExactNumberInfo::Precision(p) => (p, 0),
+                sp::ExactNumberInfo::None => (38, 0),
+            };
+            if !(1..=38).contains(&precision) || !(0..=precision as i64).contains(&scale) {
+                return Err(ParseError::InvalidSyntax(format!(
+                    "{dt}: the precision must be from 1 to 38, and the scale from 0 to the precision"
+                )));
+            }
+        }
+        _ => {}
+    }
+    convert_data_type(dt)
 }
 
 /// Convert a `sqlparser` [`sp::BinaryOperator`] into a arneb [`ast::BinaryOp`].

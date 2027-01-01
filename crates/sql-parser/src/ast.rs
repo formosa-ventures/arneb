@@ -184,8 +184,8 @@ pub struct CTEDefinition {
     pub column_aliases: Vec<String>,
     /// The CTE subquery.
     pub query: Box<Query>,
-    /// Whether it follows `WITH RECURSIVE`, so its name in its own query is
-    /// the CTE and not a table of that name.
+    /// Whether it follows `WITH RECURSIVE` and reads itself. Its query is
+    /// then `base UNION [ALL] step`, and `step` reads its name once.
     pub recursive: bool,
 }
 
@@ -775,6 +775,8 @@ pub enum TableFactor {
     Table {
         /// The table name (possibly multi-part).
         name: TableReference,
+        /// The past state to read, `None` for the current one.
+        version: Option<Box<TableVersion>>,
         /// Optional alias for the table.
         alias: Option<String>,
         /// Column names supplied with the table alias.
@@ -809,6 +811,29 @@ pub enum TableFactor {
         /// Column names supplied with the alias.
         column_aliases: Vec<String>,
     },
+    /// `UNNEST(array_or_map, ...) [WITH ORDINALITY]`: one row per element.
+    /// The arguments may read the columns of the FROM items to its left.
+    Unnest {
+        /// The arrays and maps, read side by side.
+        arrays: Vec<Expr>,
+        /// Whether a last column counts the elements, from 1.
+        with_ordinality: bool,
+        /// Optional alias for the rows.
+        alias: Option<String>,
+        /// Column names supplied with the alias.
+        column_aliases: Vec<String>,
+    },
+}
+
+/// The past state of a table that a query reads. The expressions are
+/// constant.
+#[derive(Debug, Clone, PartialEq)]
+pub enum TableVersion {
+    /// `FOR VERSION AS OF expr`: a snapshot ID, or the name of a tag or
+    /// branch.
+    Version(Expr),
+    /// `FOR TIMESTAMP AS OF expr`: the state at that time.
+    Timestamp(Expr),
 }
 
 /// Files a query reads directly, without a catalog table.
@@ -859,6 +884,8 @@ pub enum FileScanFormat {
     Csv,
     /// `read_json` (newline-delimited JSON).
     Json,
+    /// `read_delta` (the directory of a Delta Lake table).
+    Delta,
 }
 
 impl FileScanFormat {
@@ -868,6 +895,7 @@ impl FileScanFormat {
             "read_parquet" => Some(Self::Parquet),
             "read_csv" => Some(Self::Csv),
             "read_json" => Some(Self::Json),
+            "read_delta" => Some(Self::Delta),
             _ => None,
         }
     }
@@ -878,6 +906,7 @@ impl FileScanFormat {
             Self::Parquet => "read_parquet",
             Self::Csv => "read_csv",
             Self::Json => "read_json",
+            Self::Delta => "read_delta",
         }
     }
 }
@@ -1047,8 +1076,28 @@ impl fmt::Display for UnaryOp {
     }
 }
 
+/// The function that `a IS [NOT] DISTINCT FROM b` is planned as. Both kinds
+/// of expression are displayed, and so name their column, as the operator.
+pub const IS_DISTINCT_FROM: &str = "__is_distinct_from";
+
+impl Expr {
+    /// The operands of `a IS DISTINCT FROM b`.
+    fn distinct_from_operands(&self) -> Option<(&FunctionArg, &FunctionArg)> {
+        match self {
+            Expr::Function { name, args, .. } if name == IS_DISTINCT_FROM => match &args[..] {
+                [left, right] => Some((left, right)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+}
+
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some((left, right)) = self.distinct_from_operands() {
+            return write!(f, "{left} IS DISTINCT FROM {right}");
+        }
         match self {
             Expr::Column { col_ref, .. } => {
                 for part in col_ref.qualifier() {
@@ -1060,7 +1109,12 @@ impl fmt::Display for Expr {
             Expr::BinaryOp {
                 left, op, right, ..
             } => write!(f, "{left} {op} {right}"),
-            Expr::UnaryOp { op, expr, .. } => write!(f, "{op} {expr}"),
+            Expr::UnaryOp { op, expr, .. } => match expr.distinct_from_operands() {
+                Some((left, right)) if *op == UnaryOp::Not => {
+                    write!(f, "{left} IS NOT DISTINCT FROM {right}")
+                }
+                _ => write!(f, "{op} {expr}"),
+            },
             Expr::Function {
                 name,
                 args,

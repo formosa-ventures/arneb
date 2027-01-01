@@ -20,7 +20,7 @@ use bytes::Bytes;
 use futures::{stream, StreamExt, TryStreamExt};
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt, WriteMultipart};
-use parquet::arrow::arrow_writer::{ArrowWriter, ArrowWriterOptions};
+use parquet::arrow::arrow_writer::ArrowWriterOptions;
 use parquet::arrow::{ArrowSchemaConverter, PARQUET_FIELD_ID_META_KEY};
 use parquet::basic::{Compression, LogicalType, Repetition, Type as PhysicalType, ZstdLevel};
 use parquet::file::metadata::ParquetMetaData;
@@ -28,6 +28,7 @@ use parquet::file::properties::WriterProperties;
 use parquet::schema::types::{SchemaDescriptor, Type};
 
 use crate::datasource::resolve;
+use crate::encoder::Encoder;
 use crate::manifest::{minimal_twos_complement, ColumnStats, PartitionValue};
 use crate::manifest_writer::NewDataFile;
 use crate::metadata::{IcebergField, IcebergType};
@@ -42,6 +43,8 @@ struct Limits {
     /// A row group is closed once its encoded data reaches this. Until then
     /// it is in memory.
     row_group_bytes: usize,
+    /// Rows, not encoded yet, that a file collects to encode them together.
+    pending_bytes: usize,
     /// When memory is short a row group is closed early, but not below
     /// this: many tiny ones make a file slow to read.
     min_row_group_bytes: usize,
@@ -64,6 +67,7 @@ impl Default for Limits {
         Self {
             file_bytes: 512 * MIB,
             row_group_bytes: 64 * MIB,
+            pending_bytes: 16 * MIB,
             min_row_group_bytes: MIB,
             part_bytes: 8 * MIB,
             parts: 4,
@@ -459,7 +463,7 @@ impl Drop for Upload {
 
 struct OpenFile {
     uri: String,
-    encoder: ArrowWriter<Vec<u8>>,
+    encoder: Encoder,
     upload: Upload,
     /// When it last got rows, in batches.
     used: u64,
@@ -469,17 +473,18 @@ impl OpenFile {
     async fn write(&mut self, batch: &RecordBatch, limits: Limits) -> Result<(), ConnectorError> {
         self.encoder
             .write(batch)
+            .await
             .map_err(|e| failed(&self.uri, e))?;
         if self.encoder.in_progress_size() >= limits.row_group_bytes {
-            self.encoder.flush().map_err(|e| failed(&self.uri, e))?;
+            let flushed = self.encoder.flush().await;
+            flushed.map_err(|e| failed(&self.uri, e))?;
         }
         self.drain().await
     }
 
     /// Hands what the encoder has finished to the upload.
     async fn drain(&mut self) -> Result<(), ConnectorError> {
-        // Only taken, never written to: the encoder counts its bytes itself.
-        let bytes = std::mem::take(self.encoder.inner_mut());
+        let bytes = self.encoder.take_bytes();
         if bytes.is_empty() {
             return Ok(());
         }
@@ -487,12 +492,20 @@ impl OpenFile {
         pushed.map_err(|e| failed(&self.uri, e))
     }
 
-    /// Waits for the upload, then closes the row group unless it is tiny.
+    /// Encodes the rows kept back and waits for the upload. If that does not
+    /// halve the memory, closes the row group unless it is tiny.
     async fn shrink(&mut self, limits: Limits) -> Result<(), ConnectorError> {
+        let before = self.memory();
+        let encoded = self.encoder.encode().await;
+        encoded.map_err(|e| failed(&self.uri, e))?;
         let settled = self.upload.settle().await;
         settled.map_err(|e| failed(&self.uri, e))?;
+        if self.memory() <= before / 2 {
+            return Ok(());
+        }
         if self.encoder.in_progress_size() >= limits.min_row_group_bytes {
-            self.encoder.flush().map_err(|e| failed(&self.uri, e))?;
+            let flushed = self.encoder.flush().await;
+            flushed.map_err(|e| failed(&self.uri, e))?;
             self.drain().await?;
             let settled = self.upload.settle().await;
             settled.map_err(|e| failed(&self.uri, e))?;
@@ -505,7 +518,7 @@ impl OpenFile {
     }
 
     fn memory(&self) -> usize {
-        self.encoder.memory_size() + self.encoder.inner().capacity() + self.upload.memory()
+        self.encoder.memory() + self.upload.memory()
     }
 
     /// Ends the file, which has the rows of `partition`.
@@ -514,7 +527,8 @@ impl OpenFile {
         partition: Vec<PartitionValue>,
         fields: &[IcebergField],
     ) -> Result<NewDataFile, ConnectorError> {
-        let footer = self.encoder.finish().map_err(|e| failed(&self.uri, e))?;
+        let footer = self.encoder.finish().await;
+        let footer = footer.map_err(|e| failed(&self.uri, e))?;
         self.drain().await?;
         let bytes = self.encoder.bytes_written();
         let OpenFile { uri, upload, .. } = self;
@@ -587,9 +601,12 @@ impl IcebergDataWriter {
             .with_properties(properties)
             .with_skip_arrow_metadata(true)
             .with_parquet_schema(self.schema.parquet.clone());
-        let encoder =
-            ArrowWriter::try_new_with_options(Vec::new(), Arc::clone(&self.schema.arrow), options)
-                .map_err(|e| failed(&uri, e))?;
+        let encoder = Encoder::new(
+            Arc::clone(&self.schema.arrow),
+            options,
+            self.limits.pending_bytes,
+        );
+        let encoder = encoder.map_err(|e| failed(&uri, e))?;
         self.begun.push(path.clone());
         Ok(OpenFile {
             uri,

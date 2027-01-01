@@ -553,7 +553,8 @@ impl Database {
     }
 
     /// Writes `batches`, which have the columns' Arrow schema, as a new data
-    /// file of the table in `dir`, and syncs it.
+    /// file of the table in `dir`, and syncs it. On failure it leaves no
+    /// file.
     fn write_rows(
         &self,
         manifest: &mut Manifest,
@@ -562,7 +563,28 @@ impl Database {
         batches: impl Iterator<Item = Result<RecordBatch, ConnectorError>>,
     ) -> Result<DataFile, ConnectorError> {
         let relative = format!("{DATA}/{dir}/{}.parquet", manifest.take_id());
-        let path = self.dir.join(&relative);
+        let written = self.write_rows_to(&relative, columns, batches);
+        if written.is_err() {
+            self.discard(&relative);
+        }
+        written
+    }
+
+    /// Deletes the data file `relative`, which no manifest names. Best
+    /// effort: the next [`Self::sweep`] deletes it otherwise.
+    fn discard(&self, relative: &str) {
+        let _ = fs::remove_file(self.dir.join(relative));
+    }
+
+    /// [`Self::write_rows`] to the file `relative`, which a failure leaves
+    /// partly written.
+    fn write_rows_to(
+        &self,
+        relative: &str,
+        columns: &[ColumnInfo],
+        batches: impl Iterator<Item = Result<RecordBatch, ConnectorError>>,
+    ) -> Result<DataFile, ConnectorError> {
+        let path = self.dir.join(relative);
         let failed = |e: &dyn std::fmt::Display| {
             ConnectorError::WriteError(format!("writing {}: {e}", path.display()))
         };
@@ -602,7 +624,7 @@ impl Database {
         sync_dir(parent);
         let bytes = fs::metadata(&path).map_err(|e| failed(&e))?.len();
         Ok(DataFile {
-            path: relative,
+            path: relative.to_string(),
             rows,
             bytes,
         })
@@ -630,6 +652,7 @@ impl Database {
                 if merged.rows == expected {
                     return Ok(merged);
                 }
+                self.discard(&merged.path);
                 Err(ConnectorError::ReadError(format!(
                     "the files have {} rows, the manifest says {expected}",
                     merged.rows
@@ -1210,6 +1233,13 @@ mod tests {
         std::fs::write(&broken, b"not parquet").unwrap();
         conn.sql("INSERT INTO t VALUES (100)").await.unwrap();
         assert_eq!(files().len(), SMALL_FILES);
+        // The merge wrote the rows of the files before the damaged one; what
+        // it wrote is gone.
+        let on_disk = || {
+            let dir = broken.parent().unwrap();
+            std::fs::read_dir(dir).unwrap().count()
+        };
+        assert_eq!(on_disk(), SMALL_FILES);
 
         std::fs::write(&broken, good).unwrap();
         assert_eq!(count(&conn, "t").await, Some(SMALL_FILES as i64));
@@ -1395,7 +1425,7 @@ mod tests {
     }
 
     /// A failure while the new data file is being written: the statement
-    /// fails, nothing is committed, and the partial file is swept.
+    /// fails, nothing is committed, and the partial file is deleted.
     #[tokio::test]
     async fn a_failure_writing_a_data_file_leaves_the_previous_state() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1421,11 +1451,11 @@ mod tests {
             assert_eq!(version(&conn), committed, "{statement}");
             assert_eq!(count(&conn, "t").await, Some(2), "{statement}");
             assert_eq!(count(&conn, "u").await, None, "{statement}");
+            assert_eq!(files_under(&path), files, "{statement}");
         }
-        assert!(files_under(&path).len() > files.len(), "partial files stay");
         drop(conn);
         let conn = Connection::open(&path).unwrap();
-        assert_eq!(files_under(&path), files, "and are swept");
+        assert_eq!(files_under(&path), files);
         assert_eq!(count(&conn, "t").await, Some(2));
     }
 

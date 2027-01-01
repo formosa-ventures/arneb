@@ -144,6 +144,17 @@ jobs:
       - run: cargo nextest run
       - run: cargo test --doc
 
+  # The live tests of the Oracle connector, in a job of their own because the
+  # database's image takes 6.5 GB of disk.
+  test-oracle:
+    name: Test (Oracle)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: ./scripts/test-connector.sh oracle
+
   build:
     name: Build (release)
     runs-on: ubuntu-latest

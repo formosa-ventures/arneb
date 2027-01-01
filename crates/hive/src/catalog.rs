@@ -16,11 +16,19 @@ use arneb_catalog::{
 use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::ColumnInfo;
 use arneb_connectors::storage::StorageRegistry;
-use arneb_delta::DeltaTables;
 
-use crate::datasource::{HiveConnectorFactory, HivePartition};
+use crate::datasource::{HiveConnectorFactory, HivePartition, LakeTables};
 pub use crate::hms::HmsClient;
 pub use crate::metastore::{HiveTableMeta, Metastore};
+
+/// Whether this is a Hudi table. Spark's `hudi` source names itself; Hudi's
+/// sync from other writers may leave only the input format.
+fn is_hudi_table(parameters: &HashMap<String, String>, input_format: &str) -> bool {
+    let provider = parameters.get("spark.sql.sources.provider");
+    provider.is_some_and(|p: &String| p.eq_ignore_ascii_case("hudi"))
+        || input_format.starts_with("org.apache.hudi.")
+        || input_format.starts_with("com.uber.hoodie.")
+}
 
 /// How long a database name resolution is reused. Planning one query
 /// looks the same schema up several times (case folding, resolution) and metadata listings twice per schema; this keeps that to
@@ -33,13 +41,13 @@ const RESOLVED_MAX: usize = 1024;
 /// Catalog provider backed by a Hive Metastore.
 ///
 /// Each metastore database maps to a schema. Tables within a database are
-/// discovered lazily through [`HiveSchemaProvider`]. Iceberg and Delta
+/// discovered lazily through [`HiveSchemaProvider`]. Iceberg, Delta and Hudi
 /// tables are redirected to their respective readers.
 #[derive(Debug)]
 pub struct HiveCatalogProvider {
     client: Arc<dyn Metastore>,
     storage: Arc<StorageRegistry>,
-    delta: Arc<DeltaTables>,
+    lake: LakeTables,
     /// Recently resolved database names: name as requested → stored name.
     resolved: Mutex<HashMap<String, (String, Instant)>>,
 }
@@ -50,16 +58,16 @@ impl HiveCatalogProvider {
     pub fn new(client: Arc<dyn Metastore>, storage: Arc<StorageRegistry>) -> Self {
         Self {
             client,
-            delta: Arc::new(DeltaTables::new(storage.clone())),
+            lake: LakeTables::new(storage.clone()),
             storage,
             resolved: Mutex::new(HashMap::new()),
         }
     }
 
     /// The factory for the scans of this catalog's tables. It shares what
-    /// planning read of Delta tables.
+    /// planning read of Delta and Hudi tables.
     pub fn connector_factory(&self) -> HiveConnectorFactory {
-        HiveConnectorFactory::with_delta_tables(self.storage.clone(), self.delta.clone())
+        HiveConnectorFactory::with_lake_tables(self.storage.clone(), self.lake.clone())
     }
 
     fn cached(&self, name: &str) -> Option<String> {
@@ -132,7 +140,7 @@ impl CatalogProvider for HiveCatalogProvider {
         Ok(Some(Arc::new(HiveSchemaProvider::new(
             Arc::clone(&self.client),
             Arc::clone(&self.storage),
-            Arc::clone(&self.delta),
+            self.lake.clone(),
             database,
         ))))
     }
@@ -147,7 +155,7 @@ impl CatalogProvider for HiveCatalogProvider {
 pub struct HiveSchemaProvider {
     client: Arc<dyn Metastore>,
     storage: Arc<StorageRegistry>,
-    delta: Arc<DeltaTables>,
+    lake: LakeTables,
     database: String,
 }
 
@@ -155,13 +163,13 @@ impl HiveSchemaProvider {
     fn new(
         client: Arc<dyn Metastore>,
         storage: Arc<StorageRegistry>,
-        delta: Arc<DeltaTables>,
+        lake: LakeTables,
         database: String,
     ) -> Self {
         Self {
             client,
             storage,
-            delta,
+            lake,
             database,
         }
     }
@@ -278,7 +286,18 @@ impl HiveSchemaProvider {
         // Likewise for Delta tables, whose log says which files are live.
         if let Some(location) = &meta.delta_location {
             let name = Some((meta.db_name, meta.table_name));
-            return match self.delta.provider(location, name).await {
+            return match self.lake.delta.provider(location, name).await {
+                Ok(table) => Ok(TableLookup::Found(table)),
+                Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),
+            };
+        }
+
+        // Hudi's timeline selects the live files. Spark can leave a stale
+        // SerDe path after a rename, so use the storage descriptor location.
+        if is_hudi_table(&meta.parameters, &meta.input_format) {
+            let name = (meta.db_name, meta.table_name);
+
+            return match self.lake.hudi.provider(&meta.location, name).await {
                 Ok(table) => Ok(TableLookup::Found(table)),
                 Err(e) => Err(CatalogError::TableUnreadable(format!("{qualified}: {e}"))),
             };
@@ -682,6 +701,26 @@ mod tests {
     }
 
     #[test]
+    fn hudi_tables_are_told_by_their_provider_or_input_format() {
+        let of = |provider: Option<&str>, input_format: &str| {
+            let parameters = provider
+                .map(|p: &str| ("spark.sql.sources.provider".to_string(), p.to_string()))
+                .into_iter()
+                .collect();
+            is_hudi_table(&parameters, input_format)
+        };
+        let parquet = "org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat";
+        assert!(of(Some("hudi"), ""));
+        assert!(of(None, "org.apache.hudi.hadoop.HoodieParquetInputFormat"));
+        assert!(of(
+            None,
+            "org.apache.hudi.hadoop.realtime.HoodieParquetRealtimeInputFormat"
+        ));
+        assert!(!of(None, parquet));
+        assert!(!of(Some("parquet"), parquet));
+    }
+
+    #[test]
     fn delta_tables_are_told_by_their_provider() {
         let of = |provider: Option<&str>, path: Option<&str>| {
             let parameters = provider
@@ -778,7 +817,7 @@ mod tests {
         let provider = HiveSchemaProvider::new(
             catalog.client,
             catalog.storage,
-            catalog.delta,
+            catalog.lake,
             "default".into(),
         );
         let debug_str = format!("{provider:?}");

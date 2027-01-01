@@ -598,7 +598,7 @@ pub(crate) struct EqualityFilter {
     /// The columns compared.
     pub field_ids: Vec<i32>,
     /// Where each of them is in the batches given to [`drop_deleted`]. One
-    /// the data file does not have is NULL.
+    /// the data file does not have is its default value.
     pub sources: Vec<ColumnSource>,
     schema: SchemaRef,
     converter: RowConverter,

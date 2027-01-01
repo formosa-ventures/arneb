@@ -22,4 +22,4 @@ mod table;
 mod timeline;
 
 pub use datasource::HudiDataSource;
-pub use table::{HudiTable, HudiTableProvider};
+pub use table::{HudiTable, HudiTableProvider, HudiTables};

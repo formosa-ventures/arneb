@@ -36,7 +36,8 @@ pub enum ColumnSource {
     Nested(usize, ValueSource),
     /// Column absent from the file (added after the file was written).
     Null,
-    /// The same value for every row (a Hive partition column). Holds a
+    /// The same value for every row (a Hive partition column, or the default
+    /// of a column the file does not have). Holds a
     /// one-row array already in the table type.
     Constant(ArrayRef),
 }
@@ -48,13 +49,24 @@ pub enum ColumnSource {
 pub enum ValueSource {
     /// The file's value, cast to the table's type if that differs.
     Value,
-    /// A struct: for each field of the table's, the position and the source
-    /// in the file's struct, or `None` if the file does not have it.
-    Struct(Vec<Option<(usize, ValueSource)>>),
+    /// A struct: where each field of the table's comes from.
+    Struct(Vec<FieldSource>),
     /// An array, with the source of its elements.
     List(Box<ValueSource>),
     /// A map, with the sources of its keys and values.
     Map(Box<ValueSource>, Box<ValueSource>),
+}
+
+/// How one field of a struct of the table is produced from a file's struct.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldSource {
+    /// The field at this position, read as the [`ValueSource`] says.
+    File(usize, ValueSource),
+    /// The file does not have the field.
+    Null,
+    /// The file does not have the field, whose default is this one-row array
+    /// of the table's type.
+    Constant(ArrayRef),
 }
 
 /// Finds the field of a file's struct that holds the given field of the
@@ -94,7 +106,7 @@ impl ValueSource {
             (DataType::Struct(file), DataType::Struct(table)) => {
                 let fields = table.iter().map(|field| {
                     let Some(position) = find(file, field) else {
-                        return Ok(None);
+                        return Ok(FieldSource::Null);
                     };
                     let source = Self::checked(
                         file[position].data_type(),
@@ -102,7 +114,7 @@ impl ValueSource {
                         find,
                         readable,
                     )?;
-                    Ok(Some((position, source)))
+                    Ok(FieldSource::File(position, source))
                 });
                 Ok(Self::Struct(fields.collect::<Result<_, String>>()?))
             }
@@ -125,6 +137,45 @@ impl ValueSource {
         }
     }
 
+    /// This source with `default(field)` for the fields of structs, at any
+    /// level, that the file does not have; `None` is NULL. `table` is the type
+    /// given to [`Self::new`].
+    pub fn with_defaults(
+        self,
+        table: &DataType,
+        default: &dyn Fn(&Field) -> Result<Option<ArrayRef>, String>,
+    ) -> Result<Self, String> {
+        let child = |source: Box<Self>, table: &Field| {
+            let source = source.with_defaults(table.data_type(), default)?;
+            Ok::<_, String>(Box::new(source))
+        };
+        Ok(match (self, table) {
+            (Self::Struct(sources), DataType::Struct(fields)) => {
+                let sources = sources.into_iter().zip(fields).map(|(source, field)| {
+                    Ok(match source {
+                        FieldSource::File(position, source) => FieldSource::File(
+                            position,
+                            source.with_defaults(field.data_type(), default)?,
+                        ),
+                        FieldSource::Null => {
+                            default(field)?.map_or(FieldSource::Null, FieldSource::Constant)
+                        }
+                        constant => constant,
+                    })
+                });
+                Self::Struct(sources.collect::<Result<_, String>>()?)
+            }
+            (Self::List(source), DataType::List(element)) => Self::List(child(source, element)?),
+            (Self::Map(key, value), DataType::Map(entries, _)) => match entries.data_type() {
+                DataType::Struct(entry) if entry.len() == 2 => {
+                    Self::Map(child(key, &entry[0])?, child(value, &entry[1])?)
+                }
+                _ => Self::Map(key, value),
+            },
+            (source, _) => source,
+        })
+    }
+
     /// The values of `array`, of the file's type, as values of type `table`.
     fn read(&self, array: &ArrayRef, table: &DataType) -> Result<ArrayRef, ArrowError> {
         match (self, table) {
@@ -134,10 +185,11 @@ impl ValueSource {
                     .iter()
                     .zip(fields)
                     .map(|(source, field)| match source {
-                        Some((position, source)) => {
+                        FieldSource::File(position, source) => {
                             source.read(file.column(*position), field.data_type())
                         }
-                        None => Ok(new_null_array(field.data_type(), file.len())),
+                        FieldSource::Null => Ok(new_null_array(field.data_type(), file.len())),
+                        FieldSource::Constant(value) => repeat(value, file.len()),
                     })
                     .collect::<Result<_, _>>()?;
                 Ok(Arc::new(StructArray::try_new_with_length(
@@ -185,6 +237,11 @@ impl ValueSource {
     }
 }
 
+/// `n` rows of the one-row array `value`.
+fn repeat(value: &ArrayRef, n: usize) -> Result<ArrayRef, ArrowError> {
+    take(value.as_ref(), &UInt32Array::from(vec![0u32; n]), None)
+}
+
 /// Casts to `to`; a value that does not fit is an error, not NULL.
 fn strict_cast(array: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowError> {
     if array.data_type() == to {
@@ -225,8 +282,7 @@ pub fn adapt_batch(
             match src {
                 ColumnSource::Null => Ok(new_null_array(field.data_type(), n)),
                 ColumnSource::Constant(value) => {
-                    let indices = UInt32Array::from(vec![0u32; n]);
-                    take(value.as_ref(), &indices, None).map_err(|e| err(e, value.data_type()))
+                    repeat(value, n).map_err(|e| err(e, value.data_type()))
                 }
                 ColumnSource::File(pos) => {
                     let col = batch.column(*pos);

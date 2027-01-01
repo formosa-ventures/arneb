@@ -10,6 +10,7 @@ arneb-catalog = { path = "../catalog" }
 arneb-connectors = { path = "../connectors" }
 arneb-delta = { path = "../delta" }
 arneb-execution = { path = "../execution" }
+arneb-hudi = { path = "../hudi" }
 arneb-iceberg = { path = "../iceberg" }
 arneb-planner = { path = "../planner" }
 arrow.workspace = true

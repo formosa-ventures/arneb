@@ -273,6 +273,10 @@ pub struct IcebergField {
     /// Field type.
     #[serde(rename = "type", deserialize_with = "de_type")]
     pub field_type: IcebergType,
+    /// What rows have in files written before the field was added, in JSON
+    /// (format v3); `None` is NULL.
+    #[serde(rename = "initial-default", default)]
+    pub initial_default: Option<Value>,
 }
 
 fn de_type<'de, D: serde::Deserializer<'de>>(d: D) -> Result<IcebergType, D::Error> {

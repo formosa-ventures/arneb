@@ -13,6 +13,11 @@
 - [x] 2.1 `[[tables]] format = "hudi"`; distributed test with two workers
 - [x] 2.2 Embedded crate does not link it (`scripts/check-embedded-deps.sh`)
 
-## 3. Docs
+## 3. Hive Metastore
 
-- [x] 3.1 `docs/connectors/hudi.md`, overview, sidebar, configuration, README, CLAUDE.md
+- [x] 3.1 Tell Hudi tables by their provider or input format; read them by their location
+- [x] 3.2 Checked against Hive Metastore 3.1.3 and 4.2.1 with tables that Spark 3.5 and Hudi's sync registered
+
+## 4. Docs
+
+- [x] 4.1 `docs/connectors/hudi.md`, overview, sidebar, configuration, README, CLAUDE.md

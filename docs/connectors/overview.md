@@ -56,7 +56,7 @@ Connectors apply as many pushdown hints as they support. The query engine always
 - [Delta Lake](/connectors/delta) — Delta tables by their directory or in a Hive Metastore, local or in an object store (latest version, read-only)
 - [PostgreSQL](/connectors/postgresql) — a PostgreSQL database as a read-only catalog, with filter/projection/limit pushdown and parallel key-range reads
 - [MySQL](/connectors/mysql) — a MySQL server (or [MariaDB, StarRocks or Doris](/connectors/mysql#mariadb-starrocks-and-doris)) as a read-only catalog (one schema per database), with collation-aware filter pushdown and parallel key-range reads
-- [ClickHouse](/connectors/clickhouse) — a ClickHouse server as a read-only catalog (one schema per database), read as Arrow over HTTP, with filter pushdown
+- [ClickHouse](/connectors/clickhouse) — a ClickHouse server as a read-only catalog (one schema per database), read as Arrow over HTTP, with filter, aggregate and TopN pushdown
 - [SQL Server](/connectors/sqlserver) — a SQL Server database as a read-only catalog, with filter pushdown and parallel key-range reads
 - [Kafka](/connectors/kafka) — the topics of a Kafka cluster as a read-only catalog, read up to where they end when the query is planned
 - [MongoDB](/connectors/mongodb) — the collections of a MongoDB deployment as a read-only catalog, with columns found in the documents

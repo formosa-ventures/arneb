@@ -713,7 +713,8 @@ schemas are the server's databases, so set `default_schema`. See
 A ClickHouse catalog takes `connection_url` (`http://host:8123` or
 `https://host:8443`, without credentials), `user`, `password`,
 `max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs`,
-`domain_compaction_threshold` and `aggregation_pushdown_enabled`. See
+`domain_compaction_threshold`, `aggregation_pushdown_enabled` and
+`topn_pushdown_enabled`. See
 [ClickHouse](/connectors/clickhouse).
 
 A SQL Server catalog takes `connection_url` (`sqlserver://host:port/database`,

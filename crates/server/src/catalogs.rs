@@ -608,7 +608,7 @@ impl LiveCatalogs {
         }
     }
 
-    /// Hive (Iceberg and Delta tables in the same metastore are redirected to
+    /// Hive (Iceberg, Delta and Hudi tables in the same metastore are redirected to
     /// their readers by the Hive catalog).
     async fn build_hive(&self, spec: &CatalogConfig) -> Result<BuiltCatalog, CatalogBuildError> {
         let metastore_uri = spec.metastore_uri.as_deref().ok_or_else(|| {

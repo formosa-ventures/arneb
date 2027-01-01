@@ -1,8 +1,9 @@
 # Hudi Tables
 
 Arneb reads copy-on-write [Apache Hudi](https://hudi.apache.org/) tables that
-another engine, such as Spark, writes, in place and read-only. A table is
-registered by its directory, the one with `.hoodie` in it:
+another engine, such as Spark, writes, in place and read-only. A table is found
+in a [Hive Metastore](#tables-in-a-hive-metastore), or registered by its
+directory, the one with `.hoodie` in it:
 
 ```toml
 [[tables]]
@@ -26,6 +27,26 @@ every node needs the entry, as for any `[[tables]]` entry.
 
 Reading the directory with [`read_parquet`](/sql/files) instead gives wrong
 results: it also has earlier versions of the files.
+
+## Tables in a Hive Metastore
+
+A [`hive` catalog](/connectors/hive) serves the Hudi tables that Spark created in
+its metastore or that Hudi's own sync (`hoodie.datasource.hive_sync.enable`)
+registered there, next to its Hive, Iceberg and Delta tables. Nothing has to be
+configured for them:
+
+```sql
+SELECT count(*) FROM datalake.sales.trips;
+```
+
+The metastore only gives the table's directory. Columns, partitions and files
+come from the table itself, so a commit is visible also before it is synced. The
+files are read with the catalog's `[catalogs.storage]` settings, and workers need
+the same catalog entry.
+
+A table that cannot be read is an error that says why. It stays in table
+listings. For a merge-on-read table this is also the case for the
+read-optimized table that the sync adds (`trips_ro`).
 
 ## Which Tables
 
@@ -104,8 +125,6 @@ In files that are read, row groups are skipped by their own Parquet statistics.
 - Read-only: no `INSERT`, `DELETE` or `CREATE TABLE`.
 - Only the latest state can be read, not an earlier one or the changes between
   two.
-- Tables in a Hive Metastore are not recognized as Hudi tables; register their
-  directory instead.
 - Hudi's indexes and column statistics are not used to skip files.
 - `arneb sql` without a server, and the embedded library, do not read Hudi
   tables.

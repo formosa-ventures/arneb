@@ -159,6 +159,12 @@ Delta tables registered in the same metastore by Spark or Trino
 the latest version in their transaction log. See
 [Delta Lake](/connectors/delta#tables-in-a-hive-metastore).
 
+## Hudi Tables
+
+Copy-on-write Hudi tables in the same metastore are read through the Hive catalog
+too, as of their last completed commit. Merge-on-read tables are an error. See
+[Hudi](/connectors/hudi#tables-in-a-hive-metastore).
+
 ## Storage Configuration
 
 Hive tables are typically stored in object stores. Configure storage credentials either globally or per-catalog:

@@ -28,6 +28,75 @@ const PENDING_PROP: &str = "hudi.pending";
 /// find the files that were planned fails.
 const FINGERPRINT_PROP: &str = "hudi.files";
 
+/// Table property carrying the directory of a table of [`HudiTables`].
+const LOCATION_PROP: &str = "hudi.location";
+/// Tables whose last state [`HudiTables`] keeps.
+const KEPT_TABLES: usize = 16;
+
+/// Hudi tables that a metastore names by their directories.
+pub struct HudiTables {
+    storage: Arc<StorageRegistry>,
+    /// Those used last, the latest at the end.
+    recent: std::sync::Mutex<Vec<Arc<HudiTable>>>,
+}
+
+impl std::fmt::Debug for HudiTables {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HudiTables").finish_non_exhaustive()
+    }
+}
+
+impl HudiTables {
+    /// Tables whose directories are in `storage`.
+    pub fn new(storage: Arc<StorageRegistry>) -> Self {
+        Self {
+            storage,
+            recent: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn table(&self, location: &str) -> Result<Arc<HudiTable>, ConnectorError> {
+        let mut recent = self.recent.lock().unwrap();
+        let table = match recent.iter().position(|t| t.directory.name == location) {
+            Some(at) => recent.remove(at),
+            None => Arc::new(HudiTable::new(self.storage.clone(), location)?),
+        };
+        if recent.len() >= KEPT_TABLES {
+            recent.remove(0);
+        }
+        recent.push(table.clone());
+        Ok(table)
+    }
+
+    /// The last commit of the table at `location`, for planning a query.
+    /// `canonical_name` is its schema and name in the metastore.
+    pub async fn provider(
+        &self,
+        location: &str,
+        canonical_name: (String, String),
+    ) -> Result<Arc<dyn TableProvider>, ConnectorError> {
+        let mut provider = self.table(location)?.latest_provider().await?;
+        provider
+            .properties
+            .insert(LOCATION_PROP.to_string(), location.to_string());
+        provider.canonical_name = Some(canonical_name);
+        Ok(Arc::new(provider))
+    }
+
+    /// The data source of a scan planned with [`Self::provider`], `None` if
+    /// `properties` are of another kind of table.
+    pub async fn data_source(
+        &self,
+        properties: &HashMap<String, String>,
+    ) -> Option<Result<Arc<dyn DataSource>, ConnectorError>> {
+        let location = properties.get(LOCATION_PROP)?;
+        Some(match self.table(location) {
+            Ok(table) => table.data_source(properties).await,
+            Err(e) => Err(e),
+        })
+    }
+}
+
 /// The Hudi table in one directory (local or in an object store).
 pub struct HudiTable {
     directory: Directory,
@@ -143,14 +212,12 @@ impl HudiTable {
         });
         Ok(snapshot)
     }
-}
 
-#[async_trait]
-impl FormatTable for HudiTable {
-    async fn provider(&self) -> Result<Arc<dyn TableProvider>, ConnectorError> {
+    async fn latest_provider(&self) -> Result<HudiTableProvider, ConnectorError> {
         let (snapshot, row_count) = self.latest().await?;
         let pending: Vec<&str> = snapshot.point.pending.iter().map(String::as_str).collect();
-        Ok(Arc::new(HudiTableProvider {
+        Ok(HudiTableProvider {
+            canonical_name: None,
             columns: snapshot.columns.iter().map(|c| c.info.clone()).collect(),
             properties: HashMap::from([
                 (INSTANT_PROP.to_string(), snapshot.point.instant.clone()),
@@ -167,7 +234,14 @@ impl FormatTable for HudiTable {
                 size_bytes: Some(snapshot.files.iter().map(|f| f.size).sum()),
                 columns: HashMap::new(),
             },
-        }))
+        })
+    }
+}
+
+#[async_trait]
+impl FormatTable for HudiTable {
+    async fn provider(&self) -> Result<Arc<dyn TableProvider>, ConnectorError> {
+        Ok(Arc::new(self.latest_provider().await?))
     }
 
     async fn data_source(
@@ -207,6 +281,7 @@ pub struct HudiTableProvider {
     columns: Vec<ColumnInfo>,
     properties: HashMap<String, String>,
     statistics: TableStatistics,
+    canonical_name: Option<(String, String)>,
 }
 
 impl TableProvider for HudiTableProvider {
@@ -222,9 +297,9 @@ impl TableProvider for HudiTableProvider {
         Some(self.statistics.clone())
     }
 
-    /// `None`: a table in a configuration file is found by its exact name
-    /// only.
+    /// `None` for one in a configuration file, which is found by its exact
+    /// name only.
     fn canonical_name(&self) -> Option<(String, String)> {
-        None
+        self.canonical_name.clone()
     }
 }

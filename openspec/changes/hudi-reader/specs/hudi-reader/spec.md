@@ -34,6 +34,19 @@ refused with an error that says which of these it is.
 - **WHEN** a merge-on-read table is queried
 - **THEN** the query fails, even if the table has no log files
 
+### Requirement: Tables in a Hive Metastore
+A `hive` catalog SHALL read a table as a Hudi table if its Spark provider is
+`hudi` or its input format is one of Hudi's, from the table's location, never as
+a plain Hive table.
+
+#### Scenario: Registered by Spark or by Hudi's sync
+- **WHEN** a copy-on-write table was created in Spark SQL, or written by the DataFrame writer with the sync enabled
+- **THEN** a query through the `hive` catalog returns the rows Spark returns
+
+#### Scenario: Merge-on-read
+- **WHEN** the merge-on-read table, or its `_ro` or `_rt` table, is queried
+- **THEN** the query fails with an error that says why, and the table stays in listings
+
 ### Requirement: Skipping partitions
 A file SHALL NOT be opened if its partition's path shows that no row passes the
 filters. A path SHALL only be used when it has the column's own value.

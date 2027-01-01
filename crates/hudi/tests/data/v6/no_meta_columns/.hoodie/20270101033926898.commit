@@ -1,0 +1,70 @@
+{
+  "partitionToWriteStats" : {
+    "x" : [ {
+      "fileId" : "af6583e3-15ec-484b-a2ad-7f109a899a80-0",
+      "path" : "x/af6583e3-15ec-484b-a2ad-7f109a899a80-0_0-428-0_20270101033926898.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 2248,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "x",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 2248,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 95
+      }
+    } ],
+    "y" : [ {
+      "fileId" : "a3ce3b7e-92cc-447d-89ce-bd587bdef4f3-0",
+      "path" : "y/a3ce3b7e-92cc-447d-89ce-bd587bdef4f3-0_1-429-0_20270101033926898.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 2249,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "y",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 2249,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 95
+      }
+    } ]
+  },
+  "compacted" : false,
+  "extraMetadata" : {
+    "schema" : "{\"type\":\"record\",\"name\":\"no_meta_columns_record\",\"namespace\":\"hoodie.no_meta_columns\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"at\",\"type\":\"long\"},{\"name\":\"p\",\"type\":\"string\"}]}",
+    "_hoodie.metadata.ignore.spurious.deletes" : "true",
+    "_.hoodie.allow.multi.write.on.same.instant" : "false",
+    "_hoodie.optimistic.consistency.guard.enable" : "false"
+  },
+  "operationType" : "BULK_INSERT"
+}

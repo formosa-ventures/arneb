@@ -213,6 +213,11 @@ crates/
 │                  # `delta_kernel` reads the log (snapshot.rs), the shared Parquet scan the
 │                  # files (datasource.rs). The version travels in the plan. `delta_kernel` is
 │                  # pinned: from 0.31 it needs a newer Rust than `rust-version`.
+├── hudi/          # Read-only Hudi copy-on-write tables by path (`[[tables]] format = "hudi"`):
+│                  # own reader of `hoodie.properties` and the timeline (timeline.rs, commit.rs);
+│                  # the files of completed commits are listed, not taken from the metadata table
+│                  # (snapshot.rs). The last commit, those still pending and a fingerprint of the
+│                  # files travel in the plan. Merge-on-read tables are refused.
 ├── rdbms/         # Remote-SQL connector framework: Dialect trait, conservative
 │                  # PlanExpr→SQL filter translation (unsafe conjuncts stay
 │                  # local), SELECT building, PK-range SplitPlan carried in

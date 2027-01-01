@@ -1,8 +1,8 @@
 //! Files read directly in a cluster: a coordinator with `[files] enabled`
 //! and two workers run `read_parquet` over a glob as
 //! separate `arneb` processes. The workers read the files the coordinator
-//! listed, and the result matches the data. The Delta tables every node has
-//! configured are read at the version the coordinator planned.
+//! listed, and the result matches the data. The Delta and Hudi tables every node
+//! has configured are read as the coordinator planned them.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -161,17 +161,28 @@ fn start_cluster() -> Cluster {
 }
 
 /// The `[[tables]]` entries of every node: Delta tables that Spark wrote,
-/// and one that is not there.
-fn delta_tables() -> String {
-    let data = concat!(env!("CARGO_MANIFEST_DIR"), "/../delta/tests/data/spark");
-    ["deletion_vectors", "partitioned", "missing"]
-        .iter()
-        .map(|name| {
-            format!(
-                "\n[[tables]]\nname = \"{name}\"\npath = \"{data}/{name}\"\nformat = \"delta\"\n"
-            )
-        })
-        .collect()
+/// and one that is not there, and the same of Hudi.
+fn lake_tables() -> String {
+    let crates = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    [
+        (
+            "deletion_vectors",
+            "delta",
+            "delta/tests/data/spark/deletion_vectors",
+        ),
+        ("partitioned", "delta", "delta/tests/data/spark/partitioned"),
+        ("missing", "delta", "delta/tests/data/spark/missing"),
+        ("hudi", "hudi", "hudi/tests/data/v9/partitioned"),
+        ("hudi_old", "hudi", "hudi/tests/data/v6/maintained"),
+        ("hudi_mor", "hudi", "hudi/tests/data/v9/merge_on_read"),
+    ]
+    .iter()
+    .map(|(name, format, path)| {
+        format!(
+            "\n[[tables]]\nname = \"{name}\"\npath = \"{crates}/{path}\"\nformat = \"{format}\"\n"
+        )
+    })
+    .collect()
 }
 
 /// `None` when a node exited because another process bound its port
@@ -186,7 +197,7 @@ fn try_start_cluster() -> Option<Cluster> {
         format!(
             "bind_address = \"127.0.0.1\"\nport = {pg_port}\n\n[cluster]\nrole = \"coordinator\"\n\
              rpc_port = {coord_rpc}\n\n[files]\nenabled = true\n{}",
-            delta_tables()
+            lake_tables()
         ),
     )
     .unwrap();
@@ -197,7 +208,7 @@ fn try_start_cluster() -> Option<Cluster> {
                 "bind_address = \"127.0.0.1\"\n\n[cluster]\nrole = \"worker\"\nrpc_port = {}\n\
                  coordinator_address = \"127.0.0.1:{coord_rpc}\"\nworker_id = \"worker-{n}\"\n{}",
                 free_port(),
-                delta_tables()
+                lake_tables()
             ),
         )
         .unwrap();
@@ -603,4 +614,41 @@ async fn columns_of_a_file_travel_between_the_nodes() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workers_read_hudi_tables() {
+    let cluster = start_cluster();
+    let (client, connection) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={} user=arneb", cluster.pg_port),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("connect: {e}\n{}", cluster.logs()));
+    tokio::spawn(connection);
+
+    let sql = "SELECT h.region, count(*), sum(h.id), max(o.v) FROM file.default.hudi h \
+               LEFT JOIN file.default.hudi_old o ON o.id = h.id \
+               WHERE h.day >= DATE '2024-01-01' GROUP BY h.region ORDER BY 1";
+    let rows = run(&client, &cluster, sql.to_string()).await;
+    assert_eq!(
+        rows,
+        [["x", "2", "8", "v1"], ["y z", "1", "4", "v4"]],
+        "{}",
+        cluster.logs()
+    );
+    assert!(
+        cluster
+            .log("coordinator")
+            .contains("starting distributed execution"),
+        "{}",
+        cluster.logs()
+    );
+
+    let error = client
+        .simple_query("SELECT * FROM file.default.hudi_mor")
+        .await
+        .unwrap_err();
+    let error = error.as_db_error().unwrap().message().to_string();
+    assert!(error.contains("MERGE_ON_READ"), "{error}");
 }

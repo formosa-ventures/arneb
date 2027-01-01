@@ -47,7 +47,8 @@ pub use plan::{
     WindowFunctionDef,
 };
 pub use planner::{
-    ConstantEvaluator, QueryPlanner, APPROX_DISTINCT_MAX_ERROR, APPROX_DISTINCT_MIN_ERROR,
+    default_max_recursion_depth, parse_max_recursion_depth, ConstantEvaluator, QueryPlanner,
+    APPROX_DISTINCT_MAX_ERROR, APPROX_DISTINCT_MIN_ERROR,
 };
 pub use properties::ActualProperties;
 pub use selectivity::{selectivity, ColumnStatsLookup, EmptyLookup};

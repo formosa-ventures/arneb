@@ -22,6 +22,7 @@ use crate::clauses;
 use crate::nesting::{
     check_depth, check_links, copy_nodes, count_nodes, Level, MAX_EXPRESSION_DEPTH,
 };
+use crate::recursion;
 
 /// Convert a `sqlparser` [`sp::Statement`] into a arneb [`ast::Statement`].
 pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, ParseError> {
@@ -389,7 +390,12 @@ pub(crate) fn convert_query(query: sp::Query) -> Result<ast::Query, ParseError> 
                 clauses::check_cte(&cte)?;
                 let column_aliases = convert_table_alias_columns(&cte.alias)?;
                 let name = cte.alias.name.value;
-                let q = convert_query(*cte.query)?;
+                let recursive = recursive && recursion::reads_itself(&name, &cte.query)?;
+                let q = if recursive {
+                    convert_recursive_query(*cte.query)?
+                } else {
+                    convert_query(*cte.query)?
+                };
                 Ok(ast::CTEDefinition {
                     name,
                     column_aliases,
@@ -486,6 +492,35 @@ fn convert_set_expr(expr: sp::SetExpr) -> Result<ast::QueryBody, ParseError> {
         }
     }
     Ok(union_all(branches))
+}
+
+/// Converts `base UNION [ALL] step`, a query that reads itself. The two stay
+/// the operands of the top set operation, however many branches `base` has.
+fn convert_recursive_query(mut query: sp::Query) -> Result<ast::Query, ParseError> {
+    let values = Box::new(sp::SetExpr::Values(sp::Values {
+        explicit_row: false,
+        value_keyword: false,
+        rows: vec![],
+    }));
+    match *std::mem::replace(&mut query.body, values) {
+        sp::SetExpr::SetOperation {
+            op,
+            set_quantifier,
+            left,
+            right,
+        } => {
+            let op = convert_set_operator(op, set_quantifier)?;
+            query.body = left;
+            let mut query = convert_query(query)?;
+            let step = convert_set_expr(*right)?;
+            query.body = set_operation(op, query.body, step);
+            Ok(query)
+        }
+        body => {
+            query.body = Box::new(body);
+            convert_query(query)
+        }
+    }
 }
 
 fn set_operation(

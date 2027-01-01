@@ -337,7 +337,7 @@ CASE WHEN, COALESCE, NULLIF, CAST (strict at run time, as in Trino), TRY_CAST, B
 SELECT, EXPLAIN; CREATE TABLE, DROP TABLE, CTAS, INSERT INTO (VALUES / SELECT, column lists), DELETE FROM [WHERE] on the memory catalog (all but DELETE also on Iceberg REST catalogs with `writes_enabled`, `write_table.rs`), run in `arneb-engine` (`command.rs`; pgwire command tags, Trino `updateType`). CREATE [OR REPLACE] VIEW / DROP VIEW on the same catalogs: expanded by the planner (`planner/views.rs`), kept in a database's manifest, `SECURITY INVOKER`
 
 ### Advanced DQL
-CTEs (WITH), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP / CUBE / GROUPING SETS with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
+CTEs (WITH), `WITH RECURSIVE` (unrolled while planning up to `max_recursion_depth`, as in Trino: `planner/recursion.rs`), `FROM (VALUES ...)`, UNION ALL/UNION/INTERSECT/EXCEPT, window functions (ROW_NUMBER, RANK, DENSE_RANK, NTILE, LAG/LEAD/FIRST_VALUE/LAST_VALUE with `IGNORE NULLS`, SUM/AVG/COUNT/MIN/MAX OVER; frames from `UNBOUNDED PRECEDING` to `CURRENT ROW` or `UNBOUNDED FOLLOWING`), GROUP BY with HAVING, GROUP BY ROLLUP / CUBE / GROUPING SETS with GROUPING (several arguments; also under a plain GROUP BY), ORDER BY on aggregates/aliases
 
 Also MAX_BY, MIN_BY, ARBITRARY / ANY_VALUE (`max_by.rs`), APPROX_PERCENTILE (`approx_percentile.rs`), COUNT_IF and LISTAGG (rewritten in the parser, the latter to `ARRAY_JOIN(ARRAY_AGG(...))`)
 

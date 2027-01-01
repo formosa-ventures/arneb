@@ -21,6 +21,7 @@ pub mod ast;
 mod clauses;
 mod convert;
 mod nesting;
+mod recursion;
 mod table_version;
 
 use sqlparser::dialect::GenericDialect;

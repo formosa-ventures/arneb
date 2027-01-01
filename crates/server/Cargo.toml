@@ -46,6 +46,7 @@ arneb-delta = { path = "../delta" }
 arneb-hudi = { path = "../hudi" }
 arneb-postgresql = { path = "../postgresql" }
 arneb-mysql = { path = "../mysql" }
+arneb-oracle = { path = "../oracle" }
 arneb-sqlserver = { path = "../sqlserver" }
 arneb-clickhouse = { path = "../clickhouse" }
 arneb-kafka = { path = "../kafka" }

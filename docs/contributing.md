@@ -50,7 +50,7 @@ its tests with:
 
 This starts the server in Docker, waits until it is ready, runs the tests and
 removes the server with its data. The names are `postgresql`, `mysql`, `mariadb`,
-`clickhouse`, `sqlserver` and `kafka`.
+`clickhouse`, `sqlserver`, `oracle`, `mongodb` and `kafka`.
 
 ```bash
 # Leave the server up, so the next run starts at once

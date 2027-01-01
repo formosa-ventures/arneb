@@ -20,6 +20,7 @@ pub mod catalog;
 pub mod commit;
 pub mod data_writer;
 pub mod datasource;
+pub(crate) mod defaults;
 pub(crate) mod deletes;
 mod encoder;
 pub mod manifest;

@@ -111,6 +111,7 @@ export default defineConfig({
             { text: 'MySQL', link: '/connectors/mysql' },
             { text: 'ClickHouse', link: '/connectors/clickhouse' },
             { text: 'SQL Server', link: '/connectors/sqlserver' },
+            { text: 'Oracle', link: '/connectors/oracle' },
             { text: 'Kafka', link: '/connectors/kafka' },
             { text: 'MongoDB', link: '/connectors/mongodb' },
             { text: 'Elasticsearch and OpenSearch', link: '/connectors/elasticsearch' }

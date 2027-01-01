@@ -1954,15 +1954,15 @@ pub struct CatalogConfig {
     pub name: String,
     /// Catalog type: `"hive"` (Iceberg tables in the metastore are read
     /// through it), `"iceberg"` (an Iceberg REST catalog), `"postgresql"`,
-    /// `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"kafka"`, `"mongodb"`,
-    /// `"elasticsearch"` or `"opensearch"`.
+    /// `"mysql"`, `"clickhouse"`, `"sqlserver"`, `"oracle"`, `"kafka"`,
+    /// `"mongodb"`, `"elasticsearch"` or `"opensearch"`.
     #[serde(rename = "type")]
     pub catalog_type: String,
     /// Hive Metastore URI (e.g., "thrift://hms.internal:9083").
     pub metastore_uri: Option<String>,
     /// Default schema name within this catalog (used when it is the
-    /// default catalog). Unset: `default`, `public` for `postgresql`, or
-    /// `dbo` for `sqlserver`; see [`effective_default_schema`](Self::effective_default_schema).
+    /// default catalog). Unset: `default`, `public` for `postgresql`, `dbo`
+    /// for `sqlserver`, or `user` for `oracle`; see [`effective_default_schema`](Self::effective_default_schema).
     #[serde(default)]
     pub default_schema: Option<String>,
     /// Per-catalog storage configuration (overrides global [storage]).
@@ -1988,9 +1988,9 @@ pub struct CatalogConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub writes_enabled: Option<bool>,
 
-    // ---- postgresql, mysql, clickhouse, sqlserver, kafka, mongodb and elasticsearch ----
+    // ---- postgresql, mysql, clickhouse, sqlserver, oracle, kafka, mongodb and elasticsearch ----
     /// `postgresql://host:port/database`, `mysql://host:port[/database]`,
-    /// `sqlserver://host:port/database`, for ClickHouse and Elasticsearch
+    /// `sqlserver://host:port/database`, `oracle://host:port/service`, for ClickHouse and Elasticsearch
     /// `http[s]://host:port`, for Kafka
     /// `kafka://host:port[,host:port...]` or, for MongoDB,
     /// `mongodb://host:port[,host:port...][/?options]` or
@@ -2021,8 +2021,8 @@ pub struct CatalogConfig {
     /// database (postgresql, default true; mysql, default false).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub join_pushdown_enabled: Option<bool>,
-    /// Scale for unconstrained `numeric` columns (default 10; postgresql
-    /// only).
+    /// Scale for unconstrained `numeric` and `NUMBER` columns (default 10;
+    /// postgresql and oracle only).
     pub unconstrained_numeric_scale: Option<i8>,
     /// Seconds allowed to open one connection (default 10).
     pub connect_timeout_secs: Option<u64>,
@@ -2033,12 +2033,13 @@ pub struct CatalogConfig {
     pub domain_compaction_threshold: Option<usize>,
     /// TLS to the database: `disable`, `prefer` (default), `require`,
     /// `verify-ca` (postgresql only) or `verify-full` (postgresql, mysql
-    /// and sqlserver; a clickhouse `https://` URL is always verified).
+    /// and sqlserver; a clickhouse `https://` URL is always verified). An
+    /// oracle catalog has `disable` (its default) and `verify-full`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssl_mode: Option<String>,
     /// PEM file with the CA certificates a verifying `ssl_mode` (or an
     /// Elasticsearch `https://` URL) trusts
-    /// instead of the system's (for sqlserver, besides them). Every node
+    /// instead of the system's (for sqlserver and oracle, besides them). Every node
     /// reads its own copy.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ssl_root_cert: Option<PathBuf>,
@@ -2078,6 +2079,8 @@ impl CatalogConfig {
             (Some(s), _) => s,
             (None, "postgresql") => "public",
             (None, "sqlserver") => "dbo",
+            // A user's own tables are in the schema of its name.
+            (None, "oracle") => self.user.as_deref().unwrap_or("default"),
             (None, _) => "default",
         }
     }
@@ -2689,6 +2692,82 @@ impl CatalogConfig {
     }
 }
 
+impl CatalogConfig {
+    /// The Oracle connector settings, or an error naming the missing or
+    /// unsupported field.
+    pub fn oracle_config(&self) -> Result<arneb_oracle::OracleConfig> {
+        let url = self.connection_url.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("oracle catalog '{}' requires connection_url", self.name)
+        })?;
+        for (set, field) in [
+            (
+                self.aggregation_pushdown_enabled.is_some(),
+                "aggregation_pushdown_enabled",
+            ),
+            (
+                self.topn_pushdown_enabled.is_some(),
+                "topn_pushdown_enabled",
+            ),
+            (
+                self.join_pushdown_enabled.is_some(),
+                "join_pushdown_enabled",
+            ),
+        ] {
+            anyhow::ensure!(
+                !set,
+                "catalog '{}': {field} is not supported for oracle catalogs",
+                self.name
+            );
+        }
+        let positive = |v: u64, field: &str| -> Result<()> {
+            anyhow::ensure!(v > 0, "catalog '{}': {field} must be > 0", self.name);
+            Ok(())
+        };
+        let mut c = arneb_oracle::OracleConfig::new(url.0.clone());
+        c.user = self.user.clone();
+        c.password = self.password.as_ref().map(|p| p.0.clone());
+        if let Some(v) = self.max_connections {
+            positive(v as u64, "max_connections")?;
+            c.max_connections = v;
+        }
+        if let Some(v) = self.split_min_rows {
+            positive(v, "split_min_rows")?;
+            c.split_min_rows = v;
+        }
+        if let Some(v) = self.max_splits {
+            positive(v as u64, "max_splits")?;
+            c.max_splits = v;
+        }
+        if let Some(v) = self.connect_timeout_secs {
+            positive(v, "connect_timeout_secs")?;
+            c.connect_timeout_secs = v;
+        }
+        if let Some(v) = self.pool_wait_timeout_secs {
+            positive(v, "pool_wait_timeout_secs")?;
+            c.pool_wait_timeout_secs = v;
+        }
+        if let Some(v) = self.domain_compaction_threshold {
+            positive(v as u64, "domain_compaction_threshold")?;
+            c.domain_compaction_threshold = v;
+        }
+        if let Some(v) = self.unconstrained_numeric_scale {
+            anyhow::ensure!(
+                (0..=38).contains(&v),
+                "catalog '{}': unconstrained_numeric_scale must be between 0 and 38",
+                self.name
+            );
+            c.unconstrained_numeric_scale = v;
+        }
+        if let Some(mode) = self.parsed_ssl_mode()? {
+            c.ssl_mode = mode;
+        }
+        c.ssl_root_cert = self.ssl_root_cert.clone();
+        c.validate_tls()
+            .map_err(|e| anyhow::anyhow!("catalog '{}': {e}", self.name))?;
+        Ok(c)
+    }
+}
+
 /// Refuse two catalogs with a password whose names normalise to the same
 /// `ARNEB_CATALOG_<NAME>_PASSWORD` (`pg-prod` and `pg_prod`): one variable
 /// would silently set both passwords.
@@ -2701,6 +2780,7 @@ fn check_password_env_vars(catalogs: &[CatalogConfig]) -> Result<()> {
                 | "mysql"
                 | "clickhouse"
                 | "sqlserver"
+                | "oracle"
                 | "kafka"
                 | "mongodb"
                 | "elasticsearch"
@@ -5084,6 +5164,62 @@ domain_compaction_threshold = 250
             .unwrap_err()
             .to_string()
             .contains("requires connection_url"));
+    }
+
+    #[test]
+    fn test_app_config_with_oracle_catalog() {
+        let of = |extra: &str| -> CatalogConfig {
+            let url = "connection_url = \"oracle://db.internal/sales\"";
+            toml::from_str(&format!(
+                "name = \"ora\"\ntype = \"oracle\"\n{url}\n{extra}"
+            ))
+            .unwrap()
+        };
+        let default = of("");
+        assert_eq!(default.effective_default_schema(), "default");
+        let c = default.oracle_config().unwrap();
+        assert_eq!(c.max_connections, arneb_oracle::DEFAULT_MAX_CONNECTIONS);
+        assert_eq!(c.unconstrained_numeric_scale, 10);
+        // There is no `prefer`: TLS has a port of its own.
+        assert_eq!(c.ssl_mode, SslMode::Disable);
+
+        let mut set = of("user = \"app\"\npassword = \"p\"\nmax_connections = 2\n\
+             split_min_rows = 10\nmax_splits = 3\nconnect_timeout_secs = 4\n\
+             pool_wait_timeout_secs = 5\ndomain_compaction_threshold = 6\n\
+             ssl_mode = \"verify-full\"\nssl_root_cert = \"/ca.pem\"\n\
+             unconstrained_numeric_scale = 0\n");
+        set.check_type_settings().unwrap();
+        assert_eq!(set.effective_default_schema(), "app");
+        set.apply_env(|k| (k == "ARNEB_CATALOG_ORA_PASSWORD").then(|| "env-secret".into()));
+        let c = set.oracle_config().unwrap();
+        assert_eq!(c.user.as_deref(), Some("app"));
+        assert_eq!(c.password.as_deref(), Some("env-secret"));
+        assert_eq!(
+            (c.max_connections, c.split_min_rows, c.max_splits),
+            (2, 10, 3)
+        );
+        assert_eq!((c.connect_timeout_secs, c.pool_wait_timeout_secs), (4, 5));
+        assert_eq!(c.domain_compaction_threshold, 6);
+        assert_eq!(c.unconstrained_numeric_scale, 0);
+        assert_eq!(c.ssl_mode, SslMode::VerifyFull);
+        assert_eq!(c.ssl_root_cert, Some("/ca.pem".into()));
+
+        for (field, value) in [
+            ("aggregation_pushdown_enabled", "true"),
+            ("topn_pushdown_enabled", "true"),
+            ("join_pushdown_enabled", "false"),
+            ("unconstrained_numeric_scale", "39"),
+            ("max_connections", "0"),
+            ("ssl_mode", "\"prefer\""),
+            ("ssl_root_cert", "\"/ca.pem\""),
+        ] {
+            let e = of(&format!("{field} = {value}\n")).oracle_config();
+            let e = e.unwrap_err().to_string();
+            assert!(e.contains(field) && e.contains("'ora'"), "{e}");
+        }
+        let no_url: CatalogConfig = toml::from_str("name = \"o\"\ntype = \"oracle\"\n").unwrap();
+        let e = no_url.oracle_config().unwrap_err().to_string();
+        assert!(e.contains("requires connection_url"), "{e}");
     }
 
     #[test]

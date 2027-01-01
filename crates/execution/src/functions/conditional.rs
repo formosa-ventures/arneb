@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use arneb_common::error::ExecutionError;
+use arneb_common::error::{DataErrorKind, ExecutionError};
 use arneb_common::types::DataType;
 use arneb_planner::analyzer::variadic_supertype;
 use arrow::array::{
@@ -31,6 +31,7 @@ pub(crate) fn all_conditional_functions() -> Vec<Arc<dyn ScalarFunction>> {
         Arc::new(ExtremumFunction { greatest: false }),
         Arc::new(SingleRowCheck),
         Arc::new(IsDistinctFrom),
+        Arc::new(RecursionLimit),
     ]
 }
 
@@ -68,6 +69,36 @@ impl ScalarFunction for SingleRowCheck {
             ));
         }
         Ok(args[1].clone())
+    }
+}
+
+/// `__recursion_limit(depth)`: internal, planted by the planner over the
+/// step after the last one a recursive query may take. Fails on any row.
+#[derive(Debug)]
+struct RecursionLimit;
+
+impl ScalarFunction for RecursionLimit {
+    fn name(&self) -> &str {
+        "__RECURSION_LIMIT"
+    }
+
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(DataType::Boolean)
+    }
+
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity("__recursion_limit", args, 1, 1)?;
+        if args[0].is_empty() {
+            return Ok(Arc::new(BooleanArray::from(Vec::<bool>::new())));
+        }
+        let depth = arrow::util::display::array_value_to_string(&args[0], 0)?;
+        Err(ExecutionError::Data {
+            kind: DataErrorKind::RecursionLimit,
+            message: format!(
+                "Recursion depth limit exceeded ({depth}). Use 'max_recursion_depth' session \
+                 property to modify the limit."
+            ),
+        })
     }
 }
 

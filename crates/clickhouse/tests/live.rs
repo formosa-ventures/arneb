@@ -602,6 +602,107 @@ async fn pushed_aggregates_agree_with_arneb() {
     assert!(!taipei.sent()[0].contains("OrNull("));
 }
 
+/// Every `ORDER BY ... LIMIT` must give the same rows with the switch on and
+/// off.
+#[tokio::test]
+async fn pushed_topn_agrees_with_arneb() {
+    let url = require_clickhouse!();
+    let mut off = config(&url, "arneb");
+    off.topn_pushdown_enabled = false;
+    let off = Engine::with("topn_off", off).await;
+    let on = Engine::new(&url, "topn_on", "arneb").await;
+    let mut taipei_off = config(&url, "arneb_taipei");
+    taipei_off.topn_pushdown_enabled = false;
+    let taipei_off = Engine::with("topn_taipei_off", taipei_off).await;
+    let taipei = Engine::new(&url, "topn_taipei", "arneb_taipei").await;
+
+    const ORDERS: [&str; 4] = [
+        "ASC NULLS FIRST",
+        "ASC NULLS LAST",
+        "DESC NULLS FIRST",
+        "DESC NULLS LAST",
+    ];
+    let mut pushed = Vec::new();
+    let mut zones = Vec::new();
+    // Every column of every type, each NULL position, and a tie broken by id.
+    for (table, limits) in [("compare", [2, 4].as_slice()), ("all_types", &[2])] {
+        for column in on.table(table).await.schema() {
+            for order in ORDERS {
+                for limit in limits {
+                    let sql = format!(
+                        "SELECT id, {c} FROM {table} ORDER BY {c} {order}, id LIMIT {limit}",
+                        c = column.name
+                    );
+                    if matches!(column.data_type, DataType::Timestamp { .. }) {
+                        zones.push(sql.clone());
+                    }
+                    pushed.push(sql);
+                }
+            }
+        }
+    }
+    for column in ["f", "f32", "s"] {
+        for order in ORDERS {
+            for limit in [10, 40_010, 130_000] {
+                pushed.push(format!(
+                    "SELECT id, {column} FROM ties ORDER BY {column} {order}, id DESC LIMIT {limit}"
+                ));
+            }
+        }
+    }
+    pushed.extend(
+        [
+            "SELECT id FROM keyed ORDER BY id DESC LIMIT 3",
+            "SELECT label FROM keyed ORDER BY amount DESC, id LIMIT 3",
+            "SELECT amount AS a, id FROM keyed ORDER BY a, id LIMIT 3",
+            "SELECT * FROM keyed WHERE grp = 3 AND label LIKE 'label-1%' ORDER BY id LIMIT 5",
+            "SELECT * FROM keyed WHERE id = 0 ORDER BY id LIMIT 5",
+            "SELECT * FROM compare ORDER BY s, l DESC, id LIMIT 100",
+            // The five first rows are sorted, and two skipped here.
+            "SELECT id FROM keyed ORDER BY id LIMIT 3 OFFSET 2",
+        ]
+        .map(String::from),
+    );
+    let local = [
+        "SELECT id FROM keyed ORDER BY id % 10, id LIMIT 3",
+        "SELECT id FROM keyed WHERE abs(grp) = 1 ORDER BY id LIMIT 3",
+        // Nothing is asked of ClickHouse.
+        "SELECT id FROM keyed ORDER BY id LIMIT 0",
+        "SELECT grp, count(*) AS n FROM keyed GROUP BY grp ORDER BY n DESC, grp LIMIT 2",
+    ];
+
+    let mut wrong = Vec::new();
+    let cases = pushed
+        .iter()
+        .map(|sql| (&on, &off, sql.as_str(), true))
+        .chain(
+            zones
+                .iter()
+                .map(|sql| (&taipei, &taipei_off, sql.as_str(), true)),
+        )
+        .chain(local.iter().map(|sql| (&on, &off, *sql, false)));
+    for (on, off, sql, expect) in cases {
+        on.sent();
+        off.sent();
+        let there = on.try_run(sql).await;
+        let here = off.try_run(sql).await;
+        let ordered = |sent: &[String]| sent.iter().any(|s| s.contains(" ORDER BY "));
+        let sent = on.sent();
+        assert!(!ordered(&off.sent()), "{sql}: switched off");
+        if there != here || there.is_err() || ordered(&sent) != expect {
+            let first = |rows: Result<Vec<String>, String>| {
+                rows.map(|rows| rows.into_iter().take(10).collect::<Vec<_>>())
+            };
+            wrong.push(format!(
+                "{sql}\n  sent {sent:?}\n  ClickHouse {:?}\n  Arneb      {:?}",
+                first(there),
+                first(here)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[tokio::test]
 async fn a_long_or_deep_filter_runs_in_arneb() {
     let url = require_clickhouse!();
@@ -648,6 +749,13 @@ async fn profiles() {
     // `limit = 10` in the profile would cut the result without an error.
     let e = Engine::new(&url, "partial", "arneb_partial").await;
     assert_eq!(e.run("SELECT count(*) FROM keyed").await, ["200000"]);
+
+    // Sorting more rows than the profile allows is an error, not the first
+    // of what was sorted.
+    let e = Engine::new(&url, "sort", "arneb_sort").await;
+    let error = e.try_run("SELECT id FROM keyed ORDER BY amount LIMIT 5000");
+    let error = error.await.unwrap_err();
+    assert!(error.contains("TOO_MANY_ROWS"), "{error}");
 
     let error = ClickhouseCatalog::connect("locked", config(&url, "arneb_locked"))
         .await

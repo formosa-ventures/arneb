@@ -171,6 +171,45 @@ pub fn plan_children(plan: &LogicalPlan) -> Vec<&LogicalPlan> {
     }
 }
 
+/// [`plan_children`], to rewrite in place.
+pub(crate) fn plan_children_mut(plan: &mut LogicalPlan) -> Vec<&mut LogicalPlan> {
+    use LogicalPlan as L;
+    match plan {
+        L::TableScan { .. }
+        | L::ExchangeNode { .. }
+        | L::CreateTable { .. }
+        | L::DropTable { .. }
+        | L::DeleteFrom { .. }
+        | L::DropView { .. }
+        | L::EmptyRelation { .. }
+        | L::OneRow => vec![],
+        L::Projection { input, .. }
+        | L::Filter { input, .. }
+        | L::Sort { input, .. }
+        | L::Limit { input, .. }
+        | L::Explain { input, .. }
+        | L::Distinct { input }
+        | L::Aggregate { input, .. }
+        | L::RollupAggregate { input, .. }
+        | L::PartialAggregate { input, .. }
+        | L::FinalAggregate { input, .. }
+        | L::Window { input, .. }
+        | L::ProjectSet { input, .. }
+        | L::AssignUniqueId { input, .. } => vec![input.as_mut()],
+        L::Join { left, right, .. }
+        | L::SemiJoin { left, right, .. }
+        | L::AntiJoin { left, right, .. }
+        | L::Intersect { left, right }
+        | L::Except { left, right } => vec![left.as_mut(), right.as_mut()],
+        L::UnionAll { inputs } => inputs.iter_mut().collect(),
+        L::ScalarSubquery { subplan } => vec![subplan.as_mut()],
+        L::CreateTableAsSelect { source, .. } | L::InsertInto { source, .. } => {
+            vec![source.as_mut()]
+        }
+        L::CreateView { plan, .. } => vec![plan.as_mut()],
+    }
+}
+
 fn fmt_card(value: f64) -> String {
     if value.is_finite() {
         format!("{:.0}", value)

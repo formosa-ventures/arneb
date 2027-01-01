@@ -17,11 +17,13 @@ use crate::plan::{
     null_extend, JoinCondition, LogicalPlan, PlanExpr, SortExpr, SrfKind, WindowFunctionDef,
 };
 
+mod recursion;
 mod select_clauses;
 mod select_subquery;
 mod unnest;
 mod versions;
 mod views;
+pub use recursion::{default_max_recursion_depth, parse_max_recursion_depth};
 use select_clauses::{AggregateRows, Output};
 use select_subquery::{SelectSubquery, SELECT_SUBQUERY_QUALIFIER};
 pub use versions::ConstantEvaluator;
@@ -61,10 +63,9 @@ pub struct QueryPlanner<'a> {
     /// when resolving an unqualified table name. Single-part names beat
     /// the catalog so the CTE shadows any same-named base table inside its
     /// scope. Scoping is enforced via snapshot-restore around each
-    /// `plan_query` call. `None` is a `WITH RECURSIVE` query while its own
-    /// text is planned, where its name may not be read: recursion is not
-    /// supported, and a table of that name is not what the name means.
-    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Option<Arc<LogicalPlan>>>>,
+    /// `plan_query` call. While the step of a recursive query is planned,
+    /// its name stands for the previous step. See [`recursion`].
+    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Arc<LogicalPlan>>>,
     /// How much the statement's plan has been copied. See
     /// [`Self::copy_plan`]. Shared with the planners of the views the
     /// statement reads.
@@ -510,29 +511,34 @@ fn apply_table_column_aliases(
             schema.len()
         )));
     }
-    let exprs = schema
-        .iter()
-        .enumerate()
-        .map(|(index, column)| PlanExpr::Column {
-            index,
-            name: column.name.clone(),
-            span: None,
-        })
-        .collect();
-    let schema = schema
-        .iter()
+    let renamed = schema
+        .into_iter()
         .zip(column_aliases)
         .map(|(column, alias)| ColumnInfo {
             name: alias.clone(),
-            data_type: column.data_type.clone(),
-            nullable: column.nullable,
+            ..column
         })
         .collect();
-    Ok(LogicalPlan::Projection {
+    Ok(rename_columns(plan, renamed))
+}
+
+/// A projection of every column of `plan` as it is, under `schema`.
+fn rename_columns(plan: LogicalPlan, schema: Vec<ColumnInfo>) -> LogicalPlan {
+    let exprs = plan
+        .schema()
+        .into_iter()
+        .enumerate()
+        .map(|(index, column)| PlanExpr::Column {
+            index,
+            name: column.name,
+            span: None,
+        })
+        .collect();
+    LogicalPlan::Projection {
         input: Box::new(plan),
         exprs,
         schema,
-    })
+    }
 }
 
 impl<'a> QueryPlanner<'a> {
@@ -961,59 +967,15 @@ impl<'a> QueryPlanner<'a> {
         let saved_ctes = self.cte_plans.lock().unwrap().clone();
 
         for cte in &query.ctes {
-            if cte.recursive {
-                self.cte_plans
-                    .lock()
-                    .unwrap()
-                    .insert(cte.name.clone(), None);
-            }
-            let cte_plan = self.plan_query(&cte.query).await?;
-            // Apply column aliases by wrapping the CTE plan in a
-            // projection that renames the output columns to match the
-            // declared names. We keep the original PlanExpr::Column
-            // references untouched — only the ColumnInfo names are
-            // rewritten so downstream `qualifier.col` resolution lands
-            // on the alias the user typed in the WITH list.
-            let cte_plan = if cte.column_aliases.is_empty() {
-                cte_plan
+            let cte_plan = if cte.recursive {
+                Box::pin(self.plan_recursive_cte(cte)).await?
             } else {
-                let schema = cte_plan.schema();
-                if cte.column_aliases.len() != schema.len() {
-                    return Err(PlanError::invalid_expression(format!(
-                        "CTE `{}` declares {} column aliases but produces {} columns",
-                        cte.name,
-                        cte.column_aliases.len(),
-                        schema.len()
-                    )));
-                }
-                let exprs: Vec<PlanExpr> = schema
-                    .iter()
-                    .enumerate()
-                    .map(|(i, c)| PlanExpr::Column {
-                        index: i,
-                        name: c.name.clone(),
-                        span: None,
-                    })
-                    .collect();
-                let renamed_schema: Vec<ColumnInfo> = schema
-                    .iter()
-                    .zip(cte.column_aliases.iter())
-                    .map(|(c, alias)| ColumnInfo {
-                        name: alias.clone(),
-                        data_type: c.data_type.clone(),
-                        nullable: c.nullable,
-                    })
-                    .collect();
-                LogicalPlan::Projection {
-                    input: Box::new(cte_plan),
-                    exprs,
-                    schema: renamed_schema,
-                }
+                recursion::name_cte_columns(self.plan_query(&cte.query).await?, cte)?
             };
             self.cte_plans
                 .lock()
                 .unwrap()
-                .insert(cte.name.clone(), Some(Arc::new(cte_plan)));
+                .insert(cte.name.clone(), Arc::new(cte_plan));
         }
 
         check_set_operation_depth(&query.body)?;
@@ -1381,18 +1343,19 @@ impl<'a> QueryPlanner<'a> {
         };
         let upper = name.to_ascii_uppercase();
         let arity_ok = match upper.as_str() {
-            "ROW_NUMBER" | "RANK" | "DENSE_RANK" => args.is_empty(),
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" => args.is_empty(),
             "COUNT" => args.len() <= 1,
             "SUM" | "AVG" | "MIN" | "MAX" | "NTILE" | "FIRST_VALUE" | "LAST_VALUE" => {
                 args.len() == 1
             }
+            "NTH_VALUE" => args.len() == 2,
             "LAG" | "LEAD" => (1..=3).contains(&args.len()),
             _ => {
                 return Err(PlanError::UnsupportedExpression {
                     message: format!(
                         "window function {name} is not supported (supported: ROW_NUMBER, \
-                         RANK, DENSE_RANK, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, SUM, \
-                         AVG, COUNT, MIN, MAX)"
+                         RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, \
+                         FIRST_VALUE, LAST_VALUE, NTH_VALUE, SUM, AVG, COUNT, MIN, MAX)"
                     ),
                     location: None,
                 })
@@ -1404,7 +1367,8 @@ impl<'a> QueryPlanner<'a> {
             )));
         }
         let lag = matches!(upper.as_str(), "LAG" | "LEAD");
-        if *ignore_nulls && !lag && !matches!(upper.as_str(), "FIRST_VALUE" | "LAST_VALUE") {
+        let frame_value = matches!(upper.as_str(), "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE");
+        if *ignore_nulls && !lag && !frame_value {
             return Err(PlanError::invalid_expression(format!(
                 "window function {name} does not take IGNORE NULLS"
             )));
@@ -1415,7 +1379,8 @@ impl<'a> QueryPlanner<'a> {
                 "window function {name} requires an ORDER BY in its OVER clause"
             )));
         }
-        if lag && frame.is_some() {
+        let no_frame = lag || matches!(upper.as_str(), "PERCENT_RANK" | "CUME_DIST");
+        if no_frame && frame.is_some() {
             return Err(PlanError::invalid_expression(format!(
                 "window function {name} does not take a frame clause (ROWS/RANGE/GROUPS ...)"
             )));
@@ -2854,14 +2819,6 @@ impl<'a> QueryPlanner<'a> {
                         if version.is_some() {
                             return Err(versions::not_kept(&name.table, "a WITH query"));
                         }
-                        let plan = plan.ok_or_else(|| PlanError::UnsupportedExpression {
-                            message: format!(
-                                "WITH RECURSIVE: `{}` reads itself, and recursive queries are \
-                                 not supported",
-                                name.table
-                            ),
-                            location: None,
-                        })?;
                         let plan = self.copy_plan(&plan)?;
                         let plan = apply_table_column_aliases(
                             plan,
@@ -3154,11 +3111,6 @@ impl<'a> QueryPlanner<'a> {
                 if !order_by.is_empty() {
                     check_aggregate_order_by(name)?;
                 }
-                if *distinct && name.eq_ignore_ascii_case("ARRAY_AGG") {
-                    return Err(PlanError::invalid_expression(
-                        "DISTINCT is not supported in array_agg",
-                    ));
-                }
                 if name.eq_ignore_ascii_case("GROUPING") {
                     return Box::pin(self.plan_grouping(args, ctx, node_span)).await;
                 }
@@ -3231,6 +3183,9 @@ impl<'a> QueryPlanner<'a> {
                 } else {
                     Some(Box::new(self.plan_call_order_by(order_by, ctx).await?))
                 };
+                if *distinct && name.eq_ignore_ascii_case("ARRAY_AGG") {
+                    check_distinct_array_agg(&plan_args, plan_order_by.as_deref(), ctx, node_span)?;
+                }
                 if is_percentile(name) {
                     let schema: Vec<ColumnInfo> =
                         ctx.columns.iter().map(|(_, col)| col.clone()).collect();
@@ -5095,8 +5050,8 @@ fn srf_not_supported_here(name: &str, span: Option<arneb_sql_parser::Span>) -> P
     }
 }
 
-/// Checks the bucket count of NTILE and the offset of LAG / LEAD: integers,
-/// and the offset the same for every row, which bounds how far from the
+/// Checks the bucket count of NTILE, the position of NTH_VALUE and the offset
+/// of LAG / LEAD: integers, and the offset the same for every row, which bounds how far from the
 /// current row the operator has to look.
 fn check_navigation_args(
     name: &str,
@@ -5105,6 +5060,7 @@ fn check_navigation_args(
 ) -> Result<(), PlanError> {
     let (what, arg) = match (name, args) {
         ("NTILE", [buckets]) => ("the bucket count", buckets),
+        ("NTH_VALUE", [_, position]) => ("the position", position),
         ("LAG" | "LEAD", [_, offset, ..]) => ("the offset", offset),
         _ => return Ok(()),
     };
@@ -5122,7 +5078,7 @@ fn check_navigation_args(
     }
     let mut has_column = false;
     crate::cost::visit_columns(arg, &mut |_, _| has_column = true);
-    if name != "NTILE" && has_column {
+    if matches!(name, "LAG" | "LEAD") && has_column {
         return Err(PlanError::UnsupportedExpression {
             message: format!("{what} of window function {name} must be a constant, not a column"),
             location: None,
@@ -6091,6 +6047,37 @@ fn is_numeric_or_untyped(expr: &PlanExpr, schema: &[ColumnInfo]) -> bool {
                 | DataType::Decimal128 { .. }
         ),
     }
+}
+
+/// Validates `array_agg(DISTINCT x ORDER BY ...)`. Rows with one `x` become
+/// one element, so there is nothing else to order by, as in Trino.
+#[inline(never)]
+fn check_distinct_array_agg(
+    args: &[PlanExpr],
+    order_by: Option<&Vec<SortExpr>>,
+    ctx: &PlanningContext,
+    span: Option<arneb_sql_parser::Span>,
+) -> Result<(), PlanError> {
+    let invalid = |message: &str| {
+        Err(PlanError::InvalidExpression {
+            message: message.to_string(),
+            location: span.map(|s| s.start),
+        })
+    };
+    let Some(value) = args.first() else {
+        return Ok(());
+    };
+    let mut keys = order_by.into_iter().flatten();
+    if !keys.all(|key| ctx.same(&key.expr, value)) {
+        return invalid(
+            "For aggregate function with DISTINCT, ORDER BY expressions must appear in arguments",
+        );
+    }
+    let schema: Vec<ColumnInfo> = ctx.columns.iter().map(|(_, c)| c.clone()).collect();
+    if plan_expr_type(value, &schema) == Some(DataType::Json) {
+        return invalid("array_agg(DISTINCT ...) does not take JSON values: cast them first");
+    }
+    Ok(())
 }
 
 /// Validates `max_by`, `min_by`, `arbitrary`, `approx_percentile` and

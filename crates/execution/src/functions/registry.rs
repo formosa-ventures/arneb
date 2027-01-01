@@ -332,6 +332,7 @@ mod tests {
         let cases: Vec<(&str, Vec<DataType>)> = vec![
             ("__single_row_check", vec![i.clone(), s.clone()]),
             ("__single_row_check", vec![i.clone(), dec.clone()]),
+            ("__recursion_limit", vec![i.clone()]),
             ("__is_distinct_from", vec![s.clone(), s.clone()]),
             ("__decimal_avg", vec![dec38.clone(), i.clone()]),
             ("greatest", vec![i32t.clone(), i.clone()]),

@@ -159,6 +159,7 @@ runs the in-binary defaults.
 | Data-parallel scan | on | `ARNEB_DATA_PARALLEL_SCAN=0` | Splits a fact-table scan across all workers (M×N fan-out) instead of one worker per table. |
 | Broadcast build-side swap | on | `ARNEB_BROADCAST_BUILD_SIDE_SWAP=0` | Builds the estimated-smaller side of a broadcast join and streams the larger side. |
 | Broadcast build cap | `1000000000` bytes | `ARNEB_BROADCAST_MAX_BUILD_BYTES=<bytes>` (`0` disables broadcast) | Largest estimated build side that is broadcast rather than hash-partitioned. |
+| Recursion depth | `10` steps | `ARNEB_MAX_RECURSION_DEPTH=<steps>` | How many steps a [recursive query](/sql/advanced#recursive-queries) may take in a session that does not set `max_recursion_depth`. Trino's default. The plan grows with its square. |
 | Scan batch size | `16384` rows | `ARNEB_SCAN_BATCH_SIZE=<rows>` | Arrow batch size for file and Hive scans; larger amortises per-batch overhead at the cost of in-flight memory. |
 | Scan back-pressure | on | `ARNEB_SCAN_BACKPRESSURE=0` (or `false`, `off`, `no`) | A Parquet split whose read buffer does not fit in the query's memory pool waits until another split of the same scan reads a batch or finishes, instead of being counted past the cap. Each scan always reads at least one split, and a split that has waited 5 s with no progress from the others is let in anyway (logged on `arneb::mem`). Under a per-query cap the scans' share of the pool stays within the cap plus one row group per scan running at once; without pressure nothing waits. |
 | Channel back-pressure | on | `ARNEB_CHANNEL_BACKPRESSURE=0` (or `false`, `off`, `no`) | Batches waiting in the channels between operators inside a node (the merge of a scan's partitions, the shuffle in front of a partitioned join) are counted on the query's memory pool until the next operator takes them. When the pool is full and a channel already holds a batch, the operator feeding it waits until that batch is taken. An empty channel always takes one batch, and a batch that has waited 5 s without its channel being read is let in anyway (logged on `arneb::mem`); those batches are not counted on the pool, so they never take room from an operator that cannot spill, and each channel holds at most about one batch past the cap. Without a memory limit nothing is counted or waits. `0` sends a batch the pool has no room for at once, uncounted. |
@@ -608,8 +609,8 @@ format = "csv"
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `name` | string | yes | Table name used in SQL queries |
-| `path` | string | yes | File path, or a Delta table's directory (local or remote `s3://`, `gs://`, `az://`) |
-| `format` | string | yes | `"parquet"`, `"csv"` or `"delta"` (see [Delta Lake](/connectors/delta)) |
+| `path` | string | yes | File path, or a Delta or Hudi table's directory (local or remote `s3://`, `gs://`, `az://`) |
+| `format` | string | yes | `"parquet"`, `"csv"`, `"delta"` (see [Delta Lake](/connectors/delta)) or `"hudi"` (see [Hudi](/connectors/hudi)) |
 
 ## Reading Files in SQL
 
@@ -723,7 +724,8 @@ schemas are the server's databases, so set `default_schema`. See
 A ClickHouse catalog takes `connection_url` (`http://host:8123` or
 `https://host:8443`, without credentials), `user`, `password`,
 `max_connections`, `connect_timeout_secs`, `pool_wait_timeout_secs`,
-`domain_compaction_threshold` and `aggregation_pushdown_enabled`. See
+`domain_compaction_threshold`, `aggregation_pushdown_enabled` and
+`topn_pushdown_enabled`. See
 [ClickHouse](/connectors/clickhouse).
 
 A SQL Server catalog takes `connection_url` (`sqlserver://host:port/database`,

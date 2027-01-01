@@ -1,0 +1,70 @@
+{
+  "partitionToWriteStats" : {
+    "x" : [ {
+      "fileId" : "7db2c77e-d32a-49a7-a83d-4fceb6e03d43-0",
+      "path" : "x/7db2c77e-d32a-49a7-a83d-4fceb6e03d43-0_0-424-0_20270101033926502.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 3274,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "x",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3274,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 116
+      }
+    } ],
+    "y" : [ {
+      "fileId" : "ffe407b1-9741-4293-8496-27fe98b972c8-0",
+      "path" : "y/ffe407b1-9741-4293-8496-27fe98b972c8-0_1-425-0_20270101033926502.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 3275,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "y",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3275,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 116
+      }
+    } ]
+  },
+  "compacted" : false,
+  "extraMetadata" : {
+    "schema" : "{\"type\":\"record\",\"name\":\"dropped_record\",\"namespace\":\"hoodie.dropped\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"at\",\"type\":\"long\"},{\"name\":\"p\",\"type\":\"string\"}]}",
+    "_hoodie.metadata.ignore.spurious.deletes" : "true",
+    "_.hoodie.allow.multi.write.on.same.instant" : "false",
+    "_hoodie.optimistic.consistency.guard.enable" : "false"
+  },
+  "operationType" : "BULK_INSERT"
+}

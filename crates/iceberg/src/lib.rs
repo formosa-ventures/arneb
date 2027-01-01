@@ -21,6 +21,7 @@ pub mod commit;
 pub mod data_writer;
 pub mod datasource;
 pub(crate) mod deletes;
+mod encoder;
 pub mod manifest;
 pub mod manifest_writer;
 pub mod metadata;

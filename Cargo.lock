@@ -200,6 +200,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -409,6 +410,30 @@ dependencies = [
  "tokio",
  "tracing",
  "volo-thrift",
+]
+
+[[package]]
+name = "arneb-hudi"
+version = "0.3.10"
+dependencies = [
+ "apache-avro",
+ "arneb-catalog",
+ "arneb-common",
+ "arneb-connectors",
+ "arneb-execution",
+ "arneb-planner",
+ "arneb-sql-parser",
+ "arrow",
+ "async-trait",
+ "futures",
+ "object_store",
+ "parquet",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -681,6 +706,7 @@ dependencies = [
  "arneb-engine",
  "arneb-execution",
  "arneb-hive",
+ "arneb-hudi",
  "arneb-iceberg",
  "arneb-kafka",
  "arneb-mongodb",

@@ -1,0 +1,70 @@
+{
+  "partitionToWriteStats" : {
+    "2024/02" : [ {
+      "fileId" : "f0b13733-27c1-45b1-a8fd-4251d3f9d4b7-0",
+      "path" : "2024/02/f0b13733-27c1-45b1-a8fd-4251d3f9d4b7-0_1-421-0_20270101033926122.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 3334,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "2024/02",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3334,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 103
+      }
+    } ],
+    "2024/01" : [ {
+      "fileId" : "3d9b6b4d-29fa-48cf-880a-b86c12a8229b-0",
+      "path" : "2024/01/3d9b6b4d-29fa-48cf-880a-b86c12a8229b-0_0-420-0_20270101033926122.parquet",
+      "cdcStats" : null,
+      "prevCommit" : "null",
+      "numWrites" : 1,
+      "numDeletes" : 0,
+      "numUpdateWrites" : 0,
+      "numInserts" : 1,
+      "totalWriteBytes" : 3334,
+      "totalWriteErrors" : 0,
+      "tempPath" : null,
+      "partitionPath" : "2024/01",
+      "totalLogRecords" : 0,
+      "totalLogFilesCompacted" : 0,
+      "totalLogSizeCompacted" : 0,
+      "totalUpdatedRecordsCompacted" : 0,
+      "totalLogBlocks" : 0,
+      "totalCorruptLogBlock" : 0,
+      "totalRollbackBlocks" : 0,
+      "fileSizeInBytes" : 3334,
+      "minEventTime" : null,
+      "maxEventTime" : null,
+      "runtimeStats" : {
+        "totalScanTime" : 0,
+        "totalUpsertTime" : 0,
+        "totalCreateTime" : 107
+      }
+    } ]
+  },
+  "compacted" : false,
+  "extraMetadata" : {
+    "schema" : "{\"type\":\"record\",\"name\":\"by_month_record\",\"namespace\":\"hoodie.by_month\",\"fields\":[{\"name\":\"id\",\"type\":\"int\"},{\"name\":\"at\",\"type\":\"long\"},{\"name\":\"p\",\"type\":\"string\"}]}",
+    "_hoodie.metadata.ignore.spurious.deletes" : "true",
+    "_.hoodie.allow.multi.write.on.same.instant" : "false",
+    "_hoodie.optimistic.consistency.guard.enable" : "false"
+  },
+  "operationType" : "BULK_INSERT"
+}

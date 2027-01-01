@@ -237,9 +237,12 @@ Common classifications: `SYNTAX_ERROR`, `TABLE_NOT_FOUND`, `COLUMN_NOT_FOUND`,
   completion, then pages are served from memory, as with pgwire. There is no
   streaming of the first rows while the query is still running.
 - **Session properties are mostly not interpreted.** `SET SESSION` round-trips
-  to the client correctly, but only `query_max_execution_time` and
-  `query_max_run_time` change engine behavior (see
-  [Time limits and queuing](#time-limits-and-queuing)).
+  to the client correctly, but only `query_max_execution_time`,
+  `query_max_run_time` (see
+  [Time limits and queuing](#time-limits-and-queuing)) and
+  `max_recursion_depth` (see
+  [Recursive queries](/sql/advanced#recursive-queries)) change engine
+  behavior.
 - **`DESCRIBE INPUT` / `DESCRIBE OUTPUT`** are not supported, so JDBC
   `PreparedStatement.getMetaData()` before execution fails.
 - **Transactions** are accepted as no-ops; every statement autocommits.

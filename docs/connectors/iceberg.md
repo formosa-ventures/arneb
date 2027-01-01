@@ -137,10 +137,12 @@ and can share tables with them:
   statement fails and has written nothing.
 - It changes the table **only if nobody else has** since. HMS checks that from
   2.3.10 and 4.0.0-beta-1 on ([HIVE-26882](https://issues.apache.org/jira/browse/HIVE-26882)).
-- A table with the property `engine.hive.lock-enabled` = `false` is not locked,
-  which leaves only that check. **Do not set it with an older HMS**: writers
-  could then overwrite each other's rows. An HMS on MySQL or MariaDB also needs
-  [HIVE-28121](https://issues.apache.org/jira/browse/HIVE-28121).
+- A table whose parameter `engine.hive.lock-enabled` is `false` **in HMS** is not
+  locked, which leaves only that check. **Do not set it with an older HMS**:
+  writers could then overwrite each other's rows. An HMS on MySQL or MariaDB
+  also needs [HIVE-28121](https://issues.apache.org/jira/browse/HIVE-28121).
+  Trino's `extra_properties` do not reach HMS: Trino goes on locking a table
+  that was created with the property that way, and so does Arneb.
 - If other writers do not lock, because of
   `iceberg.hive-catalog.locking-enabled=false` in Trino or
   `iceberg.engine.hive.lock-enabled=false` in Spark, the same goes for them.

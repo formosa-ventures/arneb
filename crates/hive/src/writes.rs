@@ -75,11 +75,13 @@ fn parameter<'a>(table: &'a Table, name: &str) -> Option<&'a str> {
     Some(table.parameters.as_ref()?.get(name)?.as_str())
 }
 
-/// Whether writers of `table` take its lock.
-fn takes_lock(table: &Table, file: &MetadataFile) -> bool {
-    parameter(table, LOCK_ENABLED)
-        .or_else(|| file.property(LOCK_ENABLED))
-        .is_none_or(|v| !v.trim().eq_ignore_ascii_case("false"))
+/// Whether writers of `table` take its lock. The metadata file may say `false`
+/// where HMS says nothing: Trino writes the property of a new table only
+/// there, but reads it only in HMS. So it takes the lock of such a table, and
+/// then does not require the location its commit was built on: without the
+/// lock, Arneb's commit could be overwritten.
+fn takes_lock(table: &Table) -> bool {
+    parameter(table, LOCK_ENABLED).is_none_or(|v| !v.trim().eq_ignore_ascii_case("false"))
 }
 
 /// `table` at the metadata file `next`.
@@ -330,16 +332,12 @@ impl TableCatalog for HiveIcebergTables {
     }
 
     async fn commit(&self, namespace: &str, table: &str, request: &Value) -> CommitAnswer {
-        let (stored, location) = match self.current(namespace, table).await {
-            Ok(Some(current)) => current,
+        let stored = match self.current(namespace, table).await {
+            Ok(Some((stored, _))) => stored,
             Ok(None) => return CommitAnswer::Conflict("the table is gone".to_owned()),
             Err(e) => return CommitAnswer::NotProcessed(e.to_string()),
         };
-        let file = match MetadataFile::read(&self.storage, &location).await {
-            Ok(file) => file,
-            Err(e) => return CommitAnswer::NotProcessed(e.to_string()),
-        };
-        if !takes_lock(&stored, &file) {
+        if !takes_lock(&stored) {
             return self.swap(namespace, table, request).await;
         }
         // The names as HMS stores them: other spellings may be other locks.
@@ -400,14 +398,11 @@ mod tests {
             .unwrap()
     }
 
-    #[tokio::test]
-    async fn the_table_says_whether_it_is_locked() {
-        let unset = file(serde_json::json!({})).await;
-        let off = file(serde_json::json!({ LOCK_ENABLED: "false" })).await;
-        assert!(takes_lock(&table(&[]), &unset));
-        assert!(!takes_lock(&table(&[]), &off));
-        assert!(!takes_lock(&table(&[(LOCK_ENABLED, "FALSE")]), &unset));
-        assert!(takes_lock(&table(&[(LOCK_ENABLED, "true")]), &off));
+    #[test]
+    fn hms_says_whether_a_table_is_locked() {
+        assert!(takes_lock(&table(&[])));
+        assert!(!takes_lock(&table(&[(LOCK_ENABLED, "FALSE")])));
+        assert!(takes_lock(&table(&[(LOCK_ENABLED, "true")])));
     }
 
     #[tokio::test]

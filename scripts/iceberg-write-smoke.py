@@ -865,12 +865,31 @@ def on_hive(arneb, metastore):
         "SELECT count(*) FROM ((SELECT * FROM src EXCEPT SELECT * FROM dst) "
         "UNION ALL (SELECT * FROM dst EXCEPT SELECT * FROM src))"), ["0"])
 
-    for table, lock in (("locked", "true"), ("unlocked", "false")):
+    def create(table, lock):
         theirs(
             f"DROP TABLE IF EXISTS {table}; CREATE TABLE {table} (w varchar, n bigint) WITH "
             "(partitioning = ARRAY['w'], extra_properties = "
             f"MAP(ARRAY['engine.hive.lock-enabled'], ARRAY['{lock}']))"
         )
+
+    create("locked", "true")
+    # Trino writes the property to the metadata file only, and looks for it
+    # only in HMS: it still takes the lock of this one.
+    create("unlocked_in_file", "false")
+    # Its Hive connector writes what it is told to HMS. The files are those of
+    # another table, with a name of its own: once they are gone, it could not
+    # be dropped.
+    source = f"unlocked_{os.getpid()}"
+    create(source, "false")
+    file = theirs(f'SELECT file FROM "{source}$metadata_log_entries" ORDER BY timestamp DESC LIMIT 1')[0]
+    theirs(
+        "DROP TABLE IF EXISTS unlocked; CREATE TABLE hive.smoke.unlocked (w varchar, n bigint) WITH "
+        f"(external_location = '{file.rsplit('/metadata/', 1)[0]}', extra_properties = MAP("
+        "ARRAY['table_type', 'metadata_location', 'engine.hive.lock-enabled'], "
+        f"ARRAY['ICEBERG', '{file}', 'false']))"
+    )
+
+    for table in ("locked", "unlocked_in_file", "unlocked"):
 
         def write(w):
             written = 0

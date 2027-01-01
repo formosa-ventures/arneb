@@ -207,6 +207,12 @@ them sends the condition. So Arneb takes the lock unless the table says
 otherwise, and sends the condition always: an HMS that does not know it
 ignores it.
 
+Only the parameter in HMS counts as the table's word. Trino does not send
+the condition when it locks, and it looks for the property in HMS alone,
+while its own `CREATE TABLE` writes it to the metadata file alone. Arneb
+first took the file's word as well, did not lock such a table, and Trino's
+commits overwrote some of Arneb's.
+
 The commit loop is the one for REST catalogs. `TableCatalog` is what it needs
 of a catalog; the Hive implementation applies the same request, requirements
 and updates, to the metadata file under the lock. An exception from

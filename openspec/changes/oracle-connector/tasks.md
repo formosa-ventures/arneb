@@ -34,7 +34,7 @@
 
 ## Later
 
-- [ ] Dynamic filters on DECIMAL join keys, in the engine
+- [x] Dynamic filters on DECIMAL join keys, in the engine (`openspec/changes/decimal-dynamic-filters`)
 - [ ] Aggregate, TopN and join pushdown
 - [ ] Interrupting a statement, once the driver can
 - [ ] Autonomous Database, and 12c to 19c: not tested

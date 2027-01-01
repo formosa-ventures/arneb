@@ -215,7 +215,7 @@ database in one statement*.
   dimensions in MySQL and facts in Hive, TPC-H is 22/22 cell-identical to Trino too.
   It also reads MariaDB, StarRocks and Doris.
 - **A read-only ClickHouse connector** that reads tables as Arrow over HTTP,
-  with filter and aggregate pushdown.
+  with filter, aggregate and TopN pushdown.
 - **A read-only SQL Server connector** with Trino's type mapping, filter pushdown,
   parallel key-range reads and, where the database allows it, snapshot isolation.
 - **A read-only Kafka connector**: each topic is a table, read up to where it

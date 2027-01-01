@@ -37,6 +37,7 @@
 
 ## Later
 
-- [ ] Aggregate and TopN pushdown
+- [x] Aggregate pushdown (#732)
+- [x] TopN pushdown (`clickhouse-topn-pushdown`)
 - [ ] `LIMIT` in the remote query
 - [ ] Splits

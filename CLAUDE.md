@@ -231,7 +231,7 @@ crates/
 ├── clickhouse/    # Read-only ClickHouse catalog (`type = "clickhouse"`) on arneb-rdbms:
 │                  # HTTP interface with FORMAT ArrowStream (decode.rs accepts only a
 │                  # stream with its end marker), type mapping from system.columns,
-│                  # projection/filter/aggregate pushdown, one stream per table.
+│                  # projection/filter/aggregate/TopN pushdown, one stream per table.
 │                  # Live tests need ARNEB_TEST_CLICKHOUSE_URL (docker compose up -d clickhouse).
 ├── sqlserver/     # Read-only SQL Server catalog (`type = "sqlserver"`, one database) on
 │                  # arneb-rdbms: TDS through `tiberius`, discovery from `sys.*`, filters

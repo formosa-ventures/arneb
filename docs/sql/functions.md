@@ -561,7 +561,7 @@ The array and map functions follow Trino. `GENERATE_SUBSCRIPTS` and
 
 | Function | Result |
 |---|---|
-| `ARRAY_AGG(x [ORDER BY k [ASC\|DESC] [NULLS FIRST\|LAST], ...])` | The values of `x` in a group as an array, `NULL`s included. An empty input gives one `NULL` row (no `GROUP BY`). `DISTINCT` is refused. |
+| `ARRAY_AGG([DISTINCT] x [ORDER BY k [ASC\|DESC] [NULLS FIRST\|LAST], ...])` | The values of `x` in a group as an array, `NULL`s included. An empty input gives one `NULL` row (no `GROUP BY`). `DISTINCT` keeps each value once, `NULL` too, and allows only `x` in `ORDER BY`; it does not take `JSON`. |
 | `BOOL_AND(b)` | `true` if every non-`NULL` value is true, `NULL` for no values. The counterpart of `BOOL_OR`. |
 | `UNNEST(array)` | One row per element. For `FROM`, see [UNNEST in FROM](/sql/advanced#unnest-in-from). |
 | `MAP_KEYS(map)`, `MAP_VALUES(map)` | The keys and the values of a map as arrays, both in the same order. |

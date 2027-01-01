@@ -99,7 +99,7 @@ an audit record
 | PostgreSQL | Tables and views | Read-only, with pushdown and parallel key-range reads. See [PostgreSQL](/connectors/postgresql) |
 | MySQL 8.0+ | Tables and views | Read-only, with pushdown and parallel key-range reads. See [MySQL](/connectors/mysql) |
 | MariaDB, StarRocks, Apache Doris | Tables and views | Read-only, through the MySQL connector. See [MySQL](/connectors/mysql#mariadb-starrocks-and-doris) |
-| ClickHouse | Tables and views | Read-only, with filter pushdown. See [ClickHouse](/connectors/clickhouse) |
+| ClickHouse | Tables and views | Read-only, with filter, aggregate and TopN pushdown. See [ClickHouse](/connectors/clickhouse) |
 | SQL Server | Tables and views | Read-only, with filter pushdown and parallel key-range reads. See [SQL Server](/connectors/sqlserver) |
 | Oracle Database 12.1+ | Tables and views | Read-only, with filter pushdown and parallel key-range reads. See [Oracle](/connectors/oracle) |
 | Kafka | Topics | Read-only; text and JSON messages, and Avro and Protobuf with a schema registry. See [Kafka](/connectors/kafka) |

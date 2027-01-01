@@ -12,8 +12,9 @@ WHERE v.day >= DATE '2026-12-01'
 GROUP BY c.c_mktsegment;
 ```
 
-The column list and the filters that ClickHouse evaluates exactly as Arneb does
-are pushed into ClickHouse. Joins, aggregates, sorts and limits run in Arneb.
+The column list, and the filters, aggregates and `ORDER BY … LIMIT` that
+ClickHouse evaluates exactly as Arneb does, are pushed into ClickHouse. Joins
+and everything else run in Arneb.
 
 Arneb uses ClickHouse's HTTP interface and reads results as Arrow.
 Tested with ClickHouse 24.8, 25.8 and 26.8.
@@ -33,6 +34,7 @@ default_schema = "web"      # a ClickHouse database
 # pool_wait_timeout_secs = 60
 # domain_compaction_threshold = 1000
 # aggregation_pushdown_enabled = true
+# topn_pushdown_enabled = true
 ```
 
 | Field | Default | Description |
@@ -45,10 +47,11 @@ default_schema = "web"      # a ClickHouse database
 | `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits when all `max_connections` are busy, before the query fails. |
 | `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. See [PostgreSQL: cross-source joins](/connectors/postgresql#cross-source-joins), which works the same way. |
 | `aggregation_pushdown_enabled` | `true` | Run eligible aggregates in ClickHouse. See [Aggregate pushdown](#aggregate-pushdown). |
+| `topn_pushdown_enabled` | `true` | Sort `ORDER BY … LIMIT` over one table in ClickHouse. See [TopN pushdown](#topn-pushdown). |
 
 The split and pushdown options of the other databases (`split_min_rows`,
-`max_splits`, `topn_pushdown_enabled`, `join_pushdown_enabled`,
-`unconstrained_numeric_scale`, `ssl_mode`, `ssl_root_cert`) are an error on a
+`max_splits`, `join_pushdown_enabled`, `unconstrained_numeric_scale`,
+`ssl_mode`, `ssl_root_cert`) are an error on a
 `clickhouse` catalog. An `https://` URL is always encrypted, and its certificate
 is checked against the system's CAs.
 
@@ -144,7 +147,7 @@ A scan runs one `SELECT … FORMAT ArrowStream`.
   skipping indexes for them.
 - **Dynamic filters** from hash joins are pushed as `IN` lists or compacted
   ranges, as for PostgreSQL.
-- **`LIMIT`** is applied in Arneb and is not part of the remote SQL. Once the
+- **`LIMIT`** without `ORDER BY` is applied in Arneb and is not part of the remote SQL. Once the
   query has enough rows, Arneb closes the connection, and ClickHouse stops
   reading.
 
@@ -194,6 +197,35 @@ filters stay in Arneb, expressions as arguments (`SUM(a * b)`), and other
 
 With `RUST_LOG=arneb::rdbms=debug`, each statement is a `remote aggregate` event.
 
+## TopN pushdown
+
+With `topn_pushdown_enabled = true` (the default), `ORDER BY … LIMIT n` over one
+ClickHouse table or view is sorted in ClickHouse, which then sends only `n` rows.
+When the sort keys are a prefix of the table's own `ORDER BY`, ClickHouse also
+reads only the start (or end) of the table. With an `OFFSET`, ClickHouse sends
+the skipped rows too; past 100,000 rows in all, the sort runs in Arneb.
+
+Columns of every type can be sort keys, in any direction and with
+`NULLS FIRST` or `NULLS LAST` (NULLs are last unless the query says otherwise).
+The order is always Arneb's:
+
+- `Enum`, `UUID`, `IPv4` and `IPv6` sort by the text Arneb reads, as
+  `toString(col)`, not by ClickHouse's own order.
+- NaN is the largest number. ClickHouse keeps NaN next to the NULLs, so for
+  `DESC NULLS LAST` and `ASC NULLS FIRST` the statement sorts by `isNaN(col)`
+  first.
+- A `DateTime` without a time zone, on a server that is not in UTC, sorts by its
+  wall clock.
+
+The query is sorted in Arneb when a sort key is an expression, when a filter
+stays in Arneb (see [Pushdown](#pushdown)), and when the sort is above a join or
+an aggregate. Rows that are equal on all sort keys have no order among them, so
+which of them make the limit can differ from one run to the next. Add a unique
+column to the sort keys to fix it.
+
+Set the option to `false` to keep the sort off the ClickHouse server. With
+`RUST_LOG=arneb::rdbms=debug`, each statement is a `remote TopN` event.
+
 ## Failures and cancellation
 
 ClickHouse starts to answer before it has the whole result. If the query fails
@@ -208,7 +240,7 @@ Arneb closes the connection and ClickHouse stops the query.
 - **Read-only**: `INSERT`, `DELETE` and DDL against a ClickHouse catalog fail,
   and nothing is sent to the server.
 - A table is read as one stream, by one worker in distributed mode.
-- `ORDER BY … LIMIT` and joins between tables of the catalog run in Arneb.
+- Joins between tables of the catalog run in Arneb.
 - Metadata is read on each query that references a table, with no cache.
 
 ## Local environment

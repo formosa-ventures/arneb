@@ -3148,7 +3148,7 @@ mod tests {
                 "window frame",
             ),
             (
-                "SELECT percent_rank() OVER (ORDER BY id) FROM w",
+                "SELECT max_by(v, id) OVER (ORDER BY id) FROM w",
                 "not supported",
             ),
             ("SELECT id FROM w WHERE row_number() OVER () > 1", "window"),

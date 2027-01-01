@@ -919,8 +919,8 @@ async fn run(
                         .register_table(&table.name, &table.path, format, schema)
                         .await
                 }
-                TableFormat::Delta => {
-                    register_delta_table(&file_factory, &file_storage_registry, table)
+                TableFormat::Delta | TableFormat::Hudi => {
+                    register_format_table(&file_factory, &file_storage_registry, table, format)
                 }
             };
             if let Err(e) = registered {
@@ -2695,6 +2695,8 @@ enum TableFormat {
     File(FileFormat),
     /// A Delta Lake table's directory.
     Delta,
+    /// An Apache Hudi table's directory.
+    Hudi,
 }
 
 /// A `[[tables]]` entry, its format and, for CSV, its columns.
@@ -2704,22 +2706,27 @@ type FileTable<'a> = (
     Option<Vec<arneb_common::types::ColumnInfo>>,
 );
 
-/// Registers a Delta table by its path alone. Every query reads its log
-/// anew, so one that is not there yet, or that cannot be read now, is
+/// Registers a Delta or Hudi table by its path alone. Every query reads its
+/// log anew, so one that is not there yet, or that cannot be read now, is
 /// registered too, and a query on it says why.
-fn register_delta_table(
+fn register_format_table(
     factory: &FileConnectorFactory,
     storage: &Arc<StorageRegistry>,
     table: &config::TableConfig,
+    format: TableFormat,
 ) -> Result<(), arneb_common::error::ConnectorError> {
-    let delta = arneb_delta::DeltaTable::new(storage.clone(), &table.path)?;
-    factory.register_format_table(&table.name, Arc::new(delta));
+    let storage = storage.clone();
+    let format_table: Arc<dyn arneb_connectors::file::FormatTable> = match format {
+        TableFormat::Hudi => Arc::new(arneb_hudi::HudiTable::new(storage, &table.path)?),
+        _ => Arc::new(arneb_delta::DeltaTable::new(storage, &table.path)?),
+    };
+    factory.register_format_table(&table.name, format_table);
     Ok(())
 }
 
 /// Each `[[tables]]` entry with its format and, for CSV, its schema. An
-/// unsupported format, a CSV table without a schema, a Delta table with one
-/// or a bad column type refuses the start; checked before the state store is written.
+/// unsupported format, a CSV table without a schema, a Delta or Hudi
+/// table with one or a bad column type refuses the start; checked before the state store is written.
 fn parse_file_tables(tables: &[config::TableConfig]) -> Result<Vec<FileTable<'_>>> {
     tables
         .iter()
@@ -2728,6 +2735,7 @@ fn parse_file_tables(tables: &[config::TableConfig]) -> Result<Vec<FileTable<'_>
                 "csv" => TableFormat::File(FileFormat::Csv),
                 "parquet" => TableFormat::File(FileFormat::Parquet),
                 "delta" => TableFormat::Delta,
+                "hudi" => TableFormat::Hudi,
                 other => bail!(
                     "unsupported table format '{}' for table '{}'",
                     other,
@@ -2758,10 +2766,10 @@ fn parse_file_tables(tables: &[config::TableConfig]) -> Result<Vec<FileTable<'_>
                     Some(columns?)
                 }
                 TableFormat::File(FileFormat::Parquet) => None,
-                TableFormat::Delta => {
+                TableFormat::Delta | TableFormat::Hudi => {
                     if table.schema.is_some() {
                         bail!(
-                            "Delta table '{}' takes no schema: its log has one",
+                            "{format:?} table '{}' takes no schema: its log has one",
                             table.name
                         );
                     }
@@ -3186,11 +3194,13 @@ mod tests {
             "[[tables]]\nname = \"a\"\npath = \"/a.parquet\"\nformat = \"parquet\"\n\
              [[tables]]\nname = \"b\"\npath = \"/b.csv\"\nformat = \"csv\"\n\
              schema = [{name = \"x\", type = \"int64\"}]\n\
-             [[tables]]\nname = \"d\"\npath = \"/d\"\nformat = \"delta\"",
+             [[tables]]\nname = \"d\"\npath = \"/d\"\nformat = \"delta\"\n\
+             [[tables]]\nname = \"h\"\npath = \"/h\"\nformat = \"hudi\"",
         );
         let parsed = parse_file_tables(&ok).unwrap();
-        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.len(), 4);
         assert_eq!(parsed[2].1, TableFormat::Delta);
+        assert_eq!(parsed[3].1, TableFormat::Hudi);
         assert!(parsed[0].2.is_none() && parsed[1].2.as_ref().unwrap().len() == 1);
         for (bad, says) in [
             (
@@ -3204,7 +3214,12 @@ mod tests {
             (
                 "[[tables]]\nname = \"d\"\npath = \"/d\"\nformat = \"delta\"\n\
                  schema = [{name = \"x\", type = \"int64\"}]",
-                "takes no schema",
+                "Delta table 'd' takes no schema",
+            ),
+            (
+                "[[tables]]\nname = \"h\"\npath = \"/h\"\nformat = \"hudi\"\n\
+                 schema = [{name = \"x\", type = \"int64\"}]",
+                "Hudi table 'h' takes no schema",
             ),
             (
                 "[[tables]]\nname = \"b\"\npath = \"/b\"\nformat = \"csv\"\n\

@@ -13,8 +13,8 @@ use arneb_common::types::{ColumnInfo, ScalarValue};
 use arneb_planner::{PlanExpr, WindowFunctionDef};
 use arneb_sql_parser::ast::WindowFrame;
 use arrow::array::{
-    make_array, Array, ArrayData, ArrayRef, ArrowNativeTypeOp, Int64Array, PrimitiveArray,
-    RecordBatch, UInt32Array,
+    make_array, Array, ArrayData, ArrayRef, ArrowNativeTypeOp, Float64Array, Int64Array,
+    PrimitiveArray, RecordBatch, UInt32Array,
 };
 use arrow::datatypes::{
     ArrowPrimitiveType, DataType as ArrowDataType, Field, Float16Type, Float32Type, Float64Type,
@@ -37,8 +37,8 @@ mod navigation;
 mod sliding;
 
 use navigation::{
-    lag_offset, lag_or_lead, ntile_buckets, ntile_column, FrameEdgeAccumulator, NtileRow,
-    ValueQueue,
+    constant_position, cume_dist, lag_offset, lag_or_lead, nth_value_column, ntile_buckets,
+    ntile_column, percent_rank, FrameEdgeAccumulator, NthValueAccumulator, NtileRow, ValueQueue,
 };
 use sliding::FrameCursor;
 
@@ -72,9 +72,11 @@ use sliding::FrameCursor;
 /// one pass; aggregates under the default RANGE frame (peers of the
 /// current row, or the whole partition without ORDER BY) or a frame of
 /// the whole partition with a second reader that runs one group ahead,
-/// and so for the row count that NTILE needs. FIRST_VALUE and LAST_VALUE
-/// run as aggregates. A frame with its ends some rows from the current one
-/// has its own reader and holds the frame's rows ([`FrameCursor`]); one from
+/// and so for the row counts that NTILE, PERCENT_RANK and CUME_DIST need.
+/// FIRST_VALUE and LAST_VALUE run as aggregates, and so does NTH_VALUE if
+/// its position is a constant and its frame starts with the partition; any
+/// other NTH_VALUE is not spilled, but fails. A frame with its ends some rows
+/// from the current one has its own reader and holds the frame's rows ([`FrameCursor`]); one from
 /// there to the end of the partition is not spilled, but fails. LAG keeps the last values it has read, LEAD reads
 /// ahead by its offset. Results are identical to the
 /// in-memory path: same rows, same order, same accumulation order. Only
@@ -177,6 +179,40 @@ fn compute_window_function(
                 results[row] = rank;
             }
             Ok(Arc::new(Int64Array::from(results)))
+        }
+        "PERCENT_RANK" | "CUME_DIST" => {
+            let changed = order_changes(func, batch, &mut Vec::new())?;
+            let mut results = Vec::with_capacity(num_rows);
+            for (start, end) in partition_runs(partition_ids) {
+                let rows = (end - start) as i64;
+                let mut peer = start;
+                while peer < end {
+                    let peer_end = (peer + 1..end).find(|&i| changed[i]).unwrap_or(end);
+                    let value = if name_upper == "CUME_DIST" {
+                        cume_dist((peer_end - start) as i64, rows)
+                    } else {
+                        percent_rank((peer - start) as i64 + 1, rows)
+                    };
+                    results.extend(std::iter::repeat_n(value, peer_end - peer));
+                    peer = peer_end;
+                }
+            }
+            Ok(Arc::new(Float64Array::from(results)))
+        }
+        "NTH_VALUE" => {
+            let values = typed_argument(func, batch, output_type)?;
+            let changed = if func.frame == WindowFrame::Range && !func.order_by.is_empty() {
+                order_changes(func, batch, &mut Vec::new())?
+            } else {
+                Vec::new()
+            };
+            nth_value_column(
+                func,
+                batch,
+                &values,
+                partition_runs(partition_ids),
+                &changed,
+            )
         }
         "LAG" | "LEAD" => {
             let values = typed_argument(func, batch, output_type)?;
@@ -521,13 +557,16 @@ fn chunk_end(ids: &[u64], start: usize, target: usize) -> usize {
 /// group (per peer group or row with ORDER BY or a ROWS frame, else
 /// per partition) before it is expanded with `take`; for LAG and LEAD the
 /// evaluated argument, the row and partition of each value and, per row,
-/// the value it takes; for NTILE the bucket count and the row's position.
+/// the value it takes; for NTILE the bucket count and the row's position;
+/// for NTH_VALUE the position, the rows that are not NULL, the peer changes
+/// and the row it takes.
 fn workspace_bytes(func: &WindowFunctionDef, rows: usize, partitions: usize) -> usize {
     match func.name.to_uppercase().as_str() {
-        "RANK" | "DENSE_RANK" => {
+        "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" => {
             rows.saturating_mul(std::mem::size_of::<i64>() + std::mem::size_of::<bool>())
         }
         "LAG" | "LEAD" => rows.saturating_mul(ID_BYTES * 8),
+        "NTH_VALUE" => rows.saturating_mul(ID_BYTES * 4),
         "NTILE" => {
             rows.saturating_mul(2 * std::mem::size_of::<i64>() + std::mem::size_of::<NtileRow>())
         }
@@ -1115,7 +1154,7 @@ fn aggregate_argument(
     output_type: &ArrowDataType,
 ) -> Result<ArrayRef, ExecutionError> {
     match func.args.first() {
-        Some(_) if is_frame_edge(func) => typed_argument(func, batch, output_type),
+        Some(_) if is_frame_value(func) => typed_argument(func, batch, output_type),
         Some(arg) => expression::evaluate(arg, batch, None),
         None => Ok(Arc::new(Int64Array::from(vec![0i64; batch.num_rows()]))),
     }
@@ -1151,31 +1190,51 @@ fn typed_values(
 
 /// Whether [`SpilledWindow`] can compute `func`: it reads a partition from
 /// its start, so not when a frame needs the total of the rows to the end.
+/// NTH_VALUE must find the same value for every row whose frame has it.
 fn can_spill(func: &WindowFunctionDef) -> bool {
+    if func.name.eq_ignore_ascii_case("NTH_VALUE") {
+        let from_start = match func.frame {
+            WindowFrame::RowsBetween { start, end } => start.is_none() && end.is_some(),
+            WindowFrame::Rows | WindowFrame::Range | WindowFrame::Partition => true,
+        };
+        return from_start && constant_position(func).is_some();
+    }
     !is_aggregate(func) || !matches!(func.frame, WindowFrame::RowsBetween { end: None, .. })
 }
 
 /// Whether `func` is computed from the rows of its frame with an
 /// accumulator.
 fn is_aggregate(func: &WindowFunctionDef) -> bool {
-    is_frame_edge(func)
+    is_frame_value(func)
         || matches!(
             func.name.to_uppercase().as_str(),
             "SUM" | "AVG" | "COUNT" | "MIN" | "MAX"
         )
 }
 
-fn is_frame_edge(func: &WindowFunctionDef) -> bool {
+/// Whether `func` is the value of one row of its frame.
+fn is_frame_value(func: &WindowFunctionDef) -> bool {
     matches!(
         func.name.to_uppercase().as_str(),
-        "FIRST_VALUE" | "LAST_VALUE"
+        "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
     )
 }
 
 /// The accumulator of a function that [`is_aggregate`].
 fn window_accumulator(func: &WindowFunctionDef) -> Result<Box<dyn Accumulator>, ExecutionError> {
     let name = func.name.to_uppercase();
-    if is_frame_edge(func) {
+    if name == "NTH_VALUE" {
+        let position = constant_position(func).ok_or_else(|| {
+            ExecutionError::InvalidOperation(
+                "NTH_VALUE: the position is not a constant".to_string(),
+            )
+        })?;
+        return Ok(Box::new(NthValueAccumulator::new(
+            position?,
+            func.ignore_nulls,
+        )));
+    }
+    if is_frame_value(func) {
         return Ok(Box::new(FrameEdgeAccumulator::new(
             name == "LAST_VALUE",
             func.ignore_nulls,
@@ -1210,6 +1269,21 @@ struct GroupCursor {
 struct BatchGroups {
     values: Vec<Vec<ScalarValue>>,
     row_group: UInt32Array,
+}
+
+impl BatchGroups {
+    /// The value of each row, from a COUNT(*) at `index`.
+    fn row_counts(&self, index: usize) -> Result<Vec<i64>, ExecutionError> {
+        let groups = self.row_group.values().iter();
+        groups
+            .map(|&group| match self.values[index][group as usize] {
+                ScalarValue::Int64(count) => Ok(count),
+                _ => Err(ExecutionError::InvalidOperation(
+                    "spilled window: a group without a row count".to_string(),
+                )),
+            })
+            .collect()
+    }
 }
 
 struct CursorBatch {
@@ -1356,6 +1430,19 @@ enum RunningState {
         position: u64,
         rows: CursorValue,
     },
+    /// PERCENT_RANK: the rank and the place of the last row, and the
+    /// partition's row count.
+    PercentRank {
+        rank: i64,
+        count: i64,
+        rows: CursorValue,
+    },
+    /// CUME_DIST: the rows through the current one's last peer, and the
+    /// partition's row count.
+    CumeDist {
+        through: CursorValue,
+        rows: CursorValue,
+    },
     /// LAG, over the last values read.
     Lag(ValueQueue),
     Lead(Box<LeadCursor>),
@@ -1427,7 +1514,8 @@ fn number_partitions(partition_start: &[bool], count: &mut u64) -> Vec<u64> {
 /// the rows back one batch at a time and appends their window columns,
 /// with O(1) state per function (ROW_NUMBER, RANK, DENSE_RANK, running
 /// aggregates under ROWS), a read-ahead cursor (aggregates under the
-/// default RANGE frame and over the whole partition, NTILE) or the values
+/// default RANGE frame and over the whole partition, NTILE, PERCENT_RANK,
+/// CUME_DIST) or the values
 /// within the offset (LAG, LEAD).
 /// Each output batch owns its rows, read back from disk.
 struct SpilledWindow {
@@ -1471,21 +1559,28 @@ impl SpilledWindow {
                     index: cursor.len() - 1,
                 }
             };
+            let row_count = || WindowFunctionDef {
+                name: "COUNT".to_string(),
+                args: vec![],
+                ..func.clone()
+            };
             states.push(match func.name.to_uppercase().as_str() {
                 "ROW_NUMBER" => RunningState::RowNumber(0),
                 "RANK" => RunningState::Rank { rank: 0, count: 0 },
                 "DENSE_RANK" => RunningState::DenseRank(0),
-                "NTILE" => {
-                    let count = WindowFunctionDef {
-                        name: "COUNT".to_string(),
-                        args: vec![],
-                        ..func.clone()
-                    };
-                    RunningState::Ntile {
-                        position: 0,
-                        rows: in_cursor(count, true),
-                    }
-                }
+                "NTILE" => RunningState::Ntile {
+                    position: 0,
+                    rows: in_cursor(row_count(), true),
+                },
+                "PERCENT_RANK" => RunningState::PercentRank {
+                    rank: 0,
+                    count: 0,
+                    rows: in_cursor(row_count(), true),
+                },
+                "CUME_DIST" => RunningState::CumeDist {
+                    through: in_cursor(row_count(), func.order_by.is_empty()),
+                    rows: in_cursor(row_count(), true),
+                },
                 "LAG" => RunningState::Lag(ValueQueue::default()),
                 "LEAD" => RunningState::Lead(Box::new(LeadCursor {
                     reader: file.open_reader()?,
@@ -1686,18 +1781,12 @@ impl SpilledWindow {
                     arrow::compute::take(&values, &groups.row_group, None)?
                 }
                 RunningState::Ntile { position, rows } => {
-                    let groups = groups_of(rows);
-                    let counts = &groups.values[rows.index];
+                    let counts = groups_of(rows).row_counts(rows.index)?;
                     let mut out = Vec::with_capacity(n);
-                    for (&start, &group) in partition_start.iter().zip(groups.row_group.values()) {
+                    for (&start, count) in partition_start.iter().zip(counts) {
                         if start {
                             *position = 0;
                         }
-                        let ScalarValue::Int64(count) = counts[group as usize] else {
-                            return Err(ExecutionError::InvalidOperation(
-                                "spilled window: a partition without a row count".to_string(),
-                            ));
-                        };
                         out.push(NtileRow {
                             position: *position,
                             partition_rows: count as u64,
@@ -1705,6 +1794,28 @@ impl SpilledWindow {
                         *position += 1;
                     }
                     ntile_column(&ntile_buckets(func, &batch)?, &out)?
+                }
+                RunningState::PercentRank { rank, count, rows } => {
+                    let counts = groups_of(rows).row_counts(rows.index)?;
+                    let mut out = Vec::with_capacity(n);
+                    for ((&start, &peer), rows) in
+                        partition_start.iter().zip(&peer_start).zip(counts)
+                    {
+                        *count = if start { 1 } else { *count + 1 };
+                        if peer {
+                            *rank = *count;
+                        }
+                        out.push(percent_rank(*rank, rows));
+                    }
+                    Arc::new(Float64Array::from(out))
+                }
+                RunningState::CumeDist { through, rows } => {
+                    let through = groups_of(through).row_counts(through.index)?;
+                    let counts = groups_of(rows).row_counts(rows.index)?;
+                    let out = through.into_iter().zip(counts);
+                    Arc::new(Float64Array::from_iter_values(
+                        out.map(|(through, rows)| cume_dist(through, rows)),
+                    ))
                 }
                 RunningState::Lag(queue) => {
                     let values = typed_argument(func, &batch, output_type)?;
@@ -2039,8 +2150,8 @@ mod tests {
         ]
     }
 
-    /// The functions that read other rows of the partition, and frames of
-    /// the whole partition.
+    /// The functions that read other rows of the partition or its row count,
+    /// and frames of the whole partition.
     fn navigation_specs(partitioned: bool, ordered: bool) -> Vec<Vec<WindowFunctionDef>> {
         let f = |name: &str, args: Vec<PlanExpr>, frame: WindowFrame, ignore_nulls: bool| {
             let mut f = func(name, args, partitioned, ordered, false);
@@ -2067,11 +2178,17 @@ mod tests {
             for ignore_nulls in [false, true] {
                 edges.push(f("FIRST_VALUE", vec![col(2)], frame, ignore_nulls));
                 edges.push(f("LAST_VALUE", vec![col(2)], frame, ignore_nulls));
+                for position in [1, 2_500, i64::MAX] {
+                    let args = vec![col(2), int(position)];
+                    edges.push(f("NTH_VALUE", args, frame, ignore_nulls));
+                }
             }
         }
         let partition = vec![
             f("NTILE", vec![int(7)], Range, false),
             f("NTILE", vec![int(50_000)], Range, false),
+            f("PERCENT_RANK", vec![], Range, false),
+            f("CUME_DIST", vec![], Range, false),
             f("SUM", vec![col(3)], Partition, false),
             f("SUM", vec![col(3)], Range, false),
             f("COUNT", vec![], Partition, false),
@@ -2106,6 +2223,10 @@ mod tests {
                 f.ignore_nulls = ignore_nulls;
                 f
             };
+            let position = |v: i64| PlanExpr::Literal {
+                value: ScalarValue::Int64(v),
+                span: None,
+            };
             vec![
                 f("SUM", vec![col(2)], false),
                 f("AVG", vec![col(3)], false),
@@ -2115,6 +2236,8 @@ mod tests {
                 f("MAX", vec![col(3)], false),
                 f("FIRST_VALUE", vec![col(2)], false),
                 f("LAST_VALUE", vec![col(2)], true),
+                f("NTH_VALUE", vec![col(2), position(2)], false),
+                f("NTH_VALUE", vec![col(2), position(40)], true),
             ]
         })
         .collect()
@@ -2174,18 +2297,29 @@ mod tests {
             if end.is_none() || start.is_some_and(|s| s < -1_000) {
                 continue;
             }
-            for functions in functions.chunks(2) {
+            let (spilled, refused): (Vec<_>, Vec<_>) = functions.into_iter().partition(can_spill);
+            let nth_only = refused.iter().all(|f| f.name == "NTH_VALUE");
+            assert!(nth_only && refused.is_empty() == start.is_none());
+            for functions in spilled.chunks(2) {
                 assert_spills_and_matches(functions, &input, &[1_000], 5 << 19).await;
             }
         }
-        let tail = &frame_specs(true, true)[9][..1];
-        let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
-        let error = run(tail, split(&input, &[1_000]), pool.clone())
-            .await
-            .unwrap_err();
-        assert!(arneb_common::error::is_resource_exhausted(&error));
-        assert!(error.to_string().contains("cannot be spilled"), "{error}");
-        assert_eq!(pool.reserved(), 0);
+        // A frame to the end, an NTH_VALUE in a frame whose start moves, and
+        // one at a position that is not the same for every row.
+        let by_row = func("NTH_VALUE", vec![col(2), col(2)], true, true, false);
+        for function in [
+            frame_specs(true, true)[9][0].clone(),
+            frame_specs(true, true)[0][8].clone(),
+            by_row,
+        ] {
+            let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
+            let error = run(&[function], split(&input, &[1_000]), pool.clone())
+                .await
+                .unwrap_err();
+            assert!(arneb_common::error::is_resource_exhausted(&error));
+            assert!(error.to_string().contains("cannot be spilled"), "{error}");
+            assert_eq!(pool.reserved(), 0);
+        }
     }
 
     /// The values of LAG and LEAD, looked up row by row.
@@ -2615,8 +2749,8 @@ mod tests {
         }
     }
 
-    /// The same for LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTILE and frames of
-    /// the whole partition, whose values can come from other batches of the
+    /// The same for LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE, NTILE,
+    /// PERCENT_RANK, CUME_DIST and frames of the whole partition, whose values can come from other batches of the
     /// file.
     #[tokio::test]
     async fn navigation_functions_spill_and_match() {

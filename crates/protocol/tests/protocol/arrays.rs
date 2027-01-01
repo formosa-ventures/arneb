@@ -673,16 +673,39 @@ async fn array_agg_nulls_and_empty_input() {
 }
 
 #[tokio::test]
-async fn array_agg_distinct_is_refused() {
+async fn array_agg_distinct_keeps_each_value_once() {
     let client = connect(pg_server().await).await;
-    let err = client
-        .simple_query("SELECT array_agg(DISTINCT x) FROM t")
-        .await
-        .expect_err("array_agg(DISTINCT) must be refused");
-    let message = err
-        .as_db_error()
-        .map_or_else(|| err.to_string(), |e| e.message().to_string());
-    assert!(message.contains("DISTINCT"), "{message}");
+    assert_eq!(
+        column_text(
+            &client,
+            "SELECT array_agg(DISTINCT n_regionkey % 2 ORDER BY n_regionkey % 2 DESC) FROM nation"
+        )
+        .await,
+        [Some("{1,0}".to_string())]
+    );
+    // Arrays compare by their elements.
+    assert_eq!(
+        column_text(
+            &client,
+            "SELECT cardinality(array_agg(DISTINCT ARRAY[n_regionkey % 2, NULL])) FROM nation"
+        )
+        .await,
+        [Some("2".to_string())]
+    );
+    for (call, message) in [
+        (
+            "array_agg(DISTINCT n_regionkey ORDER BY n_nationkey)",
+            "ORDER BY expressions must appear in arguments",
+        ),
+        ("array_agg(DISTINCT json_parse(n_name))", "JSON"),
+    ] {
+        let err = client
+            .simple_query(&format!("SELECT {call} FROM nation"))
+            .await
+            .expect_err(call);
+        let got = err.as_db_error().expect("a server error").message();
+        assert!(got.contains(message), "{call}: {got}");
+    }
 }
 
 #[tokio::test]

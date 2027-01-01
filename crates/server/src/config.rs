@@ -2014,7 +2014,7 @@ pub struct CatalogConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aggregation_pushdown_enabled: Option<bool>,
     /// Execute eligible ordered limits in the remote database (default
-    /// true; postgresql, mysql and elasticsearch).
+    /// true; postgresql, mysql, clickhouse and elasticsearch).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub topn_pushdown_enabled: Option<bool>,
     /// Run eligible joins between the catalog's tables in the remote
@@ -2351,10 +2351,6 @@ impl CatalogConfig {
             (self.split_min_rows.is_some(), "split_min_rows"),
             (self.max_splits.is_some(), "max_splits"),
             (
-                self.topn_pushdown_enabled.is_some(),
-                "topn_pushdown_enabled",
-            ),
-            (
                 self.join_pushdown_enabled.is_some(),
                 "join_pushdown_enabled",
             ),
@@ -2396,6 +2392,9 @@ impl CatalogConfig {
         }
         if let Some(enabled) = self.aggregation_pushdown_enabled {
             c.aggregation_pushdown_enabled = enabled;
+        }
+        if let Some(enabled) = self.topn_pushdown_enabled {
+            c.topn_pushdown_enabled = enabled;
         }
         Ok(c)
     }
@@ -4847,18 +4846,18 @@ metastore_uri = "127.0.0.1:9083"
             arneb_clickhouse::DEFAULT_POOL_WAIT_TIMEOUT_SECS
         );
         assert!(!format!("{c:?} {ch:?}").contains("hunter2"));
-        assert!(ch.aggregation_pushdown_enabled);
-        let off = catalog("aggregation_pushdown_enabled = false\n");
-        assert!(
-            !off.clickhouse_config()
-                .unwrap()
-                .aggregation_pushdown_enabled
-        );
+        assert!(ch.aggregation_pushdown_enabled && ch.topn_pushdown_enabled);
+        let off = |field: &str| {
+            let c = catalog(&format!("{field} = false\n"));
+            let c = c.clickhouse_config().unwrap();
+            (c.aggregation_pushdown_enabled, c.topn_pushdown_enabled)
+        };
+        assert_eq!(off("aggregation_pushdown_enabled"), (false, true));
+        assert_eq!(off("topn_pushdown_enabled"), (true, false));
 
         for (field, value) in [
             ("split_min_rows", "1"),
             ("max_splits", "1"),
-            ("topn_pushdown_enabled", "true"),
             ("join_pushdown_enabled", "false"),
             ("unconstrained_numeric_scale", "2"),
             ("ssl_mode", "\"require\""),

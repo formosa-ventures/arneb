@@ -693,14 +693,19 @@ async fn nested_columns_follow_schema_changes() {
         r#"[
       {"id": 1, "name": "s", "required": false, "type": {"type": "struct", "fields": [
         {"id": 10, "name": "n", "required": false, "type": "long"},
-        {"id": 18, "name": "added", "required": false, "type": "string"},
+        {"id": 18, "name": "added", "required": false, "type": "string",
+          "initial-default": "d"},
         {"id": 12, "name": "l", "required": false, "type": {"type": "list", "element-id": 13,
           "element-required": false, "element": {"type": "struct", "fields": [
-            {"id": 14, "name": "y", "required": false, "type": "long"}]}}}]}},
+            {"id": 14, "name": "y", "required": false, "type": "long"},
+            {"id": 21, "name": "z", "required": true, "type": "int", "initial-default": 3}]}}}]}},
       {"id": 2, "name": "m", "required": false, "type": {"type": "map", "key-id": 15,
         "key": "string", "value-id": 16, "value-required": false,
         "value": {"type": "struct", "fields": [
           {"id": 17, "name": "w", "required": false, "type": "long"}]}}},
+      {"id": 22, "name": "e", "required": false, "initial-default": {}, "type": {
+        "type": "struct", "fields": [
+          {"id": 23, "name": "f", "required": false, "type": "int", "initial-default": 4}]}},
       {"id": 3, "name": "t", "required": false,
         "type": {"type": "list", "element-id": 19, "element-required": false, "element": "time"}}]"#,
     )
@@ -725,7 +730,7 @@ async fn nested_columns_follow_schema_changes() {
     let ds = f.source("00002.metadata.json").await.unwrap();
     // `t` has a part that cannot be read, so it is hidden.
     let names: Vec<_> = ds.schema().into_iter().map(|c| c.name).collect();
-    assert_eq!(names, ["s", "m"]);
+    assert_eq!(names, ["s", "m", "e"]);
     let mut rows = Vec::new();
     for p in 0..ds.partition_count() {
         let stream = ds.scan(&ScanContext::default(), p).await.unwrap();
@@ -733,7 +738,7 @@ async fn nested_columns_follow_schema_changes() {
             .with_explicit_nulls(true)
             .build::<_, arrow_json::writer::LineDelimited>(Vec::new());
         for batch in collect_stream(stream).await.unwrap() {
-            assert_eq!(batch.schema().fields().len(), 2);
+            assert_eq!(batch.schema().fields().len(), 3);
             json.write(&batch).unwrap();
         }
         rows.extend(json.into_inner());
@@ -743,10 +748,10 @@ async fn nested_columns_follow_schema_changes() {
     assert_eq!(
         rows,
         [
-            r#"{"s":null,"m":null}"#,
-            r#"{"s":{"n":5,"added":null,"l":[{"y":1},null]},"m":{"k":{"w":7},"j":null}}"#,
-            r#"{"s":{"n":6,"added":null,"l":[]},"m":{"k":{"w":8}}}"#,
-            r#"{"s":{"n":null,"added":null,"l":null},"m":{}}"#,
+            r#"{"s":null,"m":null,"e":{"f":4}}"#,
+            r#"{"s":{"n":5,"added":"d","l":[{"y":1,"z":3},null]},"m":{"k":{"w":7},"j":null},"e":{"f":4}}"#,
+            r#"{"s":{"n":6,"added":"d","l":[]},"m":{"k":{"w":8}},"e":{"f":4}}"#,
+            r#"{"s":{"n":null,"added":"d","l":null},"m":{},"e":{"f":4}}"#,
         ]
     );
 }

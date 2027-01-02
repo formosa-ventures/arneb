@@ -14,4 +14,5 @@ mod string;
 mod to_json;
 mod varbinary;
 
+pub(crate) use date::add_months_days;
 pub use registry::{default_registry, FunctionRegistry, ScalarFunction};

@@ -234,8 +234,8 @@ async fn invalid_calls_are_rejected() {
         ),
         ("array_agg(v) IGNORE NULLS", "without an OVER clause"),
         (
-            "sum(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
-            "window frame clause",
+            "sum(v) OVER (ORDER BY id RANGE BETWEEN v PRECEDING AND CURRENT ROW)",
+            "must be an integer, decimal or interval literal",
         ),
         (
             "sum(v) OVER (ORDER BY id ROWS BETWEEN v PRECEDING AND CURRENT ROW)",

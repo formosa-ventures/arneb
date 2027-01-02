@@ -282,9 +282,12 @@ frame:
 |-------|------|
 | `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (default) | From the start of the partition to the last row that ties with the current one on the `ORDER BY` key |
 | `ROWS BETWEEN <start> AND <end>` | From row to row, even when rows tie. An end is `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or `UNBOUNDED FOLLOWING`, where `n` is an integer literal |
+| `RANGE BETWEEN <start> AND <end>` | The rows whose `ORDER BY` key is at most `n` below or above that of the current row. `n` is an integer or decimal literal for a numeric key and an interval for a date or timestamp, and the window needs exactly one key |
+| `GROUPS BETWEEN <start> AND <end>` | From group to group, where a group is the rows that tie |
 | `RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | The whole partition |
 
-`ROWS n PRECEDING` is short for `ROWS BETWEEN n PRECEDING AND CURRENT ROW`.
+`ROWS n PRECEDING` is short for `ROWS BETWEEN n PRECEDING AND CURRENT ROW`, and
+so for `RANGE` and `GROUPS`.
 
 A moving average over the last seven rows:
 
@@ -294,6 +297,21 @@ SELECT
     AVG(amount) OVER (ORDER BY order_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS moving_avg
 FROM daily_orders;
 ```
+
+A `RANGE` frame counts time instead of rows, so days without an order do not
+matter:
+
+```sql
+SELECT
+    order_date,
+    SUM(amount) OVER (
+        ORDER BY order_date RANGE BETWEEN INTERVAL '6' DAY PRECEDING AND CURRENT ROW
+    ) AS last_7_days
+FROM orders;
+```
+
+With an offset, a row whose key is `NULL` has the other `NULL` rows as its
+frame, and `CURRENT ROW` includes the rows that tie with it.
 
 A frame without rows gives `NULL`, and 0 for `COUNT`. Near the ends of the
 partition a frame has fewer rows.
@@ -309,10 +327,12 @@ SELECT
 FROM orders;
 ```
 
-Other `RANGE` frames, such as `RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND
-CURRENT ROW`, and `GROUPS` frames are rejected. A partition that does not fit
-in memory is spilled to disk, except under a frame that starts after the start
-of the partition and ends at `UNBOUNDED FOLLOWING`: that query fails. So does
+An offset that is a column or another expression is rejected. Offsets of
+months or years need a date or a timestamp without time zone. A partition that
+does not fit in memory is spilled to disk, except under a frame that starts
+after the start of the partition and ends at `UNBOUNDED FOLLOWING`, and under
+`RANGE` and `GROUPS` frames other than the default and the whole partition:
+that query fails. So does
 one with an `NTH_VALUE` whose frame starts after the start of the partition or
 whose `n` is not a constant.
 

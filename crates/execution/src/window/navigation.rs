@@ -223,13 +223,15 @@ impl Accumulator for NthValueAccumulator {
 /// The NTH_VALUE column of `batch`, which holds whole partitions, those at
 /// `partitions`. `values` is the function's argument over the batch, and
 /// `changed` the rows that are no peers of the one before, if its frame ends
-/// with the peers of the current row.
+/// with the peers of the current row. `frames` are the rows of each row's
+/// frame if that is one of [`super::frames`].
 pub(super) fn nth_value_column(
     func: &WindowFunctionDef,
     batch: &RecordBatch,
     values: &ArrayRef,
     partitions: impl Iterator<Item = (usize, usize)>,
     changed: &[bool],
+    frames: &[Range<usize>],
 ) -> Result<ArrayRef, ExecutionError> {
     let positions = expression::evaluate(&func.args[1], batch, None)?;
     let positions = cast_strict(&positions, &ArrowDataType::Int64)?;
@@ -254,11 +256,8 @@ pub(super) fn nth_value_column(
     let mut rows = Vec::with_capacity(batch.num_rows());
     for (start, end) in partitions {
         let mut peer_end = start;
+        #[allow(clippy::needless_range_loop)] // `frames` is empty for the other frames
         for row in start..end {
-            let clamp = |offset: i64| {
-                let row = (row as i64).saturating_add(offset);
-                row.clamp(start as i64, end as i64) as usize
-            };
             let frame = match func.frame {
                 WindowFrame::Rows => start..row + 1,
                 WindowFrame::Range if !changed.is_empty() => {
@@ -268,13 +267,9 @@ pub(super) fn nth_value_column(
                     start..peer_end
                 }
                 WindowFrame::Range | WindowFrame::Partition => start..end,
-                WindowFrame::RowsBetween {
-                    start: first,
-                    end: last,
-                } => {
-                    first.map_or(start, clamp)
-                        ..last.map_or(end, |last| clamp(last.saturating_add(1)))
-                }
+                WindowFrame::RowsBetween { .. }
+                | WindowFrame::GroupsBetween { .. }
+                | WindowFrame::RangeBetween { .. } => frames[row].clone(),
             };
             rows.push(nth(row, frame)?);
         }

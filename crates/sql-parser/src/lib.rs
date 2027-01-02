@@ -776,6 +776,22 @@ mod tests {
                 "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND 0 FOLLOWING)",
                 "sum(x) OVER (ORDER BY y ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
             ),
+            (
+                "sum(x) OVER (ORDER BY y GROUPS 2 PRECEDING)",
+                "sum(x) OVER (ORDER BY y GROUPS BETWEEN 2 PRECEDING AND CURRENT ROW)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y GROUPS UNBOUNDED PRECEDING)",
+                "sum(x) OVER (ORDER BY y RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
+                "sum(x) OVER (ORDER BY y GROUPS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING)",
+            ),
+            (
+                "sum(x) OVER (ORDER BY y RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND 1.05 FOLLOWING)",
+                "sum(x) OVER (ORDER BY y RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND 1.05 FOLLOWING)",
+            ),
         ] {
             let stmt = parse(&format!("SELECT {sql} FROM t")).unwrap();
             let Statement::Query { query, .. } = stmt else {
@@ -878,9 +894,11 @@ mod tests {
             "ROWS y PRECEDING",
             "ROWS -1 PRECEDING",
             "ROWS 1.5 PRECEDING",
-            "RANGE 1 PRECEDING",
-            "RANGE BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
-            "GROUPS 1 PRECEDING",
+            "RANGE y PRECEDING",
+            "RANGE -1 PRECEDING",
+            "RANGE INTERVAL '-1' DAY PRECEDING",
+            "RANGE 1e0 PRECEDING",
+            "GROUPS 1.5 PRECEDING",
         ] {
             let sql = format!("SELECT sum(x) OVER (ORDER BY y {frame}) FROM t");
             assert!(

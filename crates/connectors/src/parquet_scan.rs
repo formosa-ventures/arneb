@@ -614,9 +614,18 @@ pub fn build_split_stream_without_rows(
     let batch_size = batch_size.unwrap_or_else(crate::file::scan_default_batch_size);
     builder = builder.with_batch_size(batch_size);
 
+    // Those of `open_positioned_parquet_builder`, which are not in the file.
+    let in_file = builder.parquet_schema().root_schema().get_fields().len();
+    let added: Vec<FieldRef> = builder
+        .schema()
+        .fields()
+        .iter()
+        .skip(in_file)
+        .cloned()
+        .collect();
     builder
         .build()
-        .and_then(|reader| SplitStream::new(reader, projection_roots))
+        .and_then(|reader| SplitStream::new(reader, projection_roots, &added))
         .map_err(|e| {
             ExecutionError::InvalidOperation(format!(
                 "Parquet reader build error for '{file_path}': {e}"
@@ -648,6 +657,7 @@ impl SplitStream {
     fn new(
         reader: ParquetRecordBatchStream<ParquetObjectReader>,
         projection_roots: Option<&[usize]>,
+        added: &[FieldRef],
     ) -> Result<Self, ParquetError> {
         let positions: Option<Vec<usize>> = match projection_roots {
             // By position, since a file can have two columns of one name.
@@ -664,9 +674,11 @@ impl SplitStream {
             }
             _ => None,
         };
-        let read = reader.schema();
+        // The reader's schema leaves out what its batches have at their end.
+        let schema = reader.schema();
+        let in_file = schema.fields().iter().filter(|f| !added.contains(f));
+        let read: Vec<&FieldRef> = in_file.collect();
         let converts = read
-            .fields()
             .iter()
             .any(|f| &sql_type(f.data_type()) != f.data_type());
         if positions.is_none() && !converts {
@@ -675,12 +687,13 @@ impl SplitStream {
                 order: None,
             });
         }
-        let positions = positions.unwrap_or_else(|| (0..read.fields().len()).collect());
-        let fields: Vec<FieldRef> = positions
+        let mut positions = positions.unwrap_or_else(|| (0..read.len()).collect());
+        let fields = positions
             .iter()
-            .map(|&i| with_type(&read.fields()[i], sql_type(read.field(i).data_type())))
-            .collect();
-        let schema = Arc::new(Schema::new_with_metadata(fields, read.metadata().clone()));
+            .map(|&i| with_type(read[i], sql_type(read[i].data_type())));
+        let fields: Vec<FieldRef> = fields.chain(added.iter().cloned()).collect();
+        positions.extend(read.len()..read.len() + added.len());
+        let schema = Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()));
         Ok(Self {
             reader,
             order: Some(ColumnOrder { schema, positions }),
@@ -1275,6 +1288,35 @@ mod tests {
             assigned,
             vec![vec![0, 1, 2], vec![3, 4], vec![5, 6, 7], vec![8, 9]]
         );
+    }
+
+    /// Also when `SplitStream` converts a column or changes their order.
+    #[tokio::test]
+    async fn positions_stay_the_last_column() {
+        use arrow::array::{ArrayRef, AsArray};
+        use arrow::datatypes::Int64Type;
+        let numbers: ArrayRef = Arc::new(Int64Array::from(vec![5, 6, 7]));
+        let bytes = [[1u8; 16], [2; 16], [3; 16]];
+        let uuids = arrow::array::FixedSizeBinaryArray::try_from_iter(bytes.iter());
+        let uuids: ArrayRef = Arc::new(uuids.unwrap());
+        let batch = RecordBatch::try_from_iter([("n", numbers), ("u", uuids)]).unwrap();
+        let mut file = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let store: Arc<dyn ObjectStore> = Arc::new(object_store::memory::InMemory::new());
+        let path = ObjectPath::from("u.parquet");
+        store.put(&path, file.into()).await.unwrap();
+        for roots in [&[0, 1][..], &[1, 0], &[1], &[0]] {
+            let builder = open_positioned_parquet_builder(&store, &path).await;
+            let stream =
+                build_split_stream(builder.unwrap(), &path, &[], &[], Some(roots), None, 0, 1);
+            let batches: Vec<_> = stream.unwrap().collect().await;
+            let batch = batches[0].as_ref().unwrap();
+            assert_eq!(batch.num_columns(), roots.len() + 1, "{roots:?}");
+            let positions = batch.column(roots.len()).as_primitive::<Int64Type>();
+            assert_eq!(positions.values(), &[0, 1, 2]);
+        }
     }
 
     #[tokio::test]

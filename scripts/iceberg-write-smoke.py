@@ -796,10 +796,10 @@ def deleting(arneb):
     check("all rows are deleted", trino("SELECT count(*) FROM doomed"), ["0"])
     arneb.sql("DELETE FROM lake.smoke.doomed")
 
-    trino("DROP TABLE IF EXISTS deep; CREATE TABLE deep (n bigint, r row(a bigint), at time(6));"
-          "INSERT INTO deep VALUES (1, row(1), TIME '01:02:03'), (2, row(2), NULL);"
+    trino("DROP TABLE IF EXISTS deep; CREATE TABLE deep (n bigint, r row(a bigint), at time(6), u uuid);"
+          "INSERT INTO deep VALUES (1, row(1), TIME '01:02:03', uuid()), (2, row(2), NULL, uuid());"
           "DROP TABLE IF EXISTS third; CREATE TABLE third WITH (format_version = 3) AS SELECT 1 AS n")
-    arneb.sql("DELETE FROM lake.smoke.deep WHERE n = 1")
+    arneb.sql("DELETE FROM lake.smoke.deep WHERE n = 1 AND u IS NOT NULL")
     check("from a table with columns Arneb does not write", trino("SELECT r.a FROM deep"), ["2"])
     arneb.refuses("DELETE FROM lake.smoke.third", "format version is 3")
 

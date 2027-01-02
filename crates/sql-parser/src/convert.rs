@@ -252,6 +252,45 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
                 span,
             })
         }
+        sp::Statement::Update(update) => {
+            clauses::check_update(&update)?;
+            let (name, alias) = match update.table.relation {
+                sp::TableFactor::Table {
+                    version: Some(_), ..
+                } => {
+                    return Err(ParseError::InvalidSyntax(
+                        "UPDATE takes no FOR VERSION / TIMESTAMP AS OF".to_string(),
+                    ))
+                }
+                sp::TableFactor::Table { name, alias, .. } => (name, alias),
+                _ => {
+                    return Err(ParseError::UnsupportedFeature(
+                        "UPDATE of a non-table".to_string(),
+                    ))
+                }
+            };
+            let assignments = update.assignments.into_iter().map(|assignment| {
+                let target = match &assignment.target {
+                    sp::AssignmentTarget::ColumnName(sp::ObjectName(parts)) => match &parts[..] {
+                        [sp::ObjectNamePart::Identifier(column)] => Ok(column.value.clone()),
+                        _ => Err("UPDATE ... SET table.column = (name the column alone)"),
+                    },
+                    sp::AssignmentTarget::Tuple(_) => Err("UPDATE ... SET (a, b) = ..."),
+                };
+                let target = target.map_err(|e| ParseError::UnsupportedFeature(e.to_string()))?;
+                Ok((target, convert_expr(assignment.value)?))
+            });
+            Ok(ast::Statement::Update {
+                table: object_name_to_table_reference(&name)?,
+                alias: alias.map(|a| a.name.value),
+                assignments: assignments.collect::<Result<_, ParseError>>()?,
+                predicate: match update.selection {
+                    Some(expr) => Some(Box::new(convert_expr(expr)?)),
+                    None => None,
+                },
+                span,
+            })
+        }
         sp::Statement::CreateView(cv) => {
             check_view_options(&cv)?;
             let view_name = object_name_to_table_reference(&cv.name)?;

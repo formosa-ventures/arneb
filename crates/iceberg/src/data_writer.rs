@@ -85,7 +85,7 @@ const BOUND_CHARS: usize = 16;
 /// Files completed at the same time.
 const CLOSING: usize = 8;
 
-fn failed(uri: &str, e: impl std::fmt::Display) -> ConnectorError {
+pub(crate) fn failed(uri: &str, e: impl std::fmt::Display) -> ConnectorError {
     ConnectorError::WriteError(format!("cannot write '{uri}': {e}"))
 }
 
@@ -357,6 +357,7 @@ fn describe(
             .map(|c| c.dictionary_page_offset().unwrap_or(c.data_page_offset()))
             .collect(),
         partition,
+        deletes: None,
     }
 }
 
@@ -745,16 +746,7 @@ impl TableWriter for IcebergDataWriter {
     async fn finish(mut self: Box<Self>) -> Result<Vec<WrittenFile>, ConnectorError> {
         self.close(self.open.keys().cloned().collect()).await?;
         self.memory.free();
-        std::mem::take(&mut self.done)
-            .into_iter()
-            .map(|file| {
-                Ok(WrittenFile {
-                    rows: file.record_count as u64,
-                    bytes: file.file_size_in_bytes as u64,
-                    state: serde_json::to_value(&file).map_err(|e| failed(&file.file_path, e))?,
-                })
-            })
-            .collect()
+        self.done.iter().map(NewDataFile::to_written).collect()
     }
 
     async fn abort(mut self: Box<Self>) {

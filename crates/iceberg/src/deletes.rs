@@ -310,28 +310,24 @@ struct PartitionDelete {
 
 impl PositionIndex {
     fn add(&mut self, index: usize, spec_id: i32, sequence_number: i64, file: &DataFile) {
-        let (lower, upper) = file.delete_path_bounds.clone();
-        // Equal bounds are the whole path: one cut short is rounded up.
-        let only = file.referenced_data_file.clone().or_else(|| {
-            let path = lower.clone().filter(|_| lower == upper)?;
-            String::from_utf8(path).ok()
-        });
-        match only {
+        match file.only_data_file() {
             Some(path) => self
                 .by_path
                 .entry(path)
                 .or_default()
                 .push((sequence_number, index)),
-            None => self
-                .by_partition
-                .entry((spec_id, file.partition.clone()))
-                .or_default()
-                .push(PartitionDelete {
-                    sequence_number,
-                    lower,
-                    upper,
-                    index,
-                }),
+            None => {
+                let (lower, upper) = file.delete_path_bounds.clone();
+                self.by_partition
+                    .entry((spec_id, file.partition.clone()))
+                    .or_default()
+                    .push(PartitionDelete {
+                        sequence_number,
+                        lower,
+                        upper,
+                        index,
+                    })
+            }
         }
     }
 

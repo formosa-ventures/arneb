@@ -4,7 +4,9 @@
 //! them in the same call, which suits tables in this process. A table in an
 //! external catalog is written in steps instead:
 //!
-//! 1. [`begin_insert`](TableWriteProvider::begin_insert) or
+//! 1. [`begin_insert`](TableWriteProvider::begin_insert),
+//!    [`begin_delete`](TableWriteProvider::begin_delete),
+//!    [`begin_update`](TableWriteProvider::begin_update) or
 //!    [`begin_create`](TableWriteProvider::begin_create) checks the target
 //!    and returns a [`WriteHandle`];
 //! 2. one or more [`TableWriter`]s write files that no reader sees yet;
@@ -45,7 +47,8 @@ pub struct WriteHandle {
 /// report it to the node that commits.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WrittenFile {
-    /// Rows in the file.
+    /// The statement's rows that the file accounts for. Of two files about the
+    /// same rows, the other one has 0.
     pub rows: u64,
     /// Size of the file in bytes.
     pub bytes: u64,
@@ -88,6 +91,44 @@ pub trait TableWriteProvider: Send + Sync + Debug {
         table: &TableReference,
         planned: &HashMap<String, String>,
     ) -> Result<WriteHandle, ConnectorError>;
+
+    /// Begins to delete rows of an existing table. The handle's schema is the
+    /// columns that [`TableProvider::with_row_ids`] adds to the table, and a
+    /// row given to a writer stands for the row of the table to delete.
+    /// `planned` is as for [`begin_insert`](Self::begin_insert), and names the
+    /// state of the table that the rows were read from: a commit after which
+    /// they could not all be found there any more is a
+    /// [`ConnectorError::WriteConflict`].
+    ///
+    /// [`TableProvider::with_row_ids`]: arneb_catalog::TableProvider::with_row_ids
+    async fn begin_delete(
+        &self,
+        query_id: QueryId,
+        table: &TableReference,
+        planned: &HashMap<String, String>,
+    ) -> Result<WriteHandle, ConnectorError> {
+        let _ = (query_id, planned);
+        Err(ConnectorError::UnsupportedOperation(format!(
+            "DELETE: rows of '{table}' cannot be deleted"
+        )))
+    }
+
+    /// Begins to replace rows of an existing table. The handle's schema is the
+    /// table's, then the columns of [`begin_delete`](Self::begin_delete): a
+    /// row given to a writer takes the place of the one it names. What is said
+    /// there about `planned` holds, and it is a conflict, too, if somebody else
+    /// has deleted a row meanwhile that this write replaces.
+    async fn begin_update(
+        &self,
+        query_id: QueryId,
+        table: &TableReference,
+        planned: &HashMap<String, String>,
+    ) -> Result<WriteHandle, ConnectorError> {
+        let _ = (query_id, planned);
+        Err(ConnectorError::UnsupportedOperation(format!(
+            "UPDATE: rows of '{table}' cannot be replaced"
+        )))
+    }
 
     /// Begins a new table with the columns `schema`. The table does not
     /// exist until the commit, which may have no files; one that exists already is

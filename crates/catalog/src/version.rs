@@ -8,6 +8,12 @@ use std::fmt;
 /// at several versions, and this is what tells their scans apart.
 pub const TABLE_VERSION_PROPERTY: &str = "table_version";
 
+/// Table property that marks the scan of [`TableProvider::with_row_ids`]: it
+/// has more columns than another scan of the table in the same statement.
+///
+/// [`TableProvider::with_row_ids`]: crate::TableProvider::with_row_ids
+pub const ROW_IDS_PROPERTY: &str = "row_ids";
+
 /// Which past state of a table to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TableVersion {

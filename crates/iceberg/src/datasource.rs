@@ -13,6 +13,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use arneb_catalog::ROW_IDS_PROPERTY;
+use arrow::array::StringArray;
 use arrow::datatypes::{DataType as ArrowDataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -20,12 +22,13 @@ use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::parquet_to_arrow_schema;
 use parquet::schema::types::SchemaDescriptor;
+use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use arneb_common::error::{ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
-use arneb_common::types::{ColumnInfo, TableReference};
-use arneb_connectors::parquet_scan::{self, FileSplits, ParquetBatchStream};
+use arneb_common::types::{ColumnInfo, DataType, TableReference};
+use arneb_connectors::parquet_scan::{self, FileSplits, ParquetBatchStream, ROW_POSITION_COLUMN};
 use arneb_connectors::scan_adapter::{
     adapt_batch, literal_types_match, remap_filter, ColumnSource, ValueSource,
 };
@@ -36,7 +39,7 @@ use arneb_planner::PlanExpr;
 use crate::catalog::{METADATA_LOCATION_PARAM, SCHEMA_ID_PROP, SNAPSHOT_ID_PROP};
 use crate::defaults::{find_part, initial_default};
 use crate::deletes::{drop_deleted, DeleteReader};
-use crate::manifest::ManifestFile;
+use crate::manifest::{ManifestFile, PartitionValue};
 use crate::metadata::{field_id, with_field_id, IcebergField, MappedField, TableMetadata};
 use crate::metadata_tables::{MetadataTable, METADATA_TABLE_PROP};
 use crate::planning::SnapshotFiles;
@@ -129,12 +132,49 @@ pub async fn create_data_source(
     let splits = files
         .splits(parquet_scan::scan_parallelism(properties))
         .await?;
-    Ok(Arc::new(IcebergDataSource::new(
-        storage.clone(),
-        metadata,
-        files,
-        splits,
-    )))
+    let source = IcebergDataSource::new(storage.clone(), metadata, files, splits);
+    Ok(Arc::new(match properties.contains_key(ROW_IDS_PROPERTY) {
+        true => source.with_row_ids(),
+        false => source,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Row IDs
+// ---------------------------------------------------------------------------
+
+/// Field IDs that the format reserves for what is known about a row without
+/// reading it.
+const FILE_ID: i32 = i32::MAX - 1;
+const POS_ID: i32 = i32::MAX - 2;
+const PARTITION_ID: i32 = i32::MAX - 5;
+
+/// The columns that say where a row is, which a scan with [`ROW_IDS_PROPERTY`]
+/// has after those of the table: the data file, the row's position in it, and
+/// the file's [`FilePartition`] as JSON.
+pub(crate) fn row_id_columns() -> [(i32, ColumnInfo); 3] {
+    [
+        (FILE_ID, "$path", DataType::Utf8),
+        (POS_ID, ROW_POSITION_COLUMN, DataType::Int64),
+        (PARTITION_ID, "$partition", DataType::Utf8),
+    ]
+    .map(|(id, name, data_type)| {
+        let column = ColumnInfo {
+            name: name.to_owned(),
+            data_type,
+            nullable: false,
+        };
+        (id, column)
+    })
+}
+
+/// The partition a data file is in.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct FilePartition {
+    /// The partition spec the file was written with.
+    pub spec_id: i32,
+    /// A value for each field of the spec.
+    pub values: Vec<PartitionValue>,
 }
 
 // ---------------------------------------------------------------------------
@@ -191,6 +231,16 @@ impl IcebergDataSource {
             splits,
             files,
         }
+    }
+
+    /// Adds the [`row_id_columns`].
+    fn with_row_ids(mut self) -> Self {
+        for (id, column) in row_id_columns() {
+            self.field_ids.push(id);
+            self.columns.push(column);
+            self.nested.push(None);
+        }
+        self
     }
 }
 
@@ -412,7 +462,11 @@ impl DataSource for IcebergDataSource {
         let mut equality = planned.deletes().equality(reader, file).await?;
         let (store, path) = resolve(&self.storage, uri)
             .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
-        let builder = parquet_scan::open_parquet_builder(&store, &path).await?;
+        let positioned = projection.iter().any(|&i| self.field_ids[i] == POS_ID);
+        let builder = match positioned {
+            true => parquet_scan::open_positioned_parquet_builder(&store, &path).await?,
+            false => parquet_scan::open_parquet_builder(&store, &path).await?,
+        };
 
         let fmap = FileColumnMap::build(builder.parquet_schema(), &self.name_mapping)?;
         let file_arrow = builder.schema().clone();
@@ -435,7 +489,24 @@ impl DataSource for IcebergDataSource {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
+        let constant =
+            |text: String| ColumnSource::Constant(Arc::new(StringArray::from(vec![text])));
         let source_of = |id: i32| -> Result<ColumnSource, ExecutionError> {
+            match id {
+                FILE_ID => return Ok(constant(uri.clone())),
+                // After the columns of the file.
+                POS_ID => return Ok(ColumnSource::File(roots.len())),
+                PARTITION_ID => {
+                    let partition = serde_json::to_string(&FilePartition {
+                        spec_id: file.contents.spec_id,
+                        values: file.contents.partition().to_vec(),
+                    });
+                    return partition
+                        .map(constant)
+                        .map_err(|e| ExecutionError::InvalidOperation(e.to_string()));
+                }
+                _ => {}
+            }
             if let Some(root) = fmap.root_by_field.get(&id) {
                 let at = roots.binary_search(root).unwrap_or_default();
                 return Ok(ColumnSource::File(at));

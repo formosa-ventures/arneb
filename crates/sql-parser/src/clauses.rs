@@ -462,6 +462,40 @@ pub(crate) fn check_delete(delete: &sp::Delete) -> Result<(), ParseError> {
         .try_for_each(|table| check_table_factor(&table.relation))
 }
 
+pub(crate) fn check_update(update: &sp::Update) -> Result<(), ParseError> {
+    let sp::Update {
+        update_token: _,
+        optimizer_hints: _,
+        table,
+        on_cluster,
+        assignments: _,
+        from,
+        selection: _,
+        returning,
+        output,
+        or,
+        order_by,
+        limit,
+        settings,
+    } = update;
+    refuse([
+        (
+            from.is_some() || !table.joins.is_empty(),
+            "UPDATE over several tables (use SET x = (SELECT ...) or WHERE ... IN (SELECT ...))",
+        ),
+        (on_cluster.is_some(), "UPDATE ... ON CLUSTER"),
+        (
+            returning.is_some() || output.is_some(),
+            "UPDATE ... RETURNING",
+        ),
+        (or.is_some(), "UPDATE OR ..."),
+        (!order_by.is_empty(), "UPDATE ... ORDER BY"),
+        (limit.is_some(), "UPDATE ... LIMIT"),
+        (settings.is_some(), "UPDATE ... SETTINGS"),
+    ])?;
+    check_table_factor(&table.relation)
+}
+
 /// Whether the statement is an `EXPLAIN ANALYZE`, written either as a
 /// keyword or as PostgreSQL's `EXPLAIN (ANALYZE)`. The plan is always
 /// printed as text, so other formats are refused.
@@ -565,6 +599,14 @@ mod tests {
             "DELETE FROM t WHERE x = 1 RETURNING x",
             "DELETE FROM t USING u WHERE t.x = u.x",
             "DELETE FROM t, u",
+            "UPDATE t SET x = 1 LIMIT 1",
+            "UPDATE t SET x = 1 RETURNING x",
+            "UPDATE t SET x = u.x FROM u WHERE t.y = u.y",
+            "UPDATE t JOIN u ON t.y = u.y SET x = 1",
+            "UPDATE OR IGNORE t SET x = 1",
+            "UPDATE t SET (x, y) = (1, 2)",
+            "UPDATE t SET t.x = 1",
+            "UPDATE (SELECT 1 AS x) AS t SET x = 1",
             "DROP TABLE t PURGE",
             "DROP TEMPORARY TABLE t",
             "EXPLAIN (FORMAT JSON) SELECT 1",

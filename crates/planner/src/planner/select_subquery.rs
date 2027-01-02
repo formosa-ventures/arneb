@@ -738,7 +738,7 @@ fn reference_error(err: PlanError, outer: &PlanningContext, what: &str) -> PlanE
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum RefScope {
+pub(super) enum RefScope {
     /// Resolves in the subquery's FROM (innermost scope wins), or nowhere:
     /// an unresolvable name is left for the subquery's own planning to
     /// report.
@@ -747,7 +747,11 @@ enum RefScope {
     Outer,
 }
 
-fn ref_scope(c: &ast::ColumnRef, outer: &PlanningContext, inner: &PlanningContext) -> RefScope {
+pub(super) fn ref_scope(
+    c: &ast::ColumnRef,
+    outer: &PlanningContext,
+    inner: &PlanningContext,
+) -> RefScope {
     if !in_scope(c, inner) && in_scope(c, outer) {
         RefScope::Outer
     } else {
@@ -763,7 +767,10 @@ fn column_expr(c: &ast::ColumnRef) -> ast::Expr {
 }
 
 /// `(references an inner column, references an outer column)`.
-fn side_scopes(expr: &ast::Expr, scope: &impl Fn(&ast::ColumnRef) -> RefScope) -> (bool, bool) {
+pub(super) fn side_scopes(
+    expr: &ast::Expr,
+    scope: &impl Fn(&ast::ColumnRef) -> RefScope,
+) -> (bool, bool) {
     let (mut inner, mut outer) = (false, false);
     for_each_column(expr, &mut |c| match scope(c) {
         RefScope::Inner => inner = true,
@@ -773,7 +780,7 @@ fn side_scopes(expr: &ast::Expr, scope: &impl Fn(&ast::ColumnRef) -> RefScope) -
 }
 
 /// `inner_expr = outer_expr` (either order) → `(outer_expr, inner_expr)`.
-fn equality_key(
+pub(super) fn equality_key(
     part: &ast::Expr,
     scope: &impl Fn(&ast::ColumnRef) -> RefScope,
 ) -> Option<(ast::Expr, ast::Expr)> {
@@ -794,7 +801,7 @@ fn equality_key(
 }
 
 /// The expressions of a query's own clauses (not those of nested queries).
-fn query_clause_exprs(query: &ast::Query) -> Vec<&ast::Expr> {
+pub(super) fn query_clause_exprs(query: &ast::Query) -> Vec<&ast::Expr> {
     let mut out: Vec<&ast::Expr> = Vec::new();
     if let ast::QueryBody::Select(body) = &query.body {
         for item in &body.projection {
@@ -818,7 +825,7 @@ fn query_clause_exprs(query: &ast::Query) -> Vec<&ast::Expr> {
 /// the enclosing query by its table qualifier (a correlation two levels
 /// deep). Only qualified references are recognised: an unqualified one
 /// cannot be attributed without planning the nested query.
-fn nested_outer_reference(
+pub(super) fn nested_outer_reference(
     query: &ast::Query,
     outer: &PlanningContext,
     inner: &PlanningContext,

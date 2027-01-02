@@ -999,7 +999,7 @@ fn compute_volatile_beneath(
 
 /// SELECT DISTINCT: `plan` in an Aggregate grouping by every output column,
 /// planned and fragmented exactly like a GROUP BY.
-fn distinct_rows(plan: LogicalPlan) -> LogicalPlan {
+pub(super) fn distinct_rows(plan: LogicalPlan) -> LogicalPlan {
     let schema = plan.schema();
     let group_by = schema
         .iter()
@@ -1124,6 +1124,18 @@ fn find_column(expr: &PlanExpr, wanted: &dyn Fn(usize) -> bool) -> Option<usize>
         _ => operands(expr)
             .into_iter()
             .find_map(|e| find_column(e, wanted)),
+    }
+}
+
+/// Visits the index and the name of each column in `expr`.
+#[inline(never)]
+pub(super) fn for_each_column_mut(expr: &mut PlanExpr, f: &mut dyn FnMut(&mut usize, &mut String)) {
+    if let PlanExpr::Column { index, name, .. } = expr {
+        f(index, name);
+        return;
+    }
+    for operand in operands_mut(expr) {
+        for_each_column_mut(operand, f);
     }
 }
 

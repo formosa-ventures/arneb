@@ -2676,6 +2676,9 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
         sp::TableFactor::Table {
             name, alias, args, ..
         } if args.is_some() || is_quoted_path(&name) => {
+            if let Some(function) = session_function(&name, args.as_ref()) {
+                return convert_session_function(function, alias);
+            }
             let scan = convert_file_scan(&name, args)?;
             let column_aliases = alias
                 .as_ref()
@@ -2790,6 +2793,69 @@ fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, Par
             "unsupported table factor".to_string(),
         )),
     }
+}
+
+/// The session function that `name(args)` calls. PostgreSQL clients read these in
+/// FROM, too: TypeORM runs `SELECT * FROM current_schema()`.
+fn session_function(name: &sp::ObjectName, args: Option<&sp::TableFunctionArgs>) -> Option<String> {
+    args.filter(|args| args.args.is_empty() && args.settings.is_none())?;
+    let parts: Vec<_> = name.0.iter().map(|part| part.as_ident()).collect();
+    let function = match parts.as_slice() {
+        [Some(function)] => function,
+        [Some(schema), Some(function)] if schema.value.eq_ignore_ascii_case("pg_catalog") => {
+            function
+        }
+        _ => return None,
+    };
+    let function = function.value.to_ascii_lowercase();
+    matches!(
+        function.as_str(),
+        "current_schema" | "current_database" | "version"
+    )
+    .then_some(function)
+}
+
+/// `FROM f() AS t` as `FROM (SELECT f() AS t) AS t`. As in PostgreSQL, the
+/// one column has the name of the alias, or else of the function.
+fn convert_session_function(
+    function: String,
+    alias: Option<sp::TableAlias>,
+) -> Result<ast::TableFactor, ParseError> {
+    let column_aliases = alias
+        .as_ref()
+        .map(convert_table_alias_columns)
+        .transpose()?
+        .unwrap_or_default();
+    let alias = alias.map_or_else(|| function.clone(), |alias| alias.name.value);
+    let call = ast::Expr::Function {
+        name: function,
+        args: Vec::new(),
+        distinct: false,
+        order_by: Vec::new(),
+        span: Span::empty(),
+    };
+    let select = ast::SelectBody {
+        distinct: false,
+        projection: vec![ast::SelectItem::ExprWithAlias {
+            expr: call,
+            alias: alias.clone(),
+        }],
+        from: Vec::new(),
+        selection: None,
+        group_by: Vec::new(),
+        having: None,
+    };
+    Ok(ast::TableFactor::Subquery {
+        query: Box::new(ast::Query {
+            ctes: Vec::new(),
+            body: ast::QueryBody::Select(select),
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+        }),
+        alias,
+        column_aliases,
+    })
 }
 
 fn convert_table_version(version: sp::TableVersion) -> Result<ast::TableVersion, ParseError> {

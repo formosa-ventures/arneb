@@ -708,6 +708,8 @@ the same name; quote the name (`"current_schema"`) or qualify it
 replaces `current_schema()`,
 `current_database()` (the session's catalog), and `current_user`,
 `session_user` and `current_role` (the connection's user).
+`current_schema()`, `current_database()` and `version()` also work in `FROM`,
+as in PostgreSQL: `SELECT * FROM current_schema()` returns one row.
 
 ```sql
 current_catalog → VARCHAR

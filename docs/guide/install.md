@@ -214,8 +214,12 @@ earlier** ([#814](https://github.com/formosa-ventures/arneb/pull/814)):
   A database without registered files keeps its version. Upgrade every program
   that opens the directory, or copy the directory first if you may have to go back.
 - The name stays taken until `DROP TABLE`, which forgets the file and does not
-  delete it. `arneb sql --db` and `arneb mcp --db` refuse another file that
-  would get the same name ([#817](https://github.com/formosa-ventures/arneb/pull/817)).
+  delete it.
+- **v0.3.11 does not warn when another file gets the same name.** After
+  `a/data.csv`, `arneb sql --db DIR b/data.csv` moves the table `data`, and any
+  view over it, to the other file. Run `DROP TABLE data` first, or give the
+  files different names. Later releases refuse the second file
+  ([#817](https://github.com/formosa-ventures/arneb/pull/817)).
 
 **Results that earlier releases got wrong without an error:**
 

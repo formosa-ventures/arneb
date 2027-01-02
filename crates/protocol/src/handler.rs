@@ -990,9 +990,12 @@ fn param_literal(
             Type::TIMESTAMP => get!(chrono::NaiveDateTime, declared).map(timestamp_literal),
             Type::TIMESTAMPTZ => get!(chrono::DateTime<chrono::FixedOffset>, declared)
                 .map(|t| timestamp_literal(t.naive_utc())),
-            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => {
-                get!(String, &Type::TEXT).map(quoted)
-            }
+            Type::TEXT | Type::VARCHAR | Type::BPCHAR | Type::NAME | Type::UNKNOWN => portal
+                .parameters[i]
+                .as_deref()
+                .map(|raw| parameter_text(raw, i))
+                .transpose()?
+                .map(quoted),
             ref other => {
                 return Err(PgWireError::UserError(Box::new(
                     pgwire::error::ErrorInfo::new(
@@ -1014,9 +1017,7 @@ fn param_literal(
     let Some(raw) = portal.parameters[i].as_deref() else {
         return Ok(None);
     };
-    let value = std::str::from_utf8(raw)
-        .map_err(|e| parameter_error("22021", format!("parameter ${}: {e}", i + 1)))?
-        .to_owned();
+    let value = parameter_text(raw, i)?;
 
     let text = value.trim();
 
@@ -1071,6 +1072,25 @@ fn parameter_out_of_range(ty: &Type) -> PgWireError {
         "22003",
         format!("value out of range for type {}", ty.name()),
     )
+}
+
+/// `raw` as text, which in PostgreSQL is UTF-8 without a NUL byte. A NUL
+/// would also cut off the column name that a bare parameter gets from its
+/// value, and with it the row description.
+fn valid_text(raw: &[u8]) -> Result<String, String> {
+    let text = std::str::from_utf8(raw).map_err(|e| e.to_string())?;
+    if text.contains('\0') {
+        return Err("text cannot contain a NUL byte".to_owned());
+    }
+    Ok(text.to_owned())
+}
+
+fn parameter_text(raw: &[u8], i: usize) -> PgWireResult<String> {
+    valid_text(raw).map_err(|why| invalid_encoding(i, &why))
+}
+
+fn invalid_encoding(i: usize, why: &str) -> PgWireError {
+    parameter_error("22021", format!("parameter ${}: {why}", i + 1))
 }
 
 fn parameter_error(code: &str, message: String) -> PgWireError {
@@ -1191,7 +1211,10 @@ fn array_param_literal(
         )));
     };
     let text = if portal.parameter_format.is_binary(i) {
-        let elements = decode_binary_array(raw, element).map_err(unsupported)?;
+        let elements = decode_binary_array(raw, element).map_err(|e| match e {
+            BadArray::Encoding(why) => invalid_encoding(i, &why),
+            BadArray::Other(why) => unsupported(why),
+        })?;
         let mut text = String::from("{");
         for (n, item) in elements.iter().enumerate() {
             if n > 0 {
@@ -1214,8 +1237,7 @@ fn array_param_literal(
         text.push('}');
         text
     } else {
-        let text = String::from_utf8(raw.to_vec())
-            .map_err(|_| unsupported("array text is not valid UTF-8".to_owned()))?;
+        let text = parameter_text(raw, i)?;
         // The parser reads `BYTEA[]`, and would report a bad value as bad SQL.
         if *element == Type::BYTEA {
             arneb_common::array_text::parse_array_text(&text)
@@ -1234,9 +1256,23 @@ fn array_param_literal(
     )))
 }
 
+/// Why a binary array was refused.
+#[derive(Debug)]
+enum BadArray {
+    /// A text element that is not [`valid_text`].
+    Encoding(String),
+    Other(String),
+}
+
+impl From<String> for BadArray {
+    fn from(why: String) -> Self {
+        Self::Other(why)
+    }
+}
+
 /// Elements of a one-dimensional binary array, each in its PostgreSQL text
 /// form, `None` for NULL.
-fn decode_binary_array(raw: &[u8], element: &Type) -> Result<Vec<Option<String>>, String> {
+fn decode_binary_array(raw: &[u8], element: &Type) -> Result<Vec<Option<String>>, BadArray> {
     fn take<'a>(raw: &mut &'a [u8], n: usize) -> Result<&'a [u8], String> {
         if raw.len() < n {
             return Err("truncated binary array".to_owned());
@@ -1256,19 +1292,24 @@ fn decode_binary_array(raw: &[u8], element: &Type) -> Result<Vec<Option<String>>
         return Err(format!(
             "binary array holds element type {element_oid}, declared {}",
             element.name()
-        ));
+        )
+        .into());
     }
     match ndim {
         0 => return Ok(Vec::new()),
         1 => {}
-        _ => return Err("multidimensional arrays are not supported".to_owned()),
+        _ => {
+            return Err("multidimensional arrays are not supported"
+                .to_owned()
+                .into())
+        }
     }
     let len = int(&mut rest)?;
     let _lower_bound = int(&mut rest)?;
     let len = usize::try_from(len).map_err(|_| "negative array length".to_owned())?;
     let pg_epoch = chrono::NaiveDate::from_ymd_opt(2000, 1, 1)
         .and_then(|d| d.and_hms_opt(0, 0, 0))
-        .ok_or("internal: epoch")?;
+        .ok_or_else(|| "internal: epoch".to_owned())?;
     let mut out = Vec::with_capacity(len.min(raw.len()));
     for _ in 0..len {
         let n = int(&mut rest)?;
@@ -1289,10 +1330,10 @@ fn decode_binary_array(raw: &[u8], element: &Type) -> Result<Vec<Option<String>>
             Type::BOOL => match bytes {
                 [0] => "false".to_owned(),
                 [1] => "true".to_owned(),
-                _ => return Err(bad()),
+                _ => return Err(bad().into()),
             },
             Type::TEXT | Type::VARCHAR | Type::BPCHAR => {
-                String::from_utf8(bytes.to_vec()).map_err(|_| bad())?
+                valid_text(bytes).map_err(BadArray::Encoding)?
             }
             Type::BYTEA => crate::encoding::format_bytea(bytes),
             Type::DATE => {
@@ -1311,7 +1352,7 @@ fn decode_binary_array(raw: &[u8], element: &Type) -> Result<Vec<Option<String>>
                     .format("%Y-%m-%d %H:%M:%S%.f")
                     .to_string()
             }
-            _ => return Err(bad()),
+            _ => return Err(bad().into()),
         };
         out.push(Some(text));
     }

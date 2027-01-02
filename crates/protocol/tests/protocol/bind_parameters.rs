@@ -709,38 +709,57 @@ async fn quotes_around_a_number_or_date_are_refused() {
     }
 }
 
-/// A text parameter that is not UTF-8 is an error of its statement.
+/// Text that is not UTF-8 or that holds a NUL byte is an error of its
+/// statement in both formats, alone and in an array.
 #[tokio::test]
-async fn a_text_parameter_that_is_not_utf8_is_refused() {
+async fn text_parameters_that_are_not_text_are_refused() {
+    use tokio_postgres::types::{Format, IsNull, ToSql};
+
     #[derive(Debug)]
-    struct Latin1;
-    impl tokio_postgres::types::ToSql for Latin1 {
+    struct Raw(Vec<u8>, Format);
+    impl ToSql for Raw {
         fn to_sql(
             &self,
             _: &Type,
             out: &mut bytes::BytesMut,
-        ) -> Result<tokio_postgres::types::IsNull, Box<dyn std::error::Error + Sync + Send>>
-        {
-            out.extend_from_slice(b"caf\xe9");
-            Ok(tokio_postgres::types::IsNull::No)
+        ) -> Result<IsNull, Box<dyn std::error::Error + Sync + Send>> {
+            out.extend_from_slice(&self.0);
+            Ok(IsNull::No)
         }
         fn accepts(_: &Type) -> bool {
             true
         }
-        fn encode_format(&self, _: &Type) -> tokio_postgres::types::Format {
-            tokio_postgres::types::Format::Text
+        fn encode_format(&self, _: &Type) -> Format {
+            self.1
         }
         tokio_postgres::types::to_sql_checked!();
     }
 
     let client = connect(start_server().await).await;
-    for ty in [Type::TEXT, Type::INT8, Type::DATE] {
-        let echo = client
-            .prepare_typed("SELECT $1", std::slice::from_ref(&ty))
-            .await
-            .unwrap();
-        let error = client.query_one(&echo, &[&Latin1]).await.unwrap_err();
-        assert_eq!(error.code().unwrap().code(), "22021", "{ty}");
+    for bytes in [&b"caf\xe9"[..], b"a\0b", b"\0"] {
+        let text_array = [b"{", bytes, b"}"].concat();
+        let mut binary_array = Vec::new();
+        for word in [1, 0, Type::TEXT.oid(), 1, 1, bytes.len() as u32] {
+            binary_array.extend_from_slice(&word.to_be_bytes());
+        }
+        binary_array.extend_from_slice(bytes);
+        for (ty, value) in [
+            (Type::TEXT, Raw(bytes.to_vec(), Format::Text)),
+            (Type::INT8, Raw(bytes.to_vec(), Format::Text)),
+            (Type::DATE, Raw(bytes.to_vec(), Format::Text)),
+            (Type::TEXT, Raw(bytes.to_vec(), Format::Binary)),
+            (Type::VARCHAR, Raw(bytes.to_vec(), Format::Binary)),
+            (Type::TEXT_ARRAY, Raw(text_array, Format::Text)),
+            (Type::TEXT_ARRAY, Raw(binary_array, Format::Binary)),
+        ] {
+            let echo = client
+                .prepare_typed("SELECT $1", std::slice::from_ref(&ty))
+                .await
+                .unwrap();
+            let error = client.query_one(&echo, &[&value]).await.unwrap_err();
+            let code = error.code().map(|c| c.code());
+            assert_eq!(code, Some("22021"), "{ty} {value:?}: {error}");
+        }
     }
     let row = client.query_one("SELECT 1", &[]).await.unwrap();
     assert_eq!(row.get::<_, i64>(0), 1);

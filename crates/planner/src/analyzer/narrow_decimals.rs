@@ -742,8 +742,8 @@ fn block_direct_aggregate_decimal_sources(
                 }
             }
             // These keep `Decimal128` scalars and order by them.
-            "ARRAY_AGG" | "MAX_BY" | "MIN_BY" | "ARBITRARY" | "ANY_VALUE" | "PERCENTILE_CONT"
-            | "PERCENTILE_DISC" => {
+            "MAX_N" | "MIN_N" | "MAX_BY_N" | "MIN_BY_N" | "ARRAY_AGG" | "MAX_BY" | "MIN_BY"
+            | "ARBITRARY" | "ANY_VALUE" | "PERCENTILE_CONT" | "PERCENTILE_DISC" => {
                 for e in args
                     .iter()
                     .chain(order_by.iter().flat_map(|v| v.iter().map(|s| &s.expr)))

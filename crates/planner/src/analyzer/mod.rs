@@ -570,7 +570,7 @@ pub(crate) fn function_return_type(
         "__APPROX_SET_CARDINALITY" => Some(DataType::Int64),
         // Planted by SELECT-list subquery decorrelation: returns its value.
         "__SINGLE_ROW_CHECK" => args.get(1).and_then(|a| plan_expr_type(a, schema)),
-        "ARRAY_AGG" => args
+        "ARRAY_AGG" | "MAX_N" | "MIN_N" | "MAX_BY_N" | "MIN_BY_N" => args
             .first()
             .and_then(|a| plan_expr_type(a, schema))
             .map(|t| DataType::List(Box::new(t))),

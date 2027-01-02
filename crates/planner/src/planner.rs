@@ -3687,6 +3687,10 @@ fn is_aggregate_function(name: &str) -> bool {
             | "BOOL_OR"
             | "BOOL_AND"
             | "ARRAY_AGG"
+            | "MAX_N"
+            | "MIN_N"
+            | "MAX_BY_N"
+            | "MIN_BY_N"
             | "MAX_BY"
             | "MIN_BY"
             | "ARBITRARY"
@@ -6118,6 +6122,40 @@ fn check_common_aggregate(
                 }
                 _ => Ok(true),
             }
+        }
+        "MAX_N" | "MIN_N" | "MAX_BY_N" | "MIN_BY_N" => {
+            let (key, n) = match args {
+                [key, n] | [_, key, n] => (key, n),
+                _ => return invalid(format!("wrong number of arguments for {name}")),
+            };
+            if wildcard {
+                return invalid("max and min take no wildcard".to_string());
+            }
+            if let Some(t @ (DataType::Json | DataType::List(_))) = plan_expr_type(key, &schema()) {
+                return invalid(format!("max and min cannot compare values of type {t}"));
+            }
+            let n =
+                match n {
+                    PlanExpr::Literal {
+                        value: ScalarValue::Int64(n),
+                        ..
+                    } => *n,
+                    PlanExpr::Literal {
+                        value: ScalarValue::Int32(n),
+                        ..
+                    } => i64::from(*n),
+                    _ => return invalid(
+                        "the number of values that max or min returns must be an integer literal"
+                            .to_string(),
+                    ),
+                };
+            if !(1..=10_000).contains(&n) {
+                return invalid(format!(
+                    "the number of values that max or min returns must be between 1 and 10000, \
+                     not {n}"
+                ));
+            }
+            Ok(false)
         }
         "APPROX_PERCENTILE" => {
             let [value, fraction] = args else {

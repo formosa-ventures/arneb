@@ -215,7 +215,7 @@ crates/
 │                  # in a hive catalog's metastore (`DeltaTables`):
 │                  # `delta_kernel` reads the log (snapshot.rs), the shared Parquet scan the
 │                  # files (datasource.rs). The version travels in the plan. `delta_kernel` is
-│                  # pinned: from 0.31 it needs a newer Rust than `rust-version`.
+│                  # pinned: its API changes between minor versions.
 ├── hudi/          # Read-only Hudi copy-on-write tables by path (`[[tables]] format = "hudi"`) and in a
 │                  # hive catalog's metastore (`HudiTables`):
 │                  # own reader of `hoodie.properties` and the timeline (timeline.rs, commit.rs);
@@ -325,7 +325,7 @@ SQL String
 - **Apache Arrow** (`arrow` v60): Columnar memory format for all intermediate data.
 - **sqlparser-rs** (`sqlparser` v0.64): SQL dialect parsing into AST.
 - **tokio** (v1): Async runtime for the protocol server.
-- **pgwire** (v0.42): PostgreSQL wire protocol v3 implementation.
+- **pgwire** (v0.44): PostgreSQL wire protocol v3 implementation.
 - **axum** (v0.8): HTTP framework for Web UI.
 - **rust-embed** (v8): Embeds frontend assets into binary.
 - **clap** (v4): CLI argument parsing for the server binary.

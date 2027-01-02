@@ -23,8 +23,8 @@ const badges = [
     href: `https://github.com/${repo}#license`
   },
   {
-    alt: 'Rust 1.89+',
-    src: 'https://img.shields.io/badge/rust-1.89%2B-orange?logo=rust',
+    alt: 'Rust 1.95+',
+    src: 'https://img.shields.io/badge/rust-1.95%2B-orange?logo=rust',
     href: '/guide/quickstart'
   },
   {

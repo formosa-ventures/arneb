@@ -597,6 +597,30 @@ fn convert_set_operand(expr: sp::SetExpr) -> Result<ast::QueryBody, ParseError> 
     }
 }
 
+/// `x IN (VALUES -3, 2)`: sqlparser takes `VALUES` before a sign for a column
+/// to subtract from. If `first` begins that way, turns it into the signed
+/// value and returns `true`. A column of that name needs quotes, as in Trino.
+fn take_values_keyword(first: &mut sp::Expr) -> bool {
+    let sp::Expr::BinaryOp { left, op, right } = first else {
+        return false;
+    };
+    let is_keyword = |e: &sp::Expr| {
+        matches!(e, sp::Expr::Identifier(name)
+            if name.quote_style.is_none() && name.value.eq_ignore_ascii_case("values"))
+    };
+    if !is_keyword(left) {
+        return take_values_keyword(left);
+    }
+    let op = match op {
+        sp::BinaryOperator::Minus => sp::UnaryOperator::Minus,
+        sp::BinaryOperator::Plus => sp::UnaryOperator::Plus,
+        _ => return false,
+    };
+    let expr = right.clone();
+    *first = sp::Expr::UnaryOp { op, expr };
+    true
+}
+
 /// `VALUES (a, b), (c, d)` as a query body: a `UNION ALL` of one-row
 /// `SELECT`s whose columns are named `_col0`, `_col1`, ... as in Trino
 /// (rename them with a table alias, `AS v(x, y)`). The `UNION ALL` gives
@@ -1147,8 +1171,30 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             negated,
             global: false,
         } => match target {
-            sp::InTarget::List(list) => {
+            sp::InTarget::List(mut list) => {
                 let e = convert_expr(*expr)?;
+                if list.first_mut().is_some_and(take_values_keyword) {
+                    let rows = list
+                        .into_iter()
+                        .map(|row| sp::Parens::with_empty_span(vec![row]));
+                    let values = sp::Values {
+                        explicit_row: false,
+                        value_keyword: false,
+                        rows: rows.collect(),
+                    };
+                    return Ok(ast::Expr::InSubquery {
+                        expr: Box::new(e),
+                        subquery: Box::new(ast::Query {
+                            ctes: Vec::new(),
+                            body: convert_values(values)?,
+                            order_by: Vec::new(),
+                            limit: None,
+                            offset: None,
+                        }),
+                        negated,
+                        span,
+                    });
+                }
                 let items = list
                     .into_iter()
                     .map(convert_expr)

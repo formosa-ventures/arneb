@@ -1516,7 +1516,11 @@ impl ExecutionPlan for SemiJoinExec {
                             })?,
                         );
                     }
-                    out.push(RecordBatch::try_new(output_schema_clone.clone(), cols)?);
+                    out.push(kept_rows(
+                        output_schema_clone.clone(),
+                        cols,
+                        idx_array.len(),
+                    )?);
                 }
                 Ok::<_, ExecutionError>(out)
             }));
@@ -1713,7 +1717,11 @@ impl SemiJoinExec {
                                 .iter()
                                 .map(|column| compute::take(column, &indices, None))
                                 .collect::<Result<Vec<_>, _>>()?;
-                            Ok(Some(RecordBatch::try_new(output_schema.clone(), columns)?))
+                            Ok(Some(kept_rows(
+                                output_schema.clone(),
+                                columns,
+                                indices.len(),
+                            )?))
                         })();
                         match result {
                             Ok(Some(batch)) => {
@@ -1813,7 +1821,7 @@ impl SemiJoinExec {
                     })?,
                 );
             }
-            out_batches.push(RecordBatch::try_new(output_schema.clone(), cols)?);
+            out_batches.push(kept_rows(output_schema.clone(), cols, idx_array.len())?);
         }
 
         drop(left_reservation);
@@ -2359,7 +2367,7 @@ impl SemiJoinExec {
                         })
                     })
                     .collect::<Result<_, _>>()?;
-                result_batches.push(RecordBatch::try_new(output_schema.clone(), cols)?);
+                result_batches.push(kept_rows(output_schema.clone(), cols, idx_arr.len())?);
             }
             if let Some(spill) = build_spill_for_eviction.as_ref() {
                 if spill_fadvise_build_only_enabled() {
@@ -2650,7 +2658,7 @@ impl SemiJoinExec {
                     })?,
                 );
             }
-            result_batches.push(RecordBatch::try_new(output_schema.clone(), cols)?);
+            result_batches.push(kept_rows(output_schema.clone(), cols, idx_arr.len())?);
         }
 
         Ok(stream_from_batches(output_schema, result_batches))
@@ -2861,7 +2869,7 @@ fn probe_one_left_batch(
                 .map_err(|e| ExecutionError::InvalidOperation(format!("take failed: {e}")))?,
         );
     }
-    Ok(Some(RecordBatch::try_new(output_schema, cols)?))
+    Ok(Some(kept_rows(output_schema, cols, idx_array.len())?))
 }
 
 /// Residual-path probe: for each left row, look up the bucket of
@@ -2979,6 +2987,14 @@ fn typed_compare_mask(
     Ok(compare(left, right, op)?)
 }
 
+/// About the most pairs of rows held before the residual is evaluated on
+/// them. With few different keys, or none (`EXISTS (... WHERE b.x > a.x)`),
+/// each row of a probe batch is paired with much of the build side.
+const MAX_PENDING_PAIRS: usize = 1 << 18;
+
+/// The pairs that a probe row has evaluated before any other row's next ones.
+const FIRST_PAIRS_PER_ROW: usize = 256;
+
 #[allow(clippy::too_many_arguments)]
 fn probe_batch_residual(
     left_typed: &TypedKey<'_>,
@@ -3009,7 +3025,8 @@ fn probe_batch_residual(
     // initialisation cost is paid in capacity allocation only (the
     // `Vec`s start with no heap allocation).
     //
-    // Per-probe-row early-exit (Trino's `outputSingleMatch=true`) was
+    // Stopping each row at its very first match (Trino's
+    // `outputSingleMatch=true`) was
     // prototyped here but regressed Q21 by ~2× because arneb's
     // expression evaluator has high per-call overhead (UInt32Array +
     // RecordBatch construction + downcast). The break-on-first-match
@@ -3020,86 +3037,118 @@ fn probe_batch_residual(
     let mut per_batch: Vec<(Vec<u32>, Vec<u32>)> = (0..n_right_batches)
         .map(|_| (Vec::new(), Vec::new()))
         .collect();
-    for row in 0..n_rows {
-        if left_typed.matches_nothing(row) {
-            continue;
-        }
-        let hash = left_typed.hash_row(row);
-        for (batch_idx, row_idx) in right_index.matches(hash) {
-            if (batch_idx as usize) < n_right_batches {
-                let entry = &mut per_batch[batch_idx as usize];
-                entry.0.push(row as u32);
-                entry.1.push(row_idx);
-            }
-        }
-    }
-
     let mut matched = vec![false; n_rows];
-    for (batch_idx, (cand_left, cand_right)) in per_batch.into_iter().enumerate() {
-        if cand_left.is_empty() {
-            continue;
-        }
-        // Trino-style `outputSingleMatch` early-exit (skip candidates
-        // for already-matched probe rows) was prototyped here. With
-        // the specialized residual fast path the per-pair cost is ~1µs
-        // and the savings should be 20-40%, but bench showed Q21
-        // wall-time was unchanged on average with INCREASED run-to-run
-        // variance (40% vs 30%) — the filter's data-dependent batch
-        // sizes prevent the regular Arrow kernels from amortising.
-        // Reverted. Re-attempt only when probe parallelism / cache
-        // locality is more predictable.
-        let right_batch = &right_batches[batch_idx];
-        for range in
-            crate::hash_join::joined_output_ranges(left_batch, right_batch, &cand_left, &cand_right)
-        {
-            let left_idx = UInt32Array::from(cand_left[range.clone()].to_vec());
-            let right_idx = UInt32Array::from(cand_right[range.clone()].to_vec());
+    let check = |per_batch: &mut [(Vec<u32>, Vec<u32>)],
+                 matched: &mut [bool]|
+     -> Result<(), ExecutionError> {
+        for (batch_idx, (cand_left, cand_right)) in per_batch.iter_mut().enumerate() {
+            if cand_left.is_empty() {
+                continue;
+            }
+            // Trino-style `outputSingleMatch` early-exit (skip candidates
+            // for already-matched probe rows) was prototyped here. With
+            // the specialized residual fast path the per-pair cost is ~1µs
+            // and the savings should be 20-40%, but bench showed Q21
+            // wall-time was unchanged on average with INCREASED run-to-run
+            // variance (40% vs 30%) — the filter's data-dependent batch
+            // sizes prevent the regular Arrow kernels from amortising.
+            // Reverted. Re-attempt only when probe parallelism / cache
+            // locality is more predictable.
+            let right_batch = &right_batches[batch_idx];
+            for range in crate::hash_join::joined_output_ranges(
+                left_batch,
+                right_batch,
+                cand_left,
+                cand_right,
+            ) {
+                let left_idx = UInt32Array::from(cand_left[range.clone()].to_vec());
+                let right_idx = UInt32Array::from(cand_right[range.clone()].to_vec());
 
-            let mask: BooleanArray = if let Some(spec) = specialized {
-                // Specialised path: take ONLY the two cols referenced by
-                // the residual, run Arrow's compare kernel directly. Saves
-                // the per-batch RecordBatch::try_new + expression tree walk
-                // + ~N unused-column takes that the generic path incurred.
-                let (a, b) = take_residual_pair(
-                    &spec,
-                    left_batch,
-                    right_batch,
-                    left_width,
-                    &left_idx,
-                    &right_idx,
-                )?;
-                typed_compare_mask(&a, &b, spec.op)?
-            } else {
-                // Generic path: materialise the joined batch, evaluate the
-                // residual expression. Used for residuals that aren't a
-                // simple two-column comparison (e.g. `Cast(...) < expr`,
-                // function calls, OR-trees).
-                let mut cols: Vec<ArrayRef> = Vec::with_capacity(joined_schema.fields().len());
-                for c in 0..left_batch.num_columns() {
-                    cols.push(compute::take(left_batch.column(c), &left_idx, None)?);
-                }
-                for c in 0..right_batch.num_columns() {
-                    cols.push(compute::take(right_batch.column(c), &right_idx, None)?);
-                }
-                let joined = RecordBatch::try_new(joined_schema.clone(), cols)?;
-                let mask_arr = expression::evaluate(residual, &joined, None)?;
-                mask_arr
-                    .as_any()
-                    .downcast_ref::<BooleanArray>()
-                    .ok_or_else(|| {
-                        ExecutionError::InvalidOperation(
-                            "semi-join residual predicate must evaluate to boolean".into(),
-                        )
-                    })?
-                    .clone()
-            };
+                let mask: BooleanArray = if let Some(spec) = specialized {
+                    // Specialised path: take ONLY the two cols referenced by
+                    // the residual, run Arrow's compare kernel directly. Saves
+                    // the per-batch RecordBatch::try_new + expression tree walk
+                    // + ~N unused-column takes that the generic path incurred.
+                    let (a, b) = take_residual_pair(
+                        &spec,
+                        left_batch,
+                        right_batch,
+                        left_width,
+                        &left_idx,
+                        &right_idx,
+                    )?;
+                    typed_compare_mask(&a, &b, spec.op)?
+                } else {
+                    // Generic path: materialise the joined batch, evaluate the
+                    // residual expression. Used for residuals that aren't a
+                    // simple two-column comparison (e.g. `Cast(...) < expr`,
+                    // function calls, OR-trees).
+                    let mut cols: Vec<ArrayRef> = Vec::with_capacity(joined_schema.fields().len());
+                    for c in 0..left_batch.num_columns() {
+                        cols.push(compute::take(left_batch.column(c), &left_idx, None)?);
+                    }
+                    for c in 0..right_batch.num_columns() {
+                        cols.push(compute::take(right_batch.column(c), &right_idx, None)?);
+                    }
+                    let joined = RecordBatch::try_new(joined_schema.clone(), cols)?;
+                    let mask_arr = expression::evaluate(residual, &joined, None)?;
+                    mask_arr
+                        .as_any()
+                        .downcast_ref::<BooleanArray>()
+                        .ok_or_else(|| {
+                            ExecutionError::InvalidOperation(
+                                "semi-join residual predicate must evaluate to boolean".into(),
+                            )
+                        })?
+                        .clone()
+                };
 
-            for (i, &lrow) in cand_left[range].iter().enumerate() {
-                if !mask.is_null(i) && mask.value(i) {
-                    matched[lrow as usize] = true;
+                for (i, &lrow) in cand_left[range].iter().enumerate() {
+                    if !mask.is_null(i) && mask.value(i) {
+                        matched[lrow as usize] = true;
+                    }
                 }
             }
+            cand_left.clear();
+            cand_right.clear();
         }
+        Ok(())
+    };
+    // Each row takes a few of its pairs at a time, and no more once one
+    // matches. With small buckets everything is in the first round.
+    let mut rows: Vec<(usize, IndexMatches<'_>)> = (0..n_rows)
+        .filter(|&row| !left_typed.matches_nothing(row))
+        .map(|row| (row, right_index.matches(left_typed.hash_row(row))))
+        .collect();
+    let mut pairs_per_row = FIRST_PAIRS_PER_ROW;
+    while !rows.is_empty() {
+        let mut pending = 0;
+        let mut unfinished = Vec::new();
+        for (row, mut matches) in rows {
+            if matched[row] {
+                continue;
+            }
+            let mut taken = 0;
+            for (batch_idx, row_idx) in matches.by_ref().take(pairs_per_row) {
+                taken += 1;
+                if (batch_idx as usize) < n_right_batches {
+                    let entry = &mut per_batch[batch_idx as usize];
+                    entry.0.push(row as u32);
+                    entry.1.push(row_idx);
+                }
+            }
+            if taken == pairs_per_row {
+                unfinished.push((row, matches));
+            }
+            pending += taken;
+            if pending >= MAX_PENDING_PAIRS {
+                check(&mut per_batch, &mut matched)?;
+                pending = 0;
+            }
+        }
+        check(&mut per_batch, &mut matched)?;
+        rows = unfinished;
+        pairs_per_row = (pairs_per_row * 4).min(MAX_PENDING_PAIRS);
     }
 
     let mut keep_idx: Vec<u32> = Vec::with_capacity(n_rows);
@@ -3110,6 +3159,19 @@ fn probe_batch_residual(
         }
     }
     Ok(keep_idx)
+}
+
+/// A batch of `rows` rows, which may have no columns (`SELECT 1 WHERE 1 IN
+/// (...)` reads none).
+fn kept_rows(
+    schema: Arc<Schema>,
+    columns: Vec<ArrayRef>,
+    rows: usize,
+) -> Result<RecordBatch, ExecutionError> {
+    let options = RecordBatchOptions::new().with_row_count(Some(rows));
+    Ok(RecordBatch::try_new_with_options(
+        schema, columns, &options,
+    )?)
 }
 
 fn joined_schema_from_cols(left_schema: &[ColumnInfo], right_schema: &[ColumnInfo]) -> Arc<Schema> {
@@ -4349,6 +4411,58 @@ mod tests {
         let stream = semi.execute(0).await.expect("execute ok");
         let out = collect_stream(stream).await.expect("collect ok");
         rows_from_batches(&out)
+    }
+
+    /// One key for all rows, as for a condition without an equality: more
+    /// pairs than are held at a time, and rows whose match comes late.
+    #[tokio::test]
+    async fn rows_of_one_large_bucket_are_checked_in_rounds() {
+        const ROWS: i32 = 1500;
+        assert!((ROWS * ROWS) as usize > MAX_PENDING_PAIRS);
+        let batch = |values: std::ops::Range<i32>| {
+            int32_batch(&["k", "v"], vec![vec![1; values.len()], values.collect()])
+        };
+        let residual = PlanExpr::BinaryOp {
+            left: Box::new(PlanExpr::Column {
+                index: 1,
+                name: "v".into(),
+                span: None,
+            }),
+            op: arneb_sql_parser::ast::BinaryOp::LtEq,
+            right: Box::new(PlanExpr::Column {
+                index: 3,
+                name: "v".into(),
+                span: None,
+            }),
+            span: None,
+        };
+        for anti in [false, true] {
+            let schema = [("k", DataType::Int32), ("v", DataType::Int32)];
+            let left = scan_of_int32_schema("L", &schema, vec![batch(0..ROWS)]);
+            let right = vec![batch(0..400), batch(400..ROWS - 100)];
+            let right = scan_of_int32_schema("R", &schema, right);
+            let pool: Arc<dyn MemoryPool> =
+                Arc::new(crate::memory_pool::UnboundedMemoryPool::new());
+            let key = key_expr();
+            let residual = Some(residual.clone());
+            let join = SemiJoinExec::new(left, right, key.clone(), key, residual, anti, pool);
+            let out = collect_stream(join.execute(0).await.unwrap())
+                .await
+                .unwrap();
+            let values = out.iter().flat_map(|batch| {
+                batch
+                    .column(1)
+                    .as_primitive::<Int32Type>()
+                    .values()
+                    .to_vec()
+            });
+            let (from, to) = if anti {
+                (ROWS - 100, ROWS)
+            } else {
+                (0, ROWS - 100)
+            };
+            assert_eq!(values.collect::<Vec<_>>(), (from..to).collect::<Vec<_>>());
+        }
     }
 
     async fn assert_streaming_matches_collect(

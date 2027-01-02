@@ -534,3 +534,8 @@ and for copy-on-write Hudi tables (#798, #808), TopN pushdown to ClickHouse
 and a fix for inserts lost next to Trino in tables without locks (#815). Left
 for M1: the SF100 spill smoke. Task-level retry (#248) and walking the
 production checklist on a real deployment are unchanged.
+
+**Spill check (2027-01-02):** the SF100 spill smoke is replaced by TPC-DS and
+TPC-H at SF30 with at most 1 GiB per query on each node, because the benchmark
+host cannot hold SF100. On v0.3.8 all 125 queries finish with the right
+results. This closes the last memory item of M1.

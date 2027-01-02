@@ -29,7 +29,7 @@ Eight more changes closed the gap between "runs SQL" and "runs your SQL".
 | Change | What it added |
 |---|---|
 | ansi-expressions | `CASE`, `COALESCE`, `NULLIF`, `CAST`, `BETWEEN`, `IN`, `LIKE`, `IS [NOT] NULL` |
-| scalar-functions | String, math, date and regex functions with Trino's semantics — 94 today |
+| scalar-functions | String, math, date and regex functions with Trino's semantics — 115 today |
 | subquery-support | `IN`, `EXISTS` and scalar subqueries, correlated included |
 | advanced-dql | CTEs, `UNION`/`INTERSECT`/`EXCEPT`, window functions, `HAVING`, ordering by aggregates and aliases |
 | ddl-dml-connector-delegated | `CREATE TABLE`, CTAS, `INSERT`, `DELETE`, `DROP TABLE` |

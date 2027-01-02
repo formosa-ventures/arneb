@@ -12,13 +12,12 @@ use arneb_common::{Domain, DynamicFilterId, QueryId, TaskId};
 use arneb_connectors::ConnectorRegistry;
 use arneb_engine::RemoteWrite;
 use arneb_execution::memory_pool::{MemoryPool, QueryMemoryPool};
-use arneb_execution::DynamicFilterCollector;
+use arneb_execution::{panics, DynamicFilterCollector};
 use arneb_planner::LogicalPlan;
 use arneb_rpc::{FlightState, OutputBuffer, TaskDescriptor};
 use arrow::array::{RecordBatch, RecordBatchOptions};
 use arrow::compute::{cast_with_options, CastOptions};
 use arrow::datatypes::{DataType as ArrowDataType, SchemaRef};
-use futures::StreamExt;
 
 use crate::memory_probe::MemoryProbe;
 use crate::plan_json;
@@ -1123,7 +1122,7 @@ impl TaskManager {
                     err
                 };
 
-                let mut stream = match plan_for_pump.execute(0).await {
+                let mut stream = match panics::execute(plan_for_pump.as_ref(), 0).await {
                     Ok(s) => s,
                     Err(e) => {
                         let msg = record_failure(arneb_rpc::TaskFailure::from_execution_error(
@@ -1135,7 +1134,7 @@ impl TaskManager {
                     }
                 };
                 let mut rows: usize = 0;
-                while let Some(batch_result) = stream.next().await {
+                while let Some(batch_result) = panics::next(&mut stream).await {
                     let batch = match batch_result.and_then(|b| exchange_batch(b, &output_schema)) {
                         Ok(b) => b,
                         Err(e) => {
@@ -1258,7 +1257,7 @@ impl TaskManager {
                     err
                 };
 
-                let mut stream = match plan_for_pump.execute(partition_idx).await {
+                let mut stream = match panics::execute(plan_for_pump.as_ref(), partition_idx).await {
                     Ok(s) => s,
                     Err(e) => {
                         return Err(record_failure(arneb_rpc::TaskFailure::from_execution_error(
@@ -1278,7 +1277,7 @@ impl TaskManager {
                 let mut spill: Option<arneb_execution::spill::SpillWriter> = None;
                 let mut consumer_gone = false;
 
-                while let Some(batch_result) = stream.next().await {
+                while let Some(batch_result) = panics::next(&mut stream).await {
                     let batch = match batch_result.and_then(|b| exchange_batch(b, &schema)) {
                         Ok(b) => b,
                         Err(e) => {
@@ -1521,13 +1520,15 @@ async fn fill_shared_partition(
 
     let spill_failed =
         |e| TaskFailure::from_execution_error("spilling a shared task output failed", &e);
-    let mut stream = plan.execute(partition).await.map_err(|e| {
-        TaskFailure::from_execution_error(&format!("execute({partition}) failed"), &e)
-    })?;
+    let mut stream = panics::execute(plan.as_ref(), partition)
+        .await
+        .map_err(|e| {
+            TaskFailure::from_execution_error(&format!("execute({partition}) failed"), &e)
+        })?;
     let schema = buffer.schema();
     let mut rows = 0;
     let mut spill: Option<SpillWriter> = None;
-    while let Some(batch) = stream.next().await {
+    while let Some(batch) = panics::next(&mut stream).await {
         let batch = batch
             .and_then(|b| exchange_batch(b, &schema))
             .map_err(|e| TaskFailure::from_error("stream error during execution", &e))?;
@@ -1998,6 +1999,7 @@ mod tests {
     use super::*;
     use arrow::array::{Array, Int32Array, RecordBatch};
     use arrow::datatypes::{DataType, Field, Schema};
+    use futures::StreamExt;
     use std::sync::Arc;
 
     fn schema() -> Arc<Schema> {
@@ -3641,6 +3643,82 @@ mod tests {
             "{}",
             report.message
         );
+    }
+
+    /// A table whose scan has a bug.
+    #[derive(Debug)]
+    struct Buggy;
+
+    #[async_trait::async_trait]
+    impl arneb_connectors::ConnectorFactory for Buggy {
+        fn name(&self) -> &str {
+            "buggy"
+        }
+
+        async fn create_data_source(
+            &self,
+            _: &TableReference,
+            _: &[arneb_common::types::ColumnInfo],
+            _: &HashMap<String, String>,
+        ) -> Result<Arc<dyn arneb_execution::DataSource>, arneb_common::error::ConnectorError>
+        {
+            Ok(Arc::new(Self))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl arneb_execution::DataSource for Buggy {
+        fn schema(&self) -> Vec<arneb_common::types::ColumnInfo> {
+            vec![arneb_common::types::ColumnInfo {
+                name: "id".into(),
+                data_type: arneb_common::types::DataType::Int32,
+                nullable: false,
+            }]
+        }
+
+        async fn scan(
+            &self,
+            _: &arneb_execution::ScanContext,
+            _: usize,
+        ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError> {
+            panic!("a bug in the scan")
+        }
+    }
+
+    /// A task that panics fails, and whoever reads its output gets the error
+    /// rather than an end of the rows.
+    #[tokio::test]
+    async fn a_panic_is_the_failure_of_the_output() {
+        use arneb_connectors::memory::{MemoryCatalog, MemorySchema, MemoryTable};
+        let mem_schema = Arc::new(MemorySchema::new());
+        let columns = arneb_execution::DataSource::schema(&Buggy);
+        mem_schema.register_table("t", Arc::new(MemoryTable::new(columns, vec![])));
+        let catalog = Arc::new(MemoryCatalog::new());
+        catalog.register_schema("default", mem_schema);
+        let cm = Arc::new(CatalogManager::new("memory", "default"));
+        cm.register_catalog("memory", catalog);
+        let registry = Arc::new(ConnectorRegistry::new());
+        registry.register("memory", Arc::new(Buggy));
+        let statement = arneb_sql_parser::parse("SELECT id FROM t").unwrap();
+        let plan = arneb_planner::QueryPlanner::new(&cm)
+            .plan_statement(&statement)
+            .await
+            .unwrap();
+        for (broadcast_consumers, output_readers) in [(0, 1), (2, 1), (0, 2)] {
+            let pool = Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
+            let state = FlightState::new();
+            let (cm, registry) = (Arc::clone(&cm), Arc::clone(&registry));
+            let tm = TaskManager::with_admission_gate(state, cm, registry, pool, None, None);
+            let mut task = descriptor(QueryId::new());
+            task.plan_json = serde_json::to_string(&plan).unwrap();
+            task.broadcast = broadcast_consumers > 0;
+            task.broadcast_consumers = broadcast_consumers;
+            task.output_readers = output_readers;
+            let failure = tm.execute_task(task).await.unwrap_err().to_string();
+            // Not "pumper panicked", which the output does not know of.
+            let expected = "query execution panicked: a bug in the scan";
+            assert!(failure.contains(expected), "{failure}");
+        }
     }
 
     #[test]

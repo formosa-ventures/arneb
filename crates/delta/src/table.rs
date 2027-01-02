@@ -229,11 +229,10 @@ impl FormatTable for DeltaTable {
         };
         let version = self.planned(table_id, version).await?;
         // Same partitions on every node (#157).
-        let splits_per_file = parquet_scan::splits_per_file(
-            version.files.len(),
+        Ok(Arc::new(DeltaDataSource::new(
+            version,
             parquet_scan::scan_parallelism(properties),
-        );
-        Ok(Arc::new(DeltaDataSource::new(version, splits_per_file)))
+        )))
     }
 }
 

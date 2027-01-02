@@ -179,6 +179,8 @@ pub struct DataFile {
     /// File format (`PARQUET`, `ORC`, `AVRO`; `PUFFIN` for a deletion
     /// vector), upper-cased.
     pub file_format: String,
+    /// Size in bytes, which the format requires a writer to give.
+    pub file_size_in_bytes: Option<u64>,
     /// Partition values, in the order of the partition spec's fields.
     pub partition: Vec<PartitionValue>,
     /// Statistics of a data file's columns, sorted by field ID.
@@ -436,6 +438,9 @@ pub fn read_manifest(bytes: &[u8]) -> Result<Vec<ManifestEntry>, ConnectorError>
                     content,
                     file_path,
                     file_format,
+                    file_size_in_bytes: field(df, "file_size_in_bytes")
+                        .and_then(as_i64)
+                        .and_then(|size| u64::try_from(size).ok()),
                     partition,
                     column_stats: if content == DataFileContent::Data {
                         column_stats(df)

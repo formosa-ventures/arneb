@@ -13,7 +13,7 @@ use arneb_common::error::ExecutionError;
 use arneb_common::memory_pool::{MemoryConsumer, MemoryReservation};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::ColumnInfo;
-use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
+use arneb_connectors::parquet_scan::{self, FileSplits, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{
     adapt_batch, literal_types_match, remap_filter, ColumnSource,
 };
@@ -30,7 +30,7 @@ pub struct DeltaDataSource {
     columns: Vec<ColumnInfo>,
     /// The deleted rows of each file, read when its first split is.
     deleted: Vec<OnceCell<DeletedRows>>,
-    splits_per_file: usize,
+    splits: FileSplits,
 }
 
 struct DeletedRows {
@@ -39,13 +39,14 @@ struct DeletedRows {
 }
 
 impl DeltaDataSource {
-    pub(crate) fn new(version: Version, splits_per_file: usize) -> Self {
+    pub(crate) fn new(version: Version, scan_parallelism: usize) -> Self {
+        let sizes: Vec<u64> = version.files.iter().map(|f| f.size).collect();
         let columns = &version.snapshot.columns;
         Self {
             columns: columns.iter().map(|c| c.info.clone()).collect(),
             deleted: version.files.iter().map(|_| OnceCell::new()).collect(),
             version,
-            splits_per_file,
+            splits: FileSplits::by_size(&sizes, scan_parallelism),
         }
     }
 
@@ -76,7 +77,7 @@ impl fmt::Debug for DeltaDataSource {
         f.debug_struct("DeltaDataSource")
             .field("version", &self.version.snapshot.version())
             .field("files", &self.version.files.len())
-            .field("splits_per_file", &self.splits_per_file)
+            .field("partitions", &self.splits.partition_count())
             .finish()
     }
 }
@@ -92,7 +93,7 @@ impl DataSource for DeltaDataSource {
     }
 
     fn partition_count(&self) -> usize {
-        (self.version.files.len() * self.splits_per_file).max(1)
+        self.splits.partition_count()
     }
 
     async fn scan(
@@ -119,12 +120,8 @@ impl DataSource for DeltaDataSource {
         if self.version.files.is_empty() {
             return Ok(stream_from_batches(output_schema, vec![]));
         }
-        let (file_idx, split_idx) = parquet_scan::split_index(
-            "DeltaDataSource",
-            partition,
-            self.version.files.len(),
-            self.splits_per_file,
-        )?;
+        let at = self.splits.locate("DeltaDataSource", partition)?;
+        let (file_idx, split_idx) = (at.file, at.split);
         let file = &self.version.files[file_idx];
         // The scan keeps the partition, empty, so every node numbers them alike.
         if prune::rule_out(file, &snapshot.columns, ctx) {
@@ -198,7 +195,7 @@ impl DataSource for DeltaDataSource {
             builder.metadata(),
             Some(&roots),
             split_idx,
-            self.splits_per_file,
+            at.splits,
         ) + arneb_connectors::parquet_pushdown::row_filter_set_bytes(&filters);
         let stream = parquet_scan::build_split_stream_without_rows(
             builder,
@@ -210,7 +207,7 @@ impl DataSource for DeltaDataSource {
             Some(&roots),
             ctx.batch_size,
             split_idx,
-            self.splits_per_file,
+            at.splits,
             deleted_rows,
         )?;
         let (schema, name) = (output_schema.clone(), file.name.clone());

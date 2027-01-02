@@ -43,7 +43,7 @@ pub(crate) struct DataFile {
     pub partition_values: HashMap<String, String>,
     deleted: DvInfo,
     /// Size of the file and rows in it that are not deleted, from the log.
-    size: u64,
+    pub(crate) size: u64,
     rows: Option<u64>,
     /// Statistics of its columns, JSON as the log has it.
     pub stats: Option<Box<str>>,

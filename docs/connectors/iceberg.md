@@ -460,6 +460,11 @@ distributed mode the coordinator reads none, and a worker only those of the
 files it scans. In a table with delete files, a scan reads all the manifests
 it needs at once.
 
+A table of 2 to 1,024 data files in at most 8 manifests is the exception: all its
+manifests are read, at the same time, when the scan is set up. They tell the
+sizes of the files, and a file with more than its share of the table is then read
+by several tasks.
+
 With `--profile`, a scan that skipped files logs an `arneb::profile` event with
 `op="IcebergScan"`, `files`, `skipped_files`, `manifests` and
 `skipped_manifests`. In distributed mode each worker logs what it skipped

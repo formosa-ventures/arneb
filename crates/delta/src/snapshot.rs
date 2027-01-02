@@ -77,9 +77,14 @@ impl FilteredRowVisitor for StatsVisitor {
     }
 }
 
-fn read_error(e: KernelError) -> ConnectorError {
-    match e {
-        KernelError::Unsupported(m) => ConnectorError::UnsupportedOperation(m),
+fn read_error(e: impl Into<delta_kernel::Error>) -> ConnectorError {
+    use delta_kernel::Error;
+    match e.into() {
+        Error::Kernel(KernelError::Unsupported(m)) => ConnectorError::UnsupportedOperation(m),
+        // SQLSTATE class 0A: a feature that is not supported.
+        Error::Delta(e) if e.sql_state().is_some_and(|s| s.starts_with("0A")) => {
+            ConnectorError::UnsupportedOperation(e.to_string())
+        }
         e => ConnectorError::ReadError(e.to_string()),
     }
 }

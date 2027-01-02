@@ -6,7 +6,7 @@ resolver = "2"
 [workspace.package]
 version = "0.3.11"
 edition = "2021"
-rust-version = "1.89.0"
+rust-version = "1.95.0"
 license = "Apache-2.0"
 
 [workspace.dependencies]
@@ -71,7 +71,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 
 # PostgreSQL wire protocol
-pgwire = "0.42"
+pgwire = { version = "0.44", features = ["pg-type-chrono"] }
 async-trait = "0.1"
 async-recursion = "1"
 futures = "0.3"
@@ -80,7 +80,7 @@ uuid = { version = "1", features = ["v4", "serde"] }
 
 # PostgreSQL client + pool for the postgresql connector (crates/postgresql)
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
-deadpool-postgres = { version = "0.14", default-features = false, features = ["rt_tokio_1"] }
+deadpool-postgres = { version = "0.15", default-features = false, features = ["rt_tokio_1"] }
 
 # MySQL client + pool for the mysql connector (crates/mysql). TLS through
 # rustls and the pure-Rust zlib, so it links no system library.

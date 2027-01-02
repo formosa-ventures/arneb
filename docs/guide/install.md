@@ -164,7 +164,7 @@ Next: [SQL from the command line](./sql-cli.md), [MCP Server](./mcp.md), or
 
 ## From source
 
-With Rust 1.89.0 or later ([rustup](https://rustup.rs/)):
+With Rust 1.95.0 or later ([rustup](https://rustup.rs/)):
 
 ```bash
 git clone https://github.com/formosa-ventures/arneb.git

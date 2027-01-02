@@ -19,7 +19,7 @@ With an installed binary, run `arneb …` where this page says
 
 ## Prerequisites
 
-- **Rust toolchain** — version 1.89.0 or later ([install](https://rustup.rs/)), to build from source
+- **Rust toolchain** — version 1.95.0 or later ([install](https://rustup.rs/)), to build from source
 - **PostgreSQL client** — `psql` or any PostgreSQL-compatible client
 - **Sample data** (optional) — a Parquet or CSV file to query
 

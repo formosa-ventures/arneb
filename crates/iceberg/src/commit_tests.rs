@@ -389,6 +389,7 @@ impl Env {
             table: "t",
             query_id,
             files: &files,
+            scanned: None,
         };
         match creates {
             true => append.create(base).await,
@@ -423,7 +424,10 @@ impl Env {
         set
     }
 
-    async fn list(&self, snapshot: &Value) -> Vec<crate::manifest_writer::ManifestListEntry> {
+    pub(crate) async fn list(
+        &self,
+        snapshot: &Value,
+    ) -> Vec<crate::manifest_writer::ManifestListEntry> {
         let uri = snapshot["manifest-list"].as_str().unwrap();
         let path = uri.strip_prefix("s3://lake/").unwrap().into();
         let bytes = self.store.get(&path).await.unwrap().bytes().await.unwrap();

@@ -14,10 +14,12 @@ use arneb_sql_parser::ast;
 use crate::analyzer::{plan_expr_type, Analyzer, AnalyzerContext};
 use crate::depth::{check_copied_nodes, check_levels, PlanSize};
 use crate::plan::{
-    null_extend, JoinCondition, LogicalPlan, PlanExpr, SortExpr, SrfKind, WindowFunctionDef,
+    null_extend, JoinCondition, LogicalPlan, PlanExpr, PlannedWrite, RowChange, SortExpr, SrfKind,
+    WindowFunctionDef,
 };
 
 mod recursion;
+mod row_changes;
 mod select_clauses;
 mod select_subquery;
 mod unnest;
@@ -88,6 +90,8 @@ pub struct QueryPlanner<'a> {
     /// Statistics of the past versions of tables planned so far. See
     /// [`versions`].
     version_stats: Arc<std::sync::Mutex<versions::VersionStats>>,
+    /// See [`row_changes`].
+    changed_table: std::sync::Mutex<Option<row_changes::ChangedTable>>,
     /// See [`Self::with_constant_evaluator`].
     evaluate_constant: Option<ConstantEvaluator>,
     /// The views being planned. See [`views`].
@@ -553,6 +557,7 @@ impl<'a> QueryPlanner<'a> {
             literal_params: std::sync::Mutex::new(std::collections::HashMap::new()),
             file_stats: Default::default(),
             version_stats: Default::default(),
+            changed_table: Default::default(),
             evaluate_constant: None,
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
@@ -906,13 +911,19 @@ impl<'a> QueryPlanner<'a> {
                 };
                 Ok(LogicalPlan::InsertInto {
                     table: table.clone(),
-                    planned,
+                    planned: PlannedWrite {
+                        change: RowChange::Insert,
+                        properties: planned,
+                    },
                     source: Box::new(source_plan),
                 })
             }
             ast::Statement::DeleteFrom {
                 table, predicate, ..
             } => {
+                if let Some(plan) = self.plan_row_deletes(table, predicate.as_deref()).await? {
+                    return Ok(plan);
+                }
                 let pred_str = predicate.as_ref().map(|p| format!("{p}"));
                 let keep = match predicate {
                     None => None,
@@ -2842,6 +2853,9 @@ impl<'a> QueryPlanner<'a> {
                         CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
                         _ => PlanError::TableNotFound(name.to_string()),
                     };
+                if matches!(version.as_deref(), Some(ast::TableVersion::WithRowIds)) {
+                    return self.plan_changed_table(name, alias.as_deref());
+                }
                 let name = &self
                     .catalog
                     .fold_reference_case(name)

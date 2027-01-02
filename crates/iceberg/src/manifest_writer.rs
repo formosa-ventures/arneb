@@ -1,8 +1,8 @@
 //! Iceberg v2 manifest and manifest list (Avro) encoding.
 //!
-//! An append adds one manifest that names its data files, and a manifest
-//! list that names that manifest and every manifest of the snapshot before
-//! it. The manifest leaves its files' sequence number to be inherited, so it
+//! A write adds one manifest that names its data files, one for the delete
+//! files of each partition spec, and a manifest list that names those and every manifest of the snapshot before
+//! it. A manifest leaves its files' sequence number to be inherited, so it
 //! stays valid when the commit is retried on another base; only the list is
 //! written again.
 //!
@@ -15,6 +15,7 @@ use apache_avro::types::Value;
 use apache_avro::writer::datum::GenericDatumWriter;
 use apache_avro::{Codec, DeflateSettings, Schema, Writer};
 use arneb_common::error::ConnectorError;
+use arneb_connectors::WrittenFile;
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::{
@@ -94,6 +95,8 @@ pub struct ManifestListInfo {
 /// What all files of a new manifest have in common.
 #[derive(Debug, Clone, Copy)]
 pub struct ManifestInfo<'a> {
+    /// Whether they are data or delete files.
+    pub content: ManifestContent,
     /// The snapshot that adds the files.
     pub snapshot_id: i64,
     /// The table schema the files were written with, as the table metadata
@@ -112,7 +115,7 @@ impl ManifestInfo<'_> {
     }
 }
 
-/// A data file an append adds.
+/// A data or delete file that a write adds.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct NewDataFile {
     /// Full URI.
@@ -132,6 +135,31 @@ pub struct NewDataFile {
     /// spec.
     #[serde(default)]
     pub partition: Vec<PartitionValue>,
+    /// For a position delete file: what it deletes from.
+    #[serde(default)]
+    pub deletes: Option<DeletesFrom>,
+}
+
+/// The one data file whose rows a position delete file deletes. Both have the
+/// same partition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeletesFrom {
+    /// Its URI.
+    pub data_file: String,
+    /// The partition spec it was written with.
+    pub spec_id: i32,
+}
+
+impl NewDataFile {
+    /// The file as its writer reports it.
+    pub(crate) fn to_written(&self) -> Result<WrittenFile, ConnectorError> {
+        Ok(WrittenFile {
+            rows: self.record_count as u64,
+            bytes: self.file_size_in_bytes as u64,
+            state: serde_json::to_value(self)
+                .map_err(|e| failed(&format!("file '{}'", self.file_path), e))?,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -275,13 +303,13 @@ fn map_field(name: &str, id: i32, key_id: i32, value_id: i32, value: &str) -> se
 
 /// `manifest_entry` of format v2, `partition` being the type of a file's
 /// partition values.
-fn manifest_schema(partition: serde_json::Value) -> serde_json::Value {
+fn manifest_schema(partition: serde_json::Value, content: ManifestContent) -> serde_json::Value {
     let optional = |name: &str, id: i32, of: &str| {
         serde_json::json!({
             "name": name, "type": ["null", of], "default": null, "field-id": id
         })
     };
-    serde_json::json!({
+    let mut schema = serde_json::json!({
         "type": "record", "name": "manifest_entry", "fields": [
             {"name": "status", "type": "int", "field-id": 0},
             optional("snapshot_id", 1, "long"),
@@ -306,7 +334,14 @@ fn manifest_schema(partition: serde_json::Value) -> serde_json::Value {
                     }]}
                 ]}}
         ]
-    })
+    });
+    if content == ManifestContent::Deletes {
+        let fields = &mut schema["fields"][4]["type"]["fields"];
+        if let Some(fields) = fields.as_array_mut() {
+            fields.push(optional("referenced_data_file", 143, "string"));
+        }
+    }
+    schema
 }
 
 // ---------------------------------------------------------------------------
@@ -317,8 +352,9 @@ fn failed(what: &str, e: impl std::fmt::Display) -> ConnectorError {
     ConnectorError::WriteError(format!("cannot write Iceberg {what}: {e}"))
 }
 
-fn record<const N: usize>(fields: [(&str, Value); N]) -> Value {
-    Value::Record(fields.map(|(name, v)| (name.to_owned(), v)).into())
+fn record<'a>(fields: impl IntoIterator<Item = (&'a str, Value)>) -> Value {
+    let fields = fields.into_iter();
+    Value::Record(fields.map(|(name, v)| (name.to_owned(), v)).collect())
 }
 
 /// The value of an optional field: a union of null and the type.
@@ -395,7 +431,7 @@ fn avro_file(
     writer.into_inner().map_err(failed)
 }
 
-/// Encodes the manifest of an append: every file is `ADDED` by
+/// Encodes the manifest of a write: every file is `ADDED` by
 /// `info.snapshot_id` and inherits its sequence number.
 pub fn write_manifest(
     info: &ManifestInfo<'_>,
@@ -409,13 +445,17 @@ pub fn write_manifest(
             .ok_or_else(|| failed(WHAT, format!("the table metadata has no {key}")))
     };
     let partitioning = info.partitioning()?;
+    let (content, file_content) = match info.content {
+        ManifestContent::Data => ("data", 0),
+        ManifestContent::Deletes => ("deletes", 1),
+    };
     let metadata = [
         ("schema", info.schema.to_string()),
         ("schema-id", id(info.schema, "schema-id")?),
         ("partition-spec", info.partition_spec["fields"].to_string()),
         ("partition-spec-id", id(info.partition_spec, "spec-id")?),
         ("format-version", "2".to_owned()),
-        ("content", "data".to_owned()),
+        ("content", content.to_owned()),
     ];
     let partitions = files
         .iter()
@@ -437,40 +477,42 @@ pub fn write_manifest(
                 .filter_map(|s| Some((s.field_id, Value::Bytes(of(s)?.to_vec())))))
         };
         let splits: Vec<Value> = file.split_offsets.iter().map(|o| Value::Long(*o)).collect();
+        let mut data_file = vec![
+            ("content", Value::Int(file_content)),
+            ("file_path", Value::String(file.file_path.clone())),
+            ("file_format", Value::String("PARQUET".to_owned())),
+            ("partition", partition),
+            ("record_count", Value::Long(file.record_count)),
+            ("file_size_in_bytes", Value::Long(file.file_size_in_bytes)),
+            (
+                "column_sizes",
+                map(file.column_sizes.iter().map(|(k, v)| (*k, Value::Long(*v)))),
+            ),
+            ("value_counts", counts(|s| s.values)),
+            ("null_value_counts", counts(|s| s.nulls)),
+            ("nan_value_counts", counts(|s| s.nans)),
+            ("lower_bounds", bounds(|s| s.lower.as_deref())),
+            ("upper_bounds", bounds(|s| s.upper.as_deref())),
+            (
+                "split_offsets",
+                optional((!splits.is_empty()).then_some(Value::Array(splits))),
+            ),
+        ];
+        if info.content == ManifestContent::Deletes {
+            let of = file.deletes.as_ref().map(|d| d.data_file.clone());
+            data_file.push(("referenced_data_file", optional(of.map(Value::String))));
+        }
         record([
             ("status", Value::Int(1)),
             ("snapshot_id", optional(Some(Value::Long(info.snapshot_id)))),
             ("sequence_number", optional(None)),
             ("file_sequence_number", optional(None)),
-            (
-                "data_file",
-                record([
-                    ("content", Value::Int(0)),
-                    ("file_path", Value::String(file.file_path.clone())),
-                    ("file_format", Value::String("PARQUET".to_owned())),
-                    ("partition", partition),
-                    ("record_count", Value::Long(file.record_count)),
-                    ("file_size_in_bytes", Value::Long(file.file_size_in_bytes)),
-                    (
-                        "column_sizes",
-                        map(file.column_sizes.iter().map(|(k, v)| (*k, Value::Long(*v)))),
-                    ),
-                    ("value_counts", counts(|s| s.values)),
-                    ("null_value_counts", counts(|s| s.nulls)),
-                    ("nan_value_counts", counts(|s| s.nans)),
-                    ("lower_bounds", bounds(|s| s.lower.as_deref())),
-                    ("upper_bounds", bounds(|s| s.upper.as_deref())),
-                    (
-                        "split_offsets",
-                        optional((!splits.is_empty()).then_some(Value::Array(splits))),
-                    ),
-                ]),
-            ),
+            ("data_file", record(data_file)),
         ])
     });
     avro_file(
         WHAT,
-        manifest_schema(partitioning.avro_type()),
+        manifest_schema(partitioning.avro_type(), info.content),
         &metadata,
         rows,
     )
@@ -556,7 +598,7 @@ impl ManifestListEntry {
             manifest_path,
             manifest_length: length as i64,
             partition_spec_id,
-            content: ManifestContent::Data,
+            content: info.content,
             sequence_number: list.sequence_number,
             min_sequence_number: list.sequence_number,
             added_snapshot_id: list.snapshot_id,
@@ -608,6 +650,7 @@ mod tests {
     /// The entry of a new manifest of an unpartitioned table.
     fn entry(path: &str, length: usize, files: &[NewDataFile]) -> ManifestListEntry {
         let info = ManifestInfo {
+            content: ManifestContent::Data,
             snapshot_id: 77,
             schema: &json!({"schema-id": 0, "fields": []}),
             partition_spec: &json!({"spec-id": 3, "fields": []}),
@@ -641,6 +684,7 @@ mod tests {
                 ],
                 split_offsets: vec![4, 700],
                 partition: Vec::new(),
+                deletes: None,
             },
             NewDataFile {
                 file_path: "s3://b/t/data/q/1.parquet".into(),
@@ -778,6 +822,7 @@ mod tests {
             {"id": 2, "name": "x", "required": false, "type": "double"},
         ]});
         let info = ManifestInfo {
+            content: ManifestContent::Data,
             snapshot_id: 77,
             schema: &table_schema,
             partition_spec: &json!({"spec-id": 3, "fields": []}),
@@ -846,6 +891,7 @@ mod tests {
         assert_eq!(written(&list), (500..=519).collect::<Vec<i64>>());
 
         let info = ManifestInfo {
+            content: ManifestContent::Data,
             snapshot_id: 1,
             schema: &json!({"schema-id": 0, "fields": []}),
             partition_spec: &json!({"spec-id": 0, "fields": []}),
@@ -896,6 +942,7 @@ mod tests {
             .collect();
         spec.push(json!({"source-id": 99, "field-id": 1050, "name": "gone", "transform": "void"}));
         let info = ManifestInfo {
+            content: ManifestContent::Data,
             snapshot_id: 77,
             schema: &json!({"type": "struct", "schema-id": 0, "fields": columns}),
             partition_spec: &json!({"spec-id": 4, "fields": spec}),

@@ -12,6 +12,7 @@ on:
       - "crates/iceberg/**"
       - "crates/engine/src/remote_write.rs"
       - "crates/engine/src/write_table.rs"
+      - "crates/planner/src/planner/row_changes.rs"
       - "crates/planner/src/write_stages.rs"
       - "crates/server/src/coordinator.rs"
       - "crates/hive/src/writes.rs"

@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 use crate::commit_tests::{connect, Env, Fault};
 use crate::rest_catalog::IcebergConnectorFactory;
 
-async fn provider(env: &Env) -> Arc<dyn TableWriteProvider> {
+pub(crate) async fn provider(env: &Env) -> Arc<dyn TableWriteProvider> {
     let storage = Arc::new(StorageRegistry::new());
     storage.register_store("s3://lake", env.store.clone());
     let factory = IcebergConnectorFactory::new(storage);
@@ -26,7 +26,7 @@ async fn provider(env: &Env) -> Arc<dyn TableWriteProvider> {
     factory.write_provider().unwrap()
 }
 
-async fn begin(
+pub(crate) async fn begin(
     provider: &Arc<dyn TableWriteProvider>,
     planned: &[(&str, &str)],
 ) -> Result<WriteHandle, ConnectorError> {
@@ -44,12 +44,12 @@ async fn begin(
         .await
 }
 
-fn batch() -> RecordBatch {
+pub(crate) fn batch() -> RecordBatch {
     let n: ArrayRef = Arc::new(Int64Array::from(vec![1, 2, 3]));
     RecordBatch::try_from_iter([("n", n)]).unwrap()
 }
 
-fn pool() -> Arc<dyn MemoryPool> {
+pub(crate) fn pool() -> Arc<dyn MemoryPool> {
     Arc::new(UnboundedMemoryPool::default())
 }
 

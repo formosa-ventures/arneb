@@ -23,7 +23,7 @@ pub use access::{
     TablePrivilege,
 };
 
-pub use version::{TableVersion, TABLE_VERSION_PROPERTY};
+pub use version::{TableVersion, ROW_IDS_PROPERTY, TABLE_VERSION_PROPERTY};
 pub use view::ViewDefinition;
 
 use arneb_common::error::CatalogError;
@@ -225,6 +225,15 @@ pub trait TableProvider: fmt::Debug + Send + Sync {
         _version: &TableVersion,
     ) -> Result<Option<Arc<dyn TableProvider>>, CatalogError> {
         Ok(None)
+    }
+
+    /// This table with columns after its own that say where each row is
+    /// stored, for a statement that changes rows: it hands them to the
+    /// connector's write provider. The properties have
+    /// [`ROW_IDS_PROPERTY`]. `None`, the default, when the table's rows
+    /// cannot be told apart that way.
+    fn with_row_ids(&self) -> Option<Arc<dyn TableProvider>> {
+        None
     }
 
     /// The query this name stands for, when it is a view: the planner plans

@@ -52,6 +52,11 @@ impl FileContents {
         }
     }
 
+    /// The file's partition values.
+    pub(crate) fn partition(&self) -> &[PartitionValue] {
+        &self.partition
+    }
+
     /// Whether no row of the file passes the filters and dynamic filter
     /// domains of `ctx`. `columns` are the field ID and type of the table's
     /// columns, `spec` the partition spec the file was written with.

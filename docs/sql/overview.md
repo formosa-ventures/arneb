@@ -19,9 +19,9 @@ Arneb supports a broad subset of ANSI SQL. This section documents all supported 
 
 `CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` write the
 `memory` catalog: in-memory tables that live until the server stops.
-All of them but `DELETE` also write an Iceberg REST catalog with
+All of them also write an Iceberg REST catalog with
 [`writes_enabled`](/connectors/iceberg#writing), and a Hive catalog with it takes
-`INSERT` into Iceberg tables. Other catalogs (PostgreSQL, files) are read-only, and writing them is an error naming the
+`INSERT` into and `DELETE` from Iceberg tables. Other catalogs (PostgreSQL, files) are read-only, and writing them is an error naming the
 catalog.
 
 ```sql
@@ -66,9 +66,10 @@ CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.defa
   SQLAlchemy), but do nothing: a write is kept as soon as its statement
   succeeds, and `ROLLBACK` does not undo it. A failed `INSERT` writes
   nothing.
-- A `DELETE` with a condition reads the rows to keep, empties the table and
-  writes them back. A row another session inserts in between is lost,
-  without an error, so don't run it alongside other writers to the table.
+- In the `memory` catalog, a `DELETE` with a condition reads the rows to keep,
+  empties the table and writes them back. A row another session inserts in between is lost,
+  without an error, so don't run it alongside other writers to the table. In Iceberg tables it
+  [does not touch other rows](/connectors/iceberg#deleting-rows).
 
 ### Views
 

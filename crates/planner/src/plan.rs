@@ -1172,15 +1172,16 @@ pub enum LogicalPlan {
         name: TableReference,
         source: Box<LogicalPlan>,
     },
-    /// INSERT INTO with a source plan.
+    /// INSERT INTO with a source plan, or another statement that gives the
+    /// rows of a source to a table: see [`RowChange`].
     InsertInto {
         table: TableReference,
-        /// With a column list: the target's properties when the list was
-        /// resolved, so that a write can tell whether the table has changed.
-        planned: std::collections::HashMap<String, String>,
+        planned: PlannedWrite,
         source: Box<LogicalPlan>,
     },
-    /// DELETE FROM with optional predicate.
+    /// DELETE FROM with optional predicate, on a table that is written as a
+    /// whole. One whose rows can be addressed gets an
+    /// [`InsertInto`](Self::InsertInto) with [`RowChange::Delete`].
     DeleteFrom {
         table: TableReference,
         /// The WHERE predicate as written, for display.
@@ -2044,15 +2045,42 @@ impl PlanExpr {
     }
 }
 
+/// What a write does with the rows of its source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum RowChange {
+    /// They are added to the table.
+    #[default]
+    Insert,
+    /// They have the columns that [`TableProvider::with_row_ids`] adds, and
+    /// say which of the table's rows to delete.
+    ///
+    /// [`TableProvider::with_row_ids`]: arneb_catalog::TableProvider::with_row_ids
+    Delete,
+}
+
+/// A write as planned.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+pub struct PlannedWrite {
+    /// What it does.
+    pub change: RowChange,
+    /// The target's properties when the statement was planned, so that a write
+    /// can tell whether the table has changed. Empty for an `INSERT` without a
+    /// column list.
+    pub properties: std::collections::HashMap<String, String>,
+}
+
 /// What a scan reads: the table's name, with the version when the query asks
 /// for a past one. Data sources are registered under it, since one query can
-/// read several versions of a table.
+/// read several versions of a table, or read one that it changes.
 pub fn scan_name(
     table: &TableReference,
     properties: &std::collections::HashMap<String, String>,
 ) -> String {
     match properties.get(arneb_catalog::TABLE_VERSION_PROPERTY) {
         Some(version) => format!("{table} {version}"),
+        None if properties.contains_key(arneb_catalog::ROW_IDS_PROPERTY) => {
+            format!("{table} with row IDs")
+        }
         None => table.to_string(),
     }
 }
@@ -2274,8 +2302,16 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
             writeln!(f, "{pad}CreateTableAsSelect: {name}")?;
             fmt_plan(source, f, indent + 1)
         }
-        LogicalPlan::InsertInto { table, source, .. } => {
-            writeln!(f, "{pad}InsertInto: {table}")?;
+        LogicalPlan::InsertInto {
+            table,
+            planned,
+            source,
+        } => {
+            let what = match planned.change {
+                RowChange::Insert => "InsertInto",
+                RowChange::Delete => "DeleteFrom",
+            };
+            writeln!(f, "{pad}{what}: {table}")?;
             fmt_plan(source, f, indent + 1)
         }
         LogicalPlan::DeleteFrom { table, .. } => writeln!(f, "{pad}DeleteFrom: {table}"),

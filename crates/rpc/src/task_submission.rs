@@ -1,7 +1,7 @@
 //! Client-side Flight `do_action` helpers.
 //!
-//! Each helper opens a channel, sends one `Action`, and drains the
-//! single ack frame the server returns. The wire formats are owned by
+//! Query actions share [`crate::QueryChannels`]. Liveness probes and calls
+//! with explicit security open their own connections. The wire formats are owned by
 //! [`crate::task_descriptor`] and [`crate::dynamic_filter`].
 
 use arrow_flight::Action;
@@ -24,7 +24,7 @@ pub(crate) async fn connect(
         .max_encoding_message_size(crate::MAX_FLIGHT_MESSAGE_BYTES))
 }
 
-pub(crate) async fn drain_ack(
+async fn drain_ack(
     mut stream: tonic::Streaming<arrow_flight::Result>,
     label: &str,
 ) -> Result<(), String> {
@@ -37,7 +37,9 @@ pub(crate) async fn drain_ack(
 
 /// Submit a task to a remote worker via Flight RPC.
 pub async fn submit_task(worker_address: &str, descriptor: &TaskDescriptor) -> Result<(), String> {
-    submit_task_with(worker_address, descriptor, cluster_security()).await
+    crate::query_channels()
+        .action(worker_address, "submit_task", descriptor.encode())
+        .await
 }
 
 /// [`submit_task`] with explicit cluster security instead of the installed one.
@@ -60,25 +62,13 @@ pub async fn submit_task_with(
 }
 
 /// Worker → coord: report one partition's partial dynamic filter Domain.
-///
-/// A1.3 (2026-05-27): defined but currently has no producer call site.
-/// A1.5 wires `HashJoinExec` / `SemiJoinExec` build phases to invoke it
-/// once a partition's `JoinDomainBuilder` finalises.
 pub async fn report_dynamic_filters(
     coord_address: &str,
     request: &ReportDynamicFilterRequest,
 ) -> Result<(), String> {
-    let mut client = connect(coord_address, cluster_security()).await?;
-    let action = Action {
-        r#type: "report_dynamic_filters".to_string(),
-        body: request.encode().into(),
-    };
-    let stream = client
-        .do_action(action)
+    crate::query_channels()
+        .action(coord_address, "report_dynamic_filters", request.encode())
         .await
-        .map_err(|e| format!("report_dynamic_filters RPC failed: {e}"))?
-        .into_inner();
-    drain_ack(stream, "report_dynamic_filters").await
 }
 
 /// Worker → coord: a task failed. Best effort: the coordinator also
@@ -87,39 +77,19 @@ pub async fn report_task_failure(
     coord_address: &str,
     report: &crate::task_error::TaskFailureReport,
 ) -> Result<(), String> {
-    let mut client = connect(coord_address, cluster_security()).await?;
-    let action = Action {
-        r#type: "report_task_failure".to_string(),
-        body: report.encode().into(),
-    };
-    let stream = client
-        .do_action(action)
+    crate::query_channels()
+        .action(coord_address, "report_task_failure", report.encode())
         .await
-        .map_err(|e| format!("report_task_failure RPC failed: {e}"))?
-        .into_inner();
-    drain_ack(stream, "report_task_failure").await
 }
 
 /// Coord → worker: notify a worker task that a dynamic filter resolved.
-///
-/// A1.3 (2026-05-27): defined but currently has no producer call site.
-/// A1.5's `QueryCoordinator` glue will invoke it from a
-/// `DynamicFilterService` subscription handler once the service fires.
 pub async fn notify_dynamic_filter(
     worker_address: &str,
     request: &NotifyDynamicFilterRequest,
 ) -> Result<(), String> {
-    let mut client = connect(worker_address, cluster_security()).await?;
-    let action = Action {
-        r#type: "notify_dynamic_filter".to_string(),
-        body: request.encode().into(),
-    };
-    let stream = client
-        .do_action(action)
+    crate::query_channels()
+        .action(worker_address, "notify_dynamic_filter", request.encode())
         .await
-        .map_err(|e| format!("notify_dynamic_filter RPC failed: {e}"))?
-        .into_inner();
-    drain_ack(stream, "notify_dynamic_filter").await
 }
 
 /// Coord → worker: cancel every task of `query_id` on that worker

@@ -1,11 +1,9 @@
-//! Reused Flight channels for the coordinator's `cancel_query` and
-//! `release_query` actions (#181).
+//! Shared Flight channels for task submission, failure reports, dynamic
+//! filters and query cancellation and release.
 //!
-//! Every distributed query ends with one of these actions on each worker
-//! it ran on. Opening a new connection per call costs a TCP connect, and a
-//! TLS handshake with `[cluster.tls]`, on every query's teardown. A
-//! [`QueryChannels`] keeps one lazily connected channel per worker address
-//! instead; tonic multiplexes concurrent calls over it.
+//! [`QueryChannels`] keeps one lazily connected channel per node address.
+//! tonic multiplexes concurrent actions over it. Exchange streams have
+//! separate connections so a slow reader cannot block these actions.
 //!
 //! A channel is built from the same [`FlightPeer`] as every other
 //! outbound call, so TLS (including the `http://` → `https://` upgrade),
@@ -18,7 +16,7 @@
 //!   scratch (a worker restarted on the same address is reached again);
 //!   a call that fails at the transport level on a cached channel is
 //!   retried once on a fresh one, so a connection that died unnoticed
-//!   does not lose that call (both actions are idempotent);
+//!   does not lose that call. The receiver must tolerate a duplicate;
 //! - [`QueryChannels::retain`] drops the channels of addresses the caller
 //!   no longer knows (the coordinator keeps its live workers' addresses,
 //!   so a worker that left or moved does not keep a channel).
@@ -29,17 +27,15 @@ use std::sync::{Mutex, OnceLock};
 use arrow_flight::Action;
 
 use crate::security::{cluster_security, ClusterSecurity, FlightClient, FlightPeer};
-use crate::task_submission::drain_ack;
 
-/// One worker's cached channel. `id` tells a stale entry from its
+/// One node's cached channel. `id` tells a stale entry from its
 /// replacement, so a late failure does not evict a fresh channel.
 struct Entry {
     id: u64,
     client: FlightClient,
 }
 
-/// One reusable Flight channel per worker address for `cancel_query` and
-/// `release_query`. See the module docs.
+/// One reusable Flight channel per node address for query actions.
 pub struct QueryChannels {
     security: ClusterSecurity,
     inner: Mutex<Inner>,
@@ -66,7 +62,8 @@ impl QueryChannels {
         address: &str,
         query_id: arneb_common::QueryId,
     ) -> Result<(), String> {
-        self.query_action(address, "cancel_query", query_id).await
+        self.action(address, "cancel_query", query_id.0.to_string().into_bytes())
+            .await
     }
 
     /// Release `query_id`'s tasks and buffers on the worker at `address`.
@@ -75,7 +72,12 @@ impl QueryChannels {
         address: &str,
         query_id: arneb_common::QueryId,
     ) -> Result<(), String> {
-        self.query_action(address, "release_query", query_id).await
+        self.action(
+            address,
+            "release_query",
+            query_id.0.to_string().into_bytes(),
+        )
+        .await
     }
 
     /// Keep only the channels whose address `keep` accepts.
@@ -93,57 +95,39 @@ impl QueryChannels {
         self.len() == 0
     }
 
-    async fn query_action(
+    pub(crate) async fn action(
         &self,
         address: &str,
         kind: &str,
-        query_id: arneb_common::QueryId,
+        body: Vec<u8>,
     ) -> Result<(), String> {
-        let (id, client, reused) = self.channel(address)?;
-        match Self::call(client, kind, query_id).await {
-            Ok(()) => Ok(()),
-            Err(failure) => {
-                self.evict(address, id);
-                // A reused channel may sit on a connection that died
-                // unnoticed (a worker restarted on the same address before
-                // keep-alive caught it). Both actions are idempotent, so
-                // one retry on a fresh channel keeps the call from being
-                // lost. A refusal, such as a wrong secret, is not retried.
-                if !(reused && failure.transport) {
-                    return Err(failure.message);
-                }
-                let (id, client, _) = self.channel(address)?;
-                Self::call(client, kind, query_id).await.map_err(|retry| {
-                    self.evict(address, id);
-                    retry.message
-                })
+        let action = Action::new(kind, body);
+        let mut retried = false;
+        loop {
+            let (id, client, reused) = self.channel(address)?;
+            let Err(status) = Self::call(client, action.clone()).await else {
+                return Ok(());
+            };
+            self.evict(address, id);
+            if !is_transport_failure(&status) {
+                return Err(format!("{kind} RPC failed: {status}"));
             }
+            // The node may have restarted before keep-alive noticed.
+            if reused && !retried {
+                retried = true;
+                continue;
+            }
+            // The coordinator uses this text to identify a lost worker.
+            return Err(format!(
+                "{kind} RPC failed: transport error to {address}: {status}"
+            ));
         }
     }
 
-    async fn call(
-        mut client: FlightClient,
-        kind: &str,
-        query_id: arneb_common::QueryId,
-    ) -> Result<(), CallFailure> {
-        let action = Action {
-            r#type: kind.to_string(),
-            body: query_id.0.to_string().into_bytes().into(),
-        };
-        let stream = client
-            .do_action(action)
-            .await
-            .map_err(|status| CallFailure {
-                transport: is_transport_failure(&status),
-                message: format!("{kind} RPC failed: {status}"),
-            })?
-            .into_inner();
-        drain_ack(stream, kind)
-            .await
-            .map_err(|message| CallFailure {
-                transport: false,
-                message,
-            })
+    async fn call(mut client: FlightClient, action: Action) -> Result<(), tonic::Status> {
+        let mut stream = client.do_action(action).await?.into_inner();
+        stream.message().await?;
+        Ok(())
     }
 
     /// The cached channel to `address`, or a new lazily connected one.
@@ -182,22 +166,17 @@ impl QueryChannels {
     }
 }
 
-/// A failed call, and whether it failed below gRPC (the connection, not
-/// the worker's answer).
-struct CallFailure {
-    transport: bool,
-    message: String,
-}
-
-/// Whether `status` reports a lost connection rather than an answer from
-/// the worker: `Unavailable`, or a status carrying a transport or I/O error.
+/// A server can also return Unavailable. Only local errors have a source.
 fn is_transport_failure(status: &tonic::Status) -> bool {
-    if status.code() == tonic::Code::Unavailable {
+    let mut source = std::error::Error::source(status);
+    if status.code() == tonic::Code::Unavailable && source.is_some() {
         return true;
     }
-    let mut source = std::error::Error::source(status);
     while let Some(error) = source {
-        if error.is::<tonic::transport::Error>() || error.is::<std::io::Error>() {
+        if error.is::<tonic::transport::Error>()
+            || error.is::<std::io::Error>()
+            || error.is::<h2::Error>()
+        {
             return true;
         }
         source = error.source();
@@ -205,8 +184,7 @@ fn is_transport_failure(status: &tonic::Status) -> bool {
     false
 }
 
-/// The process-wide channels used by [`crate::cancel_query`] and
-/// [`crate::release_query`], built on first use with the installed
+/// The process-wide query channels, built on first use with the installed
 /// [`cluster_security`] (installed at startup, before any RPC).
 pub fn query_channels() -> &'static QueryChannels {
     static CHANNELS: OnceLock<QueryChannels> = OnceLock::new();

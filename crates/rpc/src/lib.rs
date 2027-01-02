@@ -3,10 +3,10 @@
 //! Provides the communication infrastructure for distributed query execution:
 //! - [`OutputBuffer`]: Bounded, partition-aware buffer for task output
 //! - [`SharedOutputBuffer`]: Task output kept for the stages that read it
-//! - [`ExchangeClient`]: Async client for fetching data from remote workers
+//! - [`ExchangeClient`] + [`ExchangePool`]: Remote reads with one connection per active stream
 //! - [`FlightState`] + [`start_flight_server`]: Arrow Flight server for streaming RecordBatches
 //! - [`HeartbeatMessage`] + [`send_heartbeat`]: Worker → coordinator heartbeat
-//! - [`QueryChannels`]: reused coordinator → worker channels for cancel/release
+//! - [`QueryChannels`]: Shared channels for tasks, dynamic filters and query cleanup
 //! - [`CatalogSet`] + [`push_catalogs`] / [`fetch_catalogs`]: catalog sync
 
 mod catalog_sync;
@@ -36,7 +36,7 @@ pub use catalog_sync::{
     FETCH_CATALOGS_TIMEOUT,
 };
 pub use dynamic_filter::{NotifyDynamicFilterRequest, ReportDynamicFilterRequest};
-pub use exchange_client::ExchangeClient;
+pub use exchange_client::{ExchangeClient, ExchangePool};
 pub use flight_service::{
     serve_flight, start_flight_server, BufferKind, CancelQueryCallback, DfNotifyCallback,
     DfReportCallback, FlightState, HeartbeatCallback, ReleaseQueryCallback, TaskCallback,

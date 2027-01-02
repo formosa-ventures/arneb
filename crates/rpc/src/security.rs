@@ -5,7 +5,7 @@
 //! [`install_cluster_security`]; every outbound Flight connection
 //! ([`crate::submit_task`], [`crate::send_heartbeat`],
 //! [`crate::ExchangeClient`], the dynamic-filter RPCs) goes through
-//! [`connect`], which adds `authorization: Bearer <secret>` and, with TLS,
+//! [`FlightPeer`], which adds `authorization: Bearer <secret>` and, with TLS,
 //! switches `http://` peer addresses to `https://` and verifies the peer
 //! against the cluster CA. [`crate::start_flight_server`] checks the secret
 //! in an interceptor that runs before any handler, so heartbeat
@@ -218,7 +218,7 @@ pub fn flight_io_threads() -> usize {
 /// of its own the connection answers its keep-alive however busy the
 /// execution runtime is, as the Flight server already does on the control
 /// runtime (#294).
-fn connection_runtime() -> Option<&'static tokio::runtime::Handle> {
+pub(crate) fn connection_runtime() -> Option<&'static tokio::runtime::Handle> {
     static RUNTIME: OnceLock<Option<tokio::runtime::Runtime>> = OnceLock::new();
     RUNTIME
         .get_or_init(|| {

@@ -125,6 +125,58 @@ async fn pg_value(client: &Client, sql: &str) -> String {
     pg_row(client, sql).await.remove(0)
 }
 
+/// PostgreSQL takes a function in FROM as a relation of one row; TypeORM
+/// reads its schema and database this way when it connects.
+#[tokio::test]
+async fn pgwire_session_functions_are_relations_in_from() {
+    let c = pg_client().await;
+    for (sql, name, want) in [
+        (
+            "SELECT * FROM current_schema()",
+            "current_schema",
+            "default",
+        ),
+        (
+            "SELECT * FROM current_database()",
+            "current_database",
+            "memory",
+        ),
+        (
+            "SELECT * FROM pg_catalog.current_schema()",
+            "current_schema",
+            "default",
+        ),
+        (
+            "SELECT * FROM \"current_schema\"() AS \"s\"",
+            "s",
+            "default",
+        ),
+        ("SELECT s FROM current_schema() s", "s", "default"),
+        ("SELECT t.x FROM current_schema() AS t(x)", "x", "default"),
+        ("SELECT d FROM t, current_database() d", "d", "memory"),
+    ] {
+        let rows = c
+            .query(sql, &[])
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows.len(), 1, "{sql}");
+        assert_eq!(rows[0].columns()[0].name(), name, "{sql}");
+        assert_eq!(rows[0].get::<_, String>(0), want, "{sql}");
+    }
+
+    let version = pg_value(&c, "SELECT version()").await;
+    assert_eq!(pg_value(&c, "SELECT * FROM version()").await, version);
+
+    c.simple_query("SET search_path = alt").await.unwrap();
+    assert_eq!(pg_value(&c, "SELECT * FROM current_schema()").await, "alt");
+
+    let error = c
+        .query("SELECT * FROM current_schema(1)", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(error.code().unwrap().code(), "0A000");
+}
+
 #[tokio::test]
 async fn pgwire_session_functions_follow_the_search_path() {
     let c = pg_client().await;

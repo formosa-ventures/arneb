@@ -15,7 +15,9 @@ use std::task::{Context, Poll};
 
 use arrow::array::RecordBatch;
 use arrow::compute::{cast_with_options, CastOptions};
-use arrow::datatypes::{DataType, FieldRef, Schema, SchemaRef, TimeUnit, DECIMAL128_MAX_PRECISION};
+use arrow::datatypes::{
+    DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit, DECIMAL128_MAX_PRECISION,
+};
 use futures::Stream;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
@@ -23,6 +25,7 @@ use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, RowSelection, RowSelector,
 };
 use parquet::arrow::async_reader::{ParquetRecordBatchStream, ParquetRecordBatchStreamBuilder};
+use parquet::arrow::RowNumber;
 use parquet::basic::Type as PhysicalType;
 use parquet::errors::ParquetError;
 
@@ -46,6 +49,9 @@ use parquet::file::metadata::ParquetMetaData;
 /// `TableScan` property carrying the scan-parallelism target the planning
 /// node chose (see [`scan_parallelism`]).
 pub const SCAN_PARALLELISM_PROPERTY: &str = "scan_parallelism";
+
+/// Name of the column that [`open_positioned_parquet_builder`] adds.
+pub const ROW_POSITION_COLUMN: &str = "$pos";
 
 /// This node's scan-parallelism target: its available CPU cores.
 pub fn local_scan_parallelism() -> usize {
@@ -245,6 +251,52 @@ pub async fn open_named_parquet_builder(
     parquet_builder(store, meta).await.map_err(|e| {
         ExecutionError::InvalidOperation(format!("Parquet reader error for '{name}': {e}"))
     })
+}
+
+/// [`open_parquet_builder`] for a scan that also tells where in the file each
+/// row is: after the projected columns, which must be in the file's order, its
+/// batches have a column [`ROW_POSITION_COLUMN`] (`BIGINT`), which counts from the first row of the
+/// file, whatever row groups, filters and split are read.
+pub async fn open_positioned_parquet_builder(
+    store: &Arc<dyn ObjectStore>,
+    file_path: &ObjectPath,
+) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, ExecutionError> {
+    let failed = |e: ParquetError| {
+        ExecutionError::InvalidOperation(format!("Parquet reader error for '{file_path}': {e}"))
+    };
+    let meta = store.head(file_path).await.map_err(|e| {
+        ExecutionError::InvalidOperation(format!("failed to stat Parquet file '{file_path}': {e}"))
+    })?;
+    let mut reader =
+        ParquetObjectReader::new(store.clone(), meta.location).with_file_size(meta.size);
+    let metadata = ArrowReaderMetadata::load_async(&mut reader, Default::default())
+        .await
+        .map_err(failed)?;
+    // The reader counts from the row group's ordinal. Files put together from
+    // others can have ordinals that are not their row groups' places.
+    let groups = metadata.metadata().row_groups().iter();
+    if let Some((place, _)) = (0..)
+        .zip(groups)
+        .find(|(place, group)| group.ordinal() != Some(*place))
+    {
+        return Err(ExecutionError::InvalidOperation(format!(
+            "'{file_path}' does not number its row groups in order (at {place}), so the \
+             positions of its rows are not known"
+        )));
+    }
+    let position =
+        Field::new(ROW_POSITION_COLUMN, DataType::Int64, false).with_extension_type(RowNumber);
+    let mut options = ArrowReaderOptions::new()
+        .with_virtual_columns(vec![Arc::new(position)])
+        .map_err(failed)?;
+    if let Some(schema) = read_schema(&metadata) {
+        options = options.with_schema(schema);
+    }
+    let metadata =
+        ArrowReaderMetadata::try_new(metadata.metadata().clone(), options).map_err(failed)?;
+    Ok(ParquetRecordBatchStreamBuilder::new_with_metadata(
+        reader, metadata,
+    ))
 }
 
 /// Read the footer of the file `meta` describes and set up its reader.
@@ -1223,6 +1275,64 @@ mod tests {
             assigned,
             vec![vec![0, 1, 2], vec![3, 4], vec![5, 6, 7], vec![8, 9]]
         );
+    }
+
+    #[tokio::test]
+    async fn positions_count_from_the_start_of_the_file() {
+        let (store, path) = store_with_parquet(10_000, 1_000).await;
+        let filter = PlanExpr::BinaryOp {
+            left: Box::new(PlanExpr::Column {
+                index: 0,
+                name: "a".to_string(),
+                span: None,
+            }),
+            op: arneb_sql_parser::ast::BinaryOp::GtEq,
+            right: Box::new(PlanExpr::Literal {
+                value: arneb_common::types::ScalarValue::Int64(4_500),
+                span: None,
+            }),
+            span: None,
+        };
+        // By whole row groups and by ranges of rows; also without a column.
+        for splits in [1, 3, 17] {
+            for (roots, filters) in [
+                (&[0, 2][..], &[][..]),
+                (&[0], std::slice::from_ref(&filter)),
+                (&[], std::slice::from_ref(&filter)),
+            ] {
+                let mut seen = Vec::new();
+                for split in 0..splits {
+                    let builder = open_positioned_parquet_builder(&store, &path)
+                        .await
+                        .unwrap();
+                    let mut stream = build_split_stream_without_rows(
+                        builder,
+                        &path,
+                        filters,
+                        &[],
+                        Some(roots),
+                        None,
+                        split,
+                        splits,
+                        &[7, 4_501, 9_999],
+                    )
+                    .unwrap();
+                    while let Some(batch) = stream.next().await {
+                        let batch = batch.unwrap();
+                        assert_eq!(batch.num_columns(), roots.len() + 1);
+                        let positions = batch.column(roots.len());
+                        if !roots.is_empty() {
+                            assert_eq!(batch.column(0), positions);
+                        }
+                        let positions = positions.as_any().downcast_ref::<Int64Array>();
+                        seen.extend(positions.unwrap().values().iter().copied());
+                    }
+                }
+                let first = if filters.is_empty() { 0 } else { 4_500 };
+                let live = (first..10_000).filter(|p| ![7, 4_501, 9_999].contains(p));
+                assert_eq!(seen, live.collect::<Vec<i64>>(), "{splits} {roots:?}");
+            }
+        }
     }
 
     #[tokio::test]

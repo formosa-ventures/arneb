@@ -17,7 +17,8 @@ use arneb_execution::{
     scalar_subquery_expr, scalar_subquery_value, ExecutionContext, ExecutionPlan,
 };
 use arneb_planner::{
-    plan_children, JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, SqlDialect,
+    plan_children, JoinCondition, LogicalOptimizer, LogicalPlan, PlanExpr, QueryPlanner, RowChange,
+    SqlDialect,
 };
 use arrow::array::{AsArray, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
@@ -268,7 +269,10 @@ pub fn check_write_privileges(
     use TablePrivilege::{Delete, Insert, Ownership};
     let (name, privilege, verb) = match plan {
         LogicalPlan::Explain { input, .. } => return check_write_privileges(input, catalogs),
-        LogicalPlan::InsertInto { table, .. } => (table, Insert, "insert into table"),
+        LogicalPlan::InsertInto { table, planned, .. } => match planned.change {
+            RowChange::Insert => (table, Insert, "insert into table"),
+            RowChange::Delete => (table, Delete, "delete from table"),
+        },
         LogicalPlan::DeleteFrom { table, .. } => (table, Delete, "delete from table"),
         LogicalPlan::CreateTable { name, .. } | LogicalPlan::CreateTableAsSelect { name, .. } => {
             (name, Ownership, "create table")

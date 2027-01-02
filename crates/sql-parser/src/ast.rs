@@ -834,6 +834,9 @@ pub enum TableVersion {
     Version(Expr),
     /// `FOR TIMESTAMP AS OF expr`: the state at that time.
     Timestamp(Expr),
+    /// Not SQL: the current state of the table a statement changes, with the
+    /// columns that say where each row is. Only the planner asks for it.
+    WithRowIds,
 }
 
 /// Files a query reads directly, without a catalog table.

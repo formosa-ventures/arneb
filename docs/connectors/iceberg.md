@@ -68,7 +68,7 @@ SELECT count(*) FROM lake.sales.orders;
 | `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
 | `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
 | `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
-| `writes_enabled` | no | Allow [`INSERT`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
+| `writes_enabled` | no | Allow [`INSERT`, `DELETE`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
 [PostgreSQL](/connectors/postgresql) connector.
@@ -98,8 +98,8 @@ SELECT count(*) FROM lake.sales.orders;
 ## Writing
 
 In a REST catalog that has `writes_enabled = true`, `INSERT INTO` appends to a
-table, `CREATE TABLE` makes a new one, empty or from a query (CTAS), and `DROP
-TABLE` removes one:
+table, [`DELETE FROM`](#deleting-rows) removes rows, `CREATE TABLE` makes a new
+table, empty or from a query (CTAS), and `DROP TABLE` removes one:
 
 ```toml
 [[catalogs]]
@@ -114,18 +114,19 @@ INSERT INTO lake.sales.orders SELECT * FROM postgresql.public.new_orders;
 INSERT INTO lake.sales.orders (id, note) VALUES (7, 'by hand');
 CREATE TABLE lake.sales.big_orders AS SELECT * FROM lake.sales.orders WHERE total > 1000;
 CREATE TABLE IF NOT EXISTS lake.sales.notes (id BIGINT NOT NULL, note VARCHAR);
+DELETE FROM lake.sales.orders WHERE id IN (SELECT id FROM postgresql.public.cancelled);
 DROP TABLE IF EXISTS lake.sales.big_orders;
 ```
 
 The storage credentials need to create, list and delete objects under the
 table's location, and the catalog's credential needs to be allowed to change
 the table. [Access rules](/guide/configuration) and read-only API tokens apply
-as for any other write. `DELETE` and views are refused.
+as for any other write. `UPDATE`, `MERGE` and views are refused.
 
 ### Tables in a Hive Metastore
 
-A `hive` catalog takes `writes_enabled = true`, too, and then `INSERT INTO` its
-Iceberg tables works as described here. Plain Hive tables stay read-only, and
+A `hive` catalog takes `writes_enabled = true`, too, and then `INSERT INTO` and
+`DELETE FROM` its Iceberg tables work as described here. Plain Hive tables stay read-only, and
 `CREATE TABLE` and `DROP TABLE` are refused.
 
 A Hive Metastore only knows where a table's metadata file is, so writers have to
@@ -206,6 +207,35 @@ can [stay behind](#files-left-behind).
 
   For CTAS, look whether the table is there. The error names the table UUID
   that tells it from a table somebody else has made.
+
+### Deleting rows
+
+`DELETE FROM t [WHERE ...]` takes any condition a query takes, also with
+subqueries on other catalogs. Like Trino, Arneb deletes by
+**merge-on-read**: the data files stay as they are, and small Parquet files with
+the positions of the deleted rows go next to them, one or more for each data
+file that loses rows. This is so whatever the table's `write.delete.mode` says.
+
+- **The rows are still in the files**, also after a `DELETE` without a
+  condition, and earlier snapshots show them. To remove them for good, compact
+  the table, expire its snapshots and remove the orphan files with Trino or
+  Spark.
+- **Many deletes make reads slower.** Compact the table from time to time, see
+  [Row-level deletes](#row-level-deletes).
+- **Other writers.** Deletes of different statements add up. But if another
+  writer adds rows while the statement runs, or compacts the files it deletes
+  from, it fails with SQLSTATE `40001` and has changed nothing: run it again. To
+  let it ignore rows that were added meanwhile, set the table property
+  `write.delete.isolation-level` to `snapshot` (the default is `serializable`).
+  Trino looks only at new rows that the condition might select, while Arneb
+  looks at any.
+- The table needs format version 2. Its `write.delete.format.default`, or else
+  `write.format.default`, has to be `parquet`. Columns of types Arneb does not
+  write are no obstacle, and neither are partitions.
+- The positions are kept in memory until the end, as bitmaps of at most one bit
+  for each row of the data files, and written early if memory gets short.
+- A condition reads the table, so [access rules](/guide/access-control) have to
+  allow `SELECT` as well as `DELETE`.
 
 ### Creating tables
 
@@ -424,7 +454,8 @@ filters on a field do not skip files. See
 | `INSERT`, `CREATE TABLE` and `DROP TABLE` in a REST catalog | ✅ Off by default, see [Writing](#writing) |
 | `INSERT` into tables in a Hive Metastore | ✅ Off by default, see [Tables in a Hive Metastore](#tables-in-a-hive-metastore) |
 | `CREATE TABLE` and `DROP TABLE` in a Hive Metastore | ❌ Not supported |
-| `DELETE`, `UPDATE`, `MERGE` | ❌ Not supported |
+| `DELETE` | ✅ Off by default, format v2; see [Deleting rows](#deleting-rows) |
+| `UPDATE`, `MERGE` | ❌ Not supported |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ✅ See [Time Travel](#time-travel) |
 | Metadata tables `$snapshots`, `$history`, `$refs` | ✅ See [Metadata Tables](#metadata-tables) |
 | Other metadata tables (`$files`, `$partitions`, ...) | ❌ Planned follow-up |

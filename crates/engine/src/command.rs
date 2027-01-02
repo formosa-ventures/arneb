@@ -1,7 +1,7 @@
 //! DDL and DML: `CREATE TABLE [AS SELECT]`, `DROP TABLE`, `CREATE VIEW`,
 //! `DROP VIEW`, `INSERT INTO` and `DELETE FROM`, run against the target
 //! catalog's connector through its [`DDLProvider`], or for an `INSERT` into
-//! an external catalog through its `TableWriteProvider`
+//! or a `DELETE` from a table of an external catalog through its `TableWriteProvider`
 //! ([`write_table`](crate::write_table)). A source query (`INSERT ... SELECT`,
 //! CTAS) runs through the same pipeline as any query.
 //!
@@ -20,7 +20,7 @@ use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType, TableReference};
 use arneb_connectors::{ConnectorRegistry, DDLProvider, TableWriteProvider};
 use arneb_execution::ExecutionPlan;
-use arneb_planner::{Analyzer, AnalyzerContext, LogicalPlan};
+use arneb_planner::{Analyzer, AnalyzerContext, LogicalPlan, PlannedWrite, RowChange};
 use arrow::array::{ArrayRef, Int64Array};
 use arrow::record_batch::RecordBatch;
 use async_trait::async_trait;
@@ -244,6 +244,41 @@ async fn run(
             table: name,
             planned,
             source,
+        } if planned.change == RowChange::Delete => {
+            let Some((provider, table)) = write_provider(&name, catalogs, connectors) else {
+                // Says why the catalog takes no writes.
+                writable(&name, catalogs, connectors, "DELETE")?;
+                return Err(read_only(
+                    name.catalog.as_deref().unwrap_or_default(),
+                    "DELETE",
+                ));
+            };
+            let handle = provider
+                .begin_delete(crate::statement_query_id(), &table, &planned.properties)
+                .await?;
+            let rows = Box::pin(crate::write_table::write(
+                provider,
+                handle,
+                false,
+                &name,
+                *source,
+                analyzer_ctx,
+                catalogs,
+                connectors,
+                distributed_executor,
+                memory_pool,
+            ))
+            .await?;
+            done("DELETE", Some(rows))
+        }
+        LogicalPlan::InsertInto {
+            table: name,
+            planned:
+                PlannedWrite {
+                    properties: planned,
+                    ..
+                },
+            source,
         } => {
             if let Some((provider, table)) = write_provider(&name, catalogs, connectors) {
                 let target = insert_target(&name, catalogs).await?;
@@ -409,21 +444,23 @@ fn writable(
         .is_some_and(|f| f.write_provider().is_some())
     {
         return Err(ConnectorError::UnsupportedOperation(format!(
-            "{statement}: catalog {catalog} takes only INSERT, and unless it is \
-             a Hive catalog CREATE TABLE [AS] and DROP TABLE"
+            "{statement}: catalog {catalog} takes only INSERT, DELETE from Iceberg \
+             tables, and unless it is a Hive catalog CREATE TABLE [AS] and DROP TABLE"
         ))
         .into());
     }
     factory
         .and_then(|factory| factory.ddl_provider())
         .map(|provider| (provider, name))
-        .ok_or_else(|| {
-            ExecutionError::InvalidOperation(format!(
-                "{statement}: catalog {catalog} is read-only (the memory catalog \
-                 takes writes, and an Iceberg REST or Hive catalog with writes_enabled)"
-            ))
-            .into()
-        })
+        .ok_or_else(|| read_only(&catalog, statement))
+}
+
+fn read_only(catalog: &str, statement: &str) -> ArnebError {
+    ExecutionError::InvalidOperation(format!(
+        "{statement}: catalog {catalog} is read-only (the memory catalog \
+         takes writes, and an Iceberg REST or Hive catalog with writes_enabled)"
+    ))
+    .into()
 }
 
 /// The two-phase write provider of the catalog `name` is in, if it has one,

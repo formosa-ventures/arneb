@@ -1,10 +1,13 @@
-//! Appending data files to a table, at most once.
+//! Adding data and delete files to a table, at most once.
 //!
 //! Every request of a statement adds the same snapshot ID and requires the
 //! table's `main` branch to be at the snapshot it was built on. Another base
 //! is taken only once `main` has moved, when the requests for the old one can
 //! no longer succeed. An answer that leaves the outcome open is settled by
 //! looking for the snapshot in the table.
+//!
+//! Delete files are about rows of the snapshot the statement has read, so each
+//! base is compared with that one ([`ScannedSnapshot`]).
 //!
 //! A new table is staged first and comes into being with its rows, in one
 //! commit that requires that no table has its name.
@@ -20,7 +23,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::{debug, warn};
 
+use crate::conflicts::ScannedSnapshot;
 use crate::datasource::{read_object, resolve};
+use crate::manifest::ManifestContent;
 use crate::manifest_writer::{
     read_manifest_list_entries, write_manifest, write_manifest_list, ManifestInfo,
     ManifestListEntry, ManifestListInfo, NewDataFile,
@@ -183,6 +188,28 @@ impl TableState {
             .find(|s| s["spec-id"].as_i64() == default)
     }
 
+    /// The partition spec `id`, with a schema that has the columns it is
+    /// computed from: the current one may have lost those of an older spec.
+    fn spec_with_schema(&self, id: i64) -> Result<(&Value, &Value), ConnectorError> {
+        let mut specs = self.partition_specs.iter();
+        let spec = specs
+            .find(|s| s["spec-id"].as_i64() == Some(id))
+            .ok_or_else(|| missing(&format!("partition spec {id}")))?;
+        let current = self.schema().ok_or_else(|| missing("current schema"))?;
+        let fits = |schema: &&Value| {
+            let fields = Vec::deserialize(&schema["fields"]).ok();
+            fields.is_some_and(|fields| Partitioning::new(spec, &fields).is_ok())
+        };
+        let mut schemas = std::iter::once(current).chain(self.schemas.iter().rev());
+        // If none does, writing the manifest says why.
+        Ok((spec, schemas.find(fits).unwrap_or(current)))
+    }
+
+    /// The manifest list of snapshot `id`, if the table still has it.
+    pub(crate) fn manifest_list(&self, id: i64) -> Option<&str> {
+        self.snapshot(id)?.manifest_list.as_deref()
+    }
+
     /// What has changed since `base` that files written for `base` do not
     /// fit any more.
     fn incompatible_with(&self, base: &Self) -> Option<&'static str> {
@@ -215,14 +242,36 @@ pub struct Append<'a> {
     pub table: &'a str,
     /// The statement, named in the snapshot's summary.
     pub query_id: &'a str,
-    /// The files, written with the schema and partition spec of the state
-    /// that is passed to [`commit`](Self::commit).
+    /// The files. Data files are written with the schema and partition spec of
+    /// the state that is passed to [`commit`](Self::commit).
     pub files: &'a [NewDataFile],
+    /// What the statement has read of the table, if it deletes rows.
+    pub scanned: Option<&'a ScannedSnapshot>,
 }
 
 impl Append<'_> {
+    /// The files of each manifest: partition spec, kind and files. Alike for
+    /// every `base` they can be added to.
+    fn groups(&self, base: &TableState) -> Vec<(i64, ManifestContent, Vec<NewDataFile>)> {
+        let mut data = Vec::new();
+        let mut deletes: BTreeMap<i64, Vec<NewDataFile>> = BTreeMap::new();
+        for file in self.files.iter().cloned() {
+            match &file.deletes {
+                None => data.push(file),
+                Some(of) => deletes.entry(of.spec_id.into()).or_default().push(file),
+            }
+        }
+        let data =
+            (!data.is_empty()).then_some((base.default_spec_id, ManifestContent::Data, data));
+        let deletes = deletes
+            .into_iter()
+            .map(|(spec, files)| (spec, ManifestContent::Deletes, files));
+        data.into_iter().chain(deletes).collect()
+    }
+
     /// Adds the files to the table in one snapshot. Another writer's commit
-    /// since `base` is built upon; a change of the table's schema is not.
+    /// since `base` is built upon, unless it conflicts with what the statement
+    /// has read; a change of the table's schema is not.
     ///
     /// Deletes the metadata files it wrote that no snapshot can name. The
     /// data files are the caller's.
@@ -230,7 +279,7 @@ impl Append<'_> {
         let mut attempt = Attempt::of(self);
         let outcome = attempt.run(base).await;
         let sign = format!(
-            "the rows were added if the table has snapshot {}",
+            "the statement was applied if the table has snapshot {}",
             attempt.snapshot_id
         );
         attempt.end(outcome, &sign).await
@@ -271,8 +320,9 @@ struct Attempt<'a> {
     snapshot_id: i64,
     /// Unique part of the metadata files' names.
     name: String,
-    /// The manifest: its URI and size.
-    manifest: Option<(String, usize)>,
+    /// The manifests written: their URIs and sizes, in the order of
+    /// [`Append::groups`].
+    manifests: Vec<(String, usize)>,
     /// URIs of the manifest lists written, one per base.
     lists: Vec<String>,
     retries: u32,
@@ -286,7 +336,7 @@ impl<'a> Attempt<'a> {
             append,
             snapshot_id: ((a ^ b) & i64::MAX as u64) as i64,
             name: uuid::Uuid::new_v4().to_string(),
-            manifest: None,
+            manifests: Vec::new(),
             lists: Vec::new(),
             retries: 0,
         }
@@ -503,10 +553,14 @@ impl<'a> Attempt<'a> {
 
     /// Other writers were first, and nothing of ours can be applied.
     fn conflict(&self, reason: &str) -> Failure {
-        Failure::NotCommitted(ConnectorError::WriteConflict(format!(
+        Failure::NotCommitted(self.write_conflict(reason))
+    }
+
+    fn write_conflict(&self, reason: &str) -> ConnectorError {
+        ConnectorError::WriteConflict(format!(
             "cannot commit to Iceberg table '{}.{}': {reason}",
             self.append.namespace, self.append.table
-        )))
+        ))
     }
 
     fn stop(&self, unresolved: bool, reason: &str) -> Failure {
@@ -571,29 +625,9 @@ impl<'a> Attempt<'a> {
                 base.format_version
             )));
         }
-        let spec = base
-            .partition_spec()
-            .ok_or_else(|| missing("default partition spec"))?;
-        let files = self.append.files;
         let directory = match base.properties.get("write.metadata.path") {
             Some(path) => path.trim_end_matches('/').to_owned(),
             None => format!("{}/metadata", base.location.trim_end_matches('/')),
-        };
-
-        let info = ManifestInfo {
-            snapshot_id: self.snapshot_id,
-            schema: base.schema().ok_or_else(|| missing("current schema"))?,
-            partition_spec: spec,
-        };
-        let (manifest, manifest_length) = match &self.manifest {
-            Some(written) => written.clone(),
-            None => {
-                let bytes = write_manifest(&info, files)?;
-                let written = (format!("{directory}/{}-m0.avro", self.name), bytes.len());
-                self.manifest = Some(written.clone());
-                self.store(&written.0, bytes).await?;
-                written
-            }
         };
 
         let parent = base.main();
@@ -602,13 +636,27 @@ impl<'a> Attempt<'a> {
             parent_snapshot_id: parent,
             sequence_number: base.last_sequence_number + 1,
         };
-        let mut entries = vec![ManifestListEntry::of_append(
-            manifest,
-            manifest_length,
-            &info,
-            files,
-            &list,
-        )?];
+        let mut entries = Vec::new();
+        for (i, (spec_id, content, files)) in self.append.groups(base).into_iter().enumerate() {
+            let (partition_spec, schema) = base.spec_with_schema(spec_id)?;
+            let info = ManifestInfo {
+                content,
+                snapshot_id: self.snapshot_id,
+                schema,
+                partition_spec,
+            };
+            if self.manifests.len() == i {
+                let bytes = write_manifest(&info, &files)?;
+                let uri = format!("{directory}/{}-m{i}.avro", self.name);
+                self.manifests.push((uri.clone(), bytes.len()));
+                self.store(&uri, bytes).await?;
+            }
+            let (uri, length) = self.manifests[i].clone();
+            entries.push(ManifestListEntry::of_append(
+                uri, length, &info, &files, &list,
+            )?);
+        }
+        let ours = entries.len();
         let mut totals = &HashMap::new();
         if let Some(id) = parent {
             let parent = base
@@ -622,6 +670,15 @@ impl<'a> Attempt<'a> {
             let bytes = read_object(self.append.storage, uri).await?;
             entries.extend(read_manifest_list_entries(&bytes)?);
             totals = &parent.summary;
+        }
+        if let Some(scanned) = self.append.scanned {
+            if parent != Some(scanned.snapshot_id) {
+                let (storage, files) = (self.append.storage, self.append.files);
+                let conflict = scanned.conflict(storage, &entries[ours..], files);
+                if let Some(why) = conflict.await? {
+                    return Err(self.write_conflict(&why));
+                }
+            }
         }
         let list_uri = format!(
             "{directory}/snap-{}-{}-{}.avro",
@@ -643,7 +700,7 @@ impl<'a> Attempt<'a> {
             "timestamp-ms": now.max(base.last_updated_ms),
             "manifest-list": list_uri,
             "schema-id": base.current_schema_id,
-            "summary": summary(self.append.query_id, files, parent.is_none(), totals),
+            "summary": summary(self.append.query_id, self.append.files, parent.is_none(), totals),
         });
         if let Some(parent) = parent {
             snapshot["parent-snapshot-id"] = parent.into();
@@ -660,15 +717,15 @@ impl<'a> Attempt<'a> {
     }
 
     /// Deletes the metadata files that no snapshot names: every manifest
-    /// list but `kept`, and the manifest if nothing was committed. Without a
+    /// list but `kept`, and the manifests if nothing was committed. Without a
     /// `kept` after a commit all of them stay.
     async fn clean(&self, failed: bool, kept: Option<&str>) {
         let lists = self
             .lists
             .iter()
             .filter(|l| failed || kept.is_some_and(|kept| kept != l.as_str()));
-        let manifest = self.manifest.iter().map(|(uri, _)| uri).filter(|_| failed);
-        for uri in lists.chain(manifest) {
+        let manifests = self.manifests.iter().map(|(uri, _)| uri);
+        for uri in lists.chain(manifests.filter(|_| failed)) {
             let deleted = match resolve(self.append.storage, uri) {
                 Ok((store, path)) => store.delete(&path).await.map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
@@ -688,27 +745,50 @@ fn summary(
     first: bool,
     parent: &HashMap<String, String>,
 ) -> BTreeMap<String, String> {
-    let records = files.iter().map(|f| f.record_count).sum();
-    let bytes = files.iter().map(|f| f.file_size_in_bytes).sum();
-    let added: [(&str, i64); 3] = [
-        ("data-files", files.len() as i64),
-        ("records", records),
-        ("files-size", bytes),
+    let (deletes, data): (Vec<_>, Vec<_>) = files.iter().partition(|f| f.deletes.is_some());
+    let rows = |of: &[&NewDataFile]| of.iter().map(|f| f.record_count).sum::<i64>();
+    // The names are those of Iceberg's Java library.
+    let operation = match (data.is_empty(), deletes.is_empty()) {
+        (_, true) => "append",
+        (true, false) => "delete",
+        (false, false) => "overwrite",
+    };
+    let added: [(&str, i64); 5] = [
+        ("data-files", data.len() as i64),
+        ("records", rows(&data)),
+        ("delete-files", deletes.len() as i64),
+        ("position-deletes", rows(&deletes)),
+        (
+            "files-size",
+            files.iter().map(|f| f.file_size_in_bytes).sum(),
+        ),
     ];
     let mut summary = BTreeMap::from([
-        ("operation".to_owned(), "append".to_owned()),
+        ("operation".to_owned(), operation.to_owned()),
         (QUERY_ID_KEY.to_owned(), query_id.to_owned()),
     ]);
-    for (name, count) in added {
+    let mut add = |name: &str, count: i64| {
         summary.insert(format!("added-{name}"), count.to_string());
+    };
+    for (name, count) in added {
+        let of_deletes = name.contains("delete");
+        if (of_deletes && !deletes.is_empty()) || (!of_deletes && !data.is_empty()) {
+            add(name, count);
+        }
     }
-    let partitions: HashSet<_> = files.iter().map(|f| &f.partition).collect();
+    if !deletes.is_empty() {
+        add("position-delete-files", deletes.len() as i64);
+        add("files-size", added[4].1);
+    }
+    let partitions: HashSet<_> = files
+        .iter()
+        .map(|f| (f.deletes.as_ref().map(|d| d.spec_id), &f.partition))
+        .collect();
     summary.insert(
         "changed-partition-count".to_owned(),
         partitions.len().to_string(),
     );
-    let unchanged = ["delete-files", "position-deletes", "equality-deletes"].map(|n| (n, 0));
-    for (name, count) in added.into_iter().chain(unchanged) {
+    for (name, count) in added.into_iter().chain([("equality-deletes", 0)]) {
         let key = format!("total-{name}");
         let before = match parent.get(&key) {
             Some(total) => total.parse().ok(),

@@ -15,7 +15,9 @@ Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
      with default values of columns (format v3);
   7. Arneb and Trino write tables of a Hive Metastore at the same time, with
      and without its locks, also when its answers get lost;
-  8. Arneb reads the deletion vectors Spark and Trino write (format v3).
+  8. Arneb reads the deletion vectors Spark and Trino write (format v3);
+  9. Arneb deletes the rows that Trino deletes from a copy of the table, also
+     on a cluster, in turn with Trino and Spark and at the same time.
 
 Needs psql, and these services:
 
@@ -573,6 +575,10 @@ def on_workers(arneb):
     check("a limit stays one", trino("SELECT count(*) FROM copied"), ["1000005"])
     check("Spark reads them", spark("SELECT count(*) FROM copied"), ["1000005"])
 
+    arneb.sql("DELETE FROM lake.smoke.twice WHERE n IN (SELECT n FROM lake.smoke.copied_parts WHERE part < 3)")
+    check("workers delete", trino(facts + "twice"), ['1250000","625000","625001250000'])
+    check("read by the workers", arneb.sql(facts + "lake.smoke.twice"), "1250000|625000|625001250000")
+
     arneb.refuses("INSERT INTO lake.smoke.strict SELECT nullif(n, 999999) FROM lake.smoke.facts", "not-null")
     arneb.refuses("INSERT INTO lake.smoke.strict SELECT 1 / (n - 5) FROM lake.smoke.facts", "zero")
     check("a failure on a worker writes nothing", trino("SELECT count(*) FROM strict"), ["0"])
@@ -727,9 +733,80 @@ def deletion_vectors(arneb):
             check(f"{table} where {condition}", ours.split("|"), trino(rows.format(""))[0].split('","'))
 
 
+# Rows of each statement; `t` stands for the table.
+DELETES = [
+    "n % 10 = 3", "day = DATE '1995-03-04' OR price > 300000.00", "status = 'F' AND n < 4000",
+    "n IN (SELECT n FROM {0}picked WHERE n % 4 = 0)",
+    "NOT EXISTS (SELECT 1 FROM {0}picked p WHERE p.n = {1}.n) AND n > 50000",
+    "price = (SELECT max(price) FROM {0}{1})", "note IS NULL", "n < 0",
+]
+
+
+def deleting(arneb):
+    make = ("DROP TABLE IF EXISTS {0}; CREATE TABLE {0} WITH (partitioning = ARRAY['status']) AS "
+            "SELECT orderkey AS n, orderstatus AS status, orderdate AS day, "
+            "CAST(totalprice AS decimal(12,2)) AS price, nullif(substr(comment, 1, 9), 'furiously') "
+            "AS note FROM tpch.tiny.orders;")
+    trino(make.format("doomed") + make.format("twin") + "DROP TABLE IF EXISTS picked;"
+          "CREATE TABLE picked AS SELECT orderkey AS n FROM tpch.tiny.lineitem WHERE partkey < 900")
+    different = ("SELECT count(*) FROM ((SELECT * FROM doomed EXCEPT SELECT * FROM twin) "
+                 "UNION ALL (SELECT * FROM twin EXCEPT SELECT * FROM doomed))")
+    counts = "SELECT (SELECT count(*) FROM {0}doomed), (SELECT count(*) FROM {0}twin)"
+
+    def compare(what):
+        check(what, trino(different), ["0"])
+        ours = arneb.sql(counts.format("lake.smoke.")).split("|")
+        check(f"{what}: counts", [ours], [r.split('","') for r in trino(counts.format(""))])
+        assert ours[0] == ours[1], ours
+
+    for n, where in enumerate(DELETES):
+        arneb.sql("DELETE FROM lake.smoke.doomed WHERE " + where.format("lake.smoke.", "doomed"))
+        trino("DELETE FROM twin WHERE " + where.format("", "twin"))
+        # Files that come later, with rows that an earlier statement deleted.
+        if n % 3 == 1:
+            trino(";".join(f"INSERT INTO {t} SELECT n + {n}, 'P', DATE '1999-01-01', 1, 'new' FROM picked WHERE n < 99"
+                           for t in ("doomed", "twin")))
+    compare("rows deleted by Arneb and Trino")
+    kinds = 'SELECT content, file_format, count(*) > 1 FROM "doomed$files" GROUP BY 1, 2 ORDER BY 1'
+    check("deletes are position delete files", trino(kinds), ['0","PARQUET","true', '1","PARQUET","true'])
+    rows = "SELECT count(*), sum(n) FROM doomed"
+    check("Spark reads them", spark(NO_VECTORS, rows)[-1:], ["\t".join(trino(rows)[0].split('","'))])
+
+    # Every engine deletes next to the deletes of the others, also from a file
+    # with an older partitioning.
+    trino("".join(f"ALTER TABLE {t} SET PROPERTIES partitioning = ARRAY['bucket(n, 3)'];"
+                  f"INSERT INTO {t} SELECT n, 'N', DATE '2000-01-01', 2, 'newer' FROM picked WHERE n % 8 = 1;"
+                  for t in ("doomed", "twin")))
+    turns = ["n % 7 = 1", "n % 7 = 2", "n % 7 = 3", "n % 7 = 1 OR n % 7 = 4"]
+    arneb.sql(f"DELETE FROM lake.smoke.doomed WHERE {turns[0]}")
+    spark(NO_VECTORS, "ALTER TABLE doomed SET TBLPROPERTIES ('write.delete.mode'='merge-on-read')",
+          f"DELETE FROM doomed WHERE {turns[1]}")
+    trino(f"DELETE FROM doomed WHERE {turns[2]}")
+    arneb.sql(f"DELETE FROM lake.smoke.doomed WHERE {turns[3]}")
+    trino("; ".join(f"DELETE FROM twin WHERE {t}" for t in turns))
+    compare("three engines delete")
+    trino("ALTER TABLE doomed EXECUTE optimize")
+    compare("the deletes are compacted")
+    spark(NO_VECTORS, "ALTER TABLE doomed SET TBLPROPERTIES ('write.delete.mode'='copy-on-write')",
+          "DELETE FROM doomed WHERE n % 5 = 0")
+    arneb.sql("DELETE FROM lake.smoke.doomed WHERE n % 5 = 1")
+    trino("DELETE FROM twin WHERE n % 5 < 2")
+    compare("files are rewritten in between")
+    arneb.sql("DELETE FROM lake.smoke.doomed")
+    check("all rows are deleted", trino("SELECT count(*) FROM doomed"), ["0"])
+    arneb.sql("DELETE FROM lake.smoke.doomed")
+
+    trino("DROP TABLE IF EXISTS deep; CREATE TABLE deep (n bigint, r row(a bigint), at time(6));"
+          "INSERT INTO deep VALUES (1, row(1), TIME '01:02:03'), (2, row(2), NULL);"
+          "DROP TABLE IF EXISTS third; CREATE TABLE third WITH (format_version = 3) AS SELECT 1 AS n")
+    arneb.sql("DELETE FROM lake.smoke.deep WHERE n = 1")
+    check("from a table with columns Arneb does not write", trino("SELECT r.a FROM deep"), ["2"])
+    arneb.refuses("DELETE FROM lake.smoke.third", "format version is 3")
+
+
 def refusals(arneb):
     arneb.refuses("INSERT INTO readonly.smoke.turns VALUES ('x', 1)", "read-only")
-    arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT")
+    arneb.refuses("DELETE FROM readonly.smoke.turns", "read-only")
     trino(
         "DROP TABLE IF EXISTS nested; CREATE TABLE nested (n bigint, r row(a bigint));"
         "DROP TABLE IF EXISTS parted; CREATE TABLE parted (u uuid) "
@@ -768,6 +845,13 @@ def faults(arneb, proxy):
     arneb.sql(insert(2))
     expected[2] = rows
     table_is("a commit whose answer got lost is not")
+
+    trino("DROP TABLE IF EXISTS undone; CREATE TABLE undone AS SELECT n FROM numbers")
+    for n, fault in enumerate(("lose", "drop answer")):
+        proxy.inject(fault)
+        arneb.sql(f"DELETE FROM lake.smoke.undone WHERE n % 10 = {n}")
+    deletes = "SELECT count(*), (SELECT sum(record_count) FROM \"undone$files\" WHERE content = 1) FROM undone"
+    check("a DELETE is applied once", trino(deletes), ['8000","2000'])
 
     proxy.inject("hold before")
     client = arneb.begin(insert(3))
@@ -926,9 +1010,29 @@ def on_hive(arneb, metastore):
                 f"SELECT count(*) FROM {name} WHERE n > 100", f"DROP TABLE {name}")
     check("Hive: Spark reads the metadata", got[-1:], ["2"])
 
+    # Two that delete, one that deletes and adds, and one that rewrites.
+    theirs("DROP TABLE IF EXISTS raced; CREATE TABLE raced AS SELECT a * 100 + b AS n, a, b FROM "
+           "UNNEST(sequence(0, 9)) x(a), UNNEST(sequence(0, 99)) y(b)")
+
+    def delete(b):
+        for a in range(10):
+            while (done := arneb.psql(f"DELETE FROM lake.smoke.raced WHERE b = {b} AND a = {a}")).returncode:
+                assert "write conflict" in done.stderr, done
+
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        ours = [pool.submit(delete, b) for b in (1, 2)]
+        for a in range(4):
+            theirs(f"DELETE FROM raced WHERE b = 3 AND a = {a}; INSERT INTO raced VALUES ({1000 + a}, 99, 99)")
+        theirs("ALTER TABLE raced EXECUTE optimize")
+        for each in ours:
+            each.result()
+    left = "SELECT count(*), count(DISTINCT n), count_if(b IN (1, 2)), count_if(b = 3) FROM raced"
+    check("Hive: deletes at the same time as Trino", theirs(left), ['980","980","0","6'])
+
     run([*TRINO, "--execute", "DROP TABLE IF EXISTS hive.smoke.plain; "
          "CREATE TABLE hive.smoke.plain (n bigint)"])
     arneb.refuses("INSERT INTO lake.smoke.plain VALUES (1)", "only Iceberg tables")
+    arneb.refuses("DELETE FROM lake.smoke.plain", "DELETE from Iceberg tables")
     arneb.refuses("CREATE TABLE lake.smoke.new AS SELECT 1 AS n", "takes only INSERT")
     arneb.refuses("DROP TABLE lake.smoke.locked", "takes only INSERT")
 
@@ -960,6 +1064,7 @@ def main():
         groups = [
             pool.submit(on_server, REST, same_values, creating, bare, partitioning, column_defaults),
             pool.submit(on_server, REST, taking_turns, time_travel, deletion_vectors, refusals),
+            pool.submit(on_server, REST, deleting),
             pool.submit(on_server, REST, on_workers, server=Cluster),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
             pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),

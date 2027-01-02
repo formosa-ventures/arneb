@@ -246,6 +246,7 @@ impl Env {
         let schema = json!({"type": "struct", "schema-id": 0, "fields": columns});
         let spec = json!({"spec-id": 0, "fields": spec});
         let info = ManifestInfo {
+            content: crate::manifest::ManifestContent::Data,
             snapshot_id: 7,
             schema: &schema,
             partition_spec: &spec,

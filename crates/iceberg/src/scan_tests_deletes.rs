@@ -18,6 +18,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 
+use arneb_catalog::ROW_IDS_PROPERTY;
 use arneb_common::memory_pool::{GreedyMemoryPool, MemoryPool};
 use arneb_common::types::{ScalarValue, TableReference};
 use arneb_connectors::parquet_scan::SCAN_PARALLELISM_PROPERTY;
@@ -354,7 +355,15 @@ impl Table {
 
     /// The table, split for `parallelism` readers.
     pub(crate) async fn source(&self, parallelism: usize) -> Result<Arc<dyn DataSource>, String> {
-        let properties = HashMap::from([
+        self.source_with(parallelism, []).await
+    }
+
+    async fn source_with(
+        &self,
+        parallelism: usize,
+        more: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Arc<dyn DataSource>, String> {
+        let mut properties = HashMap::from([
             (
                 "metadata_location".to_string(),
                 format!("{BASE}/metadata/v1.json"),
@@ -364,6 +373,7 @@ impl Table {
                 parallelism.to_string(),
             ),
         ]);
+        properties.extend(more);
         create_data_source(&self.storage, &TableReference::table("t"), &properties)
             .await
             .map_err(|e| e.to_string())
@@ -596,6 +606,49 @@ async fn deletes_combine_with_filters_splits_and_projections() {
             let expected: Vec<String> = Some(id).filter(live).iter().map(i64::to_string).collect();
             assert_eq!(scan_rows(&ds, one).await, expected);
         }
+    }
+}
+
+/// Positions count rows that deletes, filters and splits leave out.
+#[tokio::test]
+async fn a_scan_says_where_its_rows_are() {
+    let all: Vec<(i64, Option<&str>)> = (0..95).map(|i| (1000 + i, Some("n"))).collect();
+    let table = Table::new(&[
+        data("a", 1, &all),
+        data("b", 1, &ABC).in_region(7),
+        positions("p", 2, &[("a", 0), ("a", 41)]),
+    ])
+    .await;
+    for parallelism in [1, 10] {
+        let row_ids = [(ROW_IDS_PROPERTY.to_owned(), "true".to_owned())];
+        let ds = table.source_with(parallelism, row_ids).await.unwrap();
+        assert_eq!(ds.schema().len(), 8);
+        let of_columns = |columns| ScanContext::default().with_projection(columns);
+        let rows = scan_rows(&ds, of_columns(vec![6, 0])).await;
+        let mut expected: Vec<String> = (0..95)
+            .filter(|i| ![0, 41].contains(i))
+            .map(|i| format!("{i}|{}", 1000 + i))
+            .chain(["0|1", "1|2", "2|3"].map(str::to_owned))
+            .collect();
+        expected.sort();
+        assert_eq!(rows, expected);
+
+        let of =
+            |id: i64| of_columns(vec![5, 6, 7]).with_filters(vec![eq(0, ScalarValue::Int64(id))]);
+        assert_eq!(
+            scan_rows(&ds, of(1042)).await,
+            [format!(
+                "{}|42|{{\"spec_id\":0,\"values\":[\"Null\"]}}",
+                uri("a")
+            )]
+        );
+        assert_eq!(
+            scan_rows(&ds, of(3)).await,
+            [format!(
+                "{}|2|{{\"spec_id\":1,\"values\":[{{\"Integer\":7}}]}}",
+                uri("b")
+            )]
+        );
     }
 }
 

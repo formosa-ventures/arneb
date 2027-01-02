@@ -43,3 +43,6 @@ pub use pipeline::{
     execute_query_with_limit, needs_admission, query_planner, scanned_tables, BatchSink,
     DistributedExecutor, RowCap,
 };
+
+#[cfg(test)]
+mod row_change_tests;

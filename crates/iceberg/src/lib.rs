@@ -18,9 +18,11 @@
 
 pub mod catalog;
 pub mod commit;
+pub mod conflicts;
 pub mod data_writer;
 pub mod datasource;
 pub(crate) mod defaults;
+mod delete_writer;
 pub(crate) mod deletes;
 pub(crate) mod deletion_vector;
 mod encoder;
@@ -46,6 +48,8 @@ pub use rest_catalog::{IcebergConnectorFactory, IcebergRestCatalog};
 
 #[cfg(test)]
 mod commit_tests;
+#[cfg(test)]
+mod delete_tests;
 #[cfg(test)]
 mod rest_tests;
 #[cfg(test)]

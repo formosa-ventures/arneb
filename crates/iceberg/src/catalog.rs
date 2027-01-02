@@ -13,12 +13,12 @@ use std::sync::Arc;
 
 use tracing::warn;
 
-use arneb_catalog::{TableProvider, TableStatistics, TableVersion};
+use arneb_catalog::{TableProvider, TableStatistics, TableVersion, ROW_IDS_PROPERTY};
 use arneb_common::error::{CatalogError, ConnectorError};
 use arneb_common::types::ColumnInfo;
 use arneb_connectors::storage::StorageRegistry;
 
-use crate::datasource::load_metadata;
+use crate::datasource::{load_metadata, row_id_columns};
 use crate::metadata::{IcebergSchema, Snapshot, TableMetadata};
 use crate::metadata_tables::{MetadataTable, MetadataTableProvider, METADATA_TABLE_PROP};
 
@@ -198,6 +198,15 @@ impl TableProvider for IcebergTableProvider {
         );
         table.canonical_name = self.canonical_name.clone();
         Ok(Some(Arc::new(table)))
+    }
+
+    fn with_row_ids(&self) -> Option<Arc<dyn TableProvider>> {
+        let mut table = self.clone();
+        let row_ids = row_id_columns().map(|(_, column)| column);
+        table.columns.extend(row_ids);
+        let marked = (ROW_IDS_PROPERTY.to_string(), "true".to_string());
+        table.properties.extend([marked]);
+        Some(Arc::new(table))
     }
 
     fn properties(&self) -> HashMap<String, String> {

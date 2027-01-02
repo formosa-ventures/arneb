@@ -4,7 +4,8 @@
 //! them in the same call, which suits tables in this process. A table in an
 //! external catalog is written in steps instead:
 //!
-//! 1. [`begin_insert`](TableWriteProvider::begin_insert) or
+//! 1. [`begin_insert`](TableWriteProvider::begin_insert),
+//!    [`begin_delete`](TableWriteProvider::begin_delete) or
 //!    [`begin_create`](TableWriteProvider::begin_create) checks the target
 //!    and returns a [`WriteHandle`];
 //! 2. one or more [`TableWriter`]s write files that no reader sees yet;
@@ -88,6 +89,27 @@ pub trait TableWriteProvider: Send + Sync + Debug {
         table: &TableReference,
         planned: &HashMap<String, String>,
     ) -> Result<WriteHandle, ConnectorError>;
+
+    /// Begins to delete rows of an existing table. The handle's schema is the
+    /// columns that [`TableProvider::with_row_ids`] adds to the table, and a
+    /// row given to a writer stands for the row of the table to delete.
+    /// `planned` is as for [`begin_insert`](Self::begin_insert), and names the
+    /// state of the table that the rows were read from: a commit after which
+    /// they could not all be found there any more is a
+    /// [`ConnectorError::WriteConflict`].
+    ///
+    /// [`TableProvider::with_row_ids`]: arneb_catalog::TableProvider::with_row_ids
+    async fn begin_delete(
+        &self,
+        query_id: QueryId,
+        table: &TableReference,
+        planned: &HashMap<String, String>,
+    ) -> Result<WriteHandle, ConnectorError> {
+        let _ = (query_id, planned);
+        Err(ConnectorError::UnsupportedOperation(format!(
+            "DELETE: rows of '{table}' cannot be deleted"
+        )))
+    }
 
     /// Begins a new table with the columns `schema`. The table does not
     /// exist until the commit, which may have no files; one that exists already is

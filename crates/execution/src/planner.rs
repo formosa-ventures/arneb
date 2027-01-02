@@ -228,9 +228,11 @@ impl ExecutionContext {
     ) -> Option<(String, &Arc<dyn DataSource>)> {
         let key = arneb_planner::scan_name(table, properties);
         let source = self.data_sources.get(&key).or_else(|| {
-            // Never the table's current state in place of a past one.
-            let past = properties.contains_key(arneb_planner::TABLE_VERSION_PROPERTY);
-            (!past)
+            // Never the table's current state in place of a past one, or the
+            // table without its row IDs.
+            let other = properties.contains_key(arneb_planner::TABLE_VERSION_PROPERTY)
+                || properties.contains_key(arneb_planner::ROW_IDS_PROPERTY);
+            (!other)
                 .then(|| self.data_sources.get(&table.table))
                 .flatten()
         })?;

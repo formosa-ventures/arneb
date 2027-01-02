@@ -452,7 +452,7 @@ fn is_untyped_string_literal(expr: &PlanExpr) -> bool {
     )
 }
 
-fn is_numeric_type(t: &DataType) -> bool {
+pub(crate) fn is_numeric_type(t: &DataType) -> bool {
     matches!(
         t,
         DataType::Int8

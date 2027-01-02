@@ -471,7 +471,7 @@ impl ScalarFunction for DateTruncFunction {
 
 // -- DATE_ADD --
 
-fn add_months_days(days: i32, months: i64) -> Result<i32, ExecutionError> {
+pub(crate) fn add_months_days(days: i32, months: i64) -> Result<i32, ExecutionError> {
     let epoch = NaiveDate::from_ymd_opt(1970, 1, 1).expect("epoch");
     let d = epoch
         .checked_add_signed(chrono::Duration::days(days as i64))

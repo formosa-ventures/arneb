@@ -1516,6 +1516,12 @@ pub struct WindowFunctionDef {
     pub frame: ast::WindowFrame,
     /// Whether LAG, LEAD, FIRST_VALUE, LAST_VALUE and NTH_VALUE skip NULL values.
     pub ignore_nulls: bool,
+    /// Whether an aggregate reads each value once (`count(DISTINCT x)`).
+    pub distinct: bool,
+    /// The order in which `array_agg(x ORDER BY ...)` reads its frame, as
+    /// `(ascending, nulls first)` per key. The keys are the last ones of
+    /// `args`.
+    pub arg_order: Vec<(bool, bool)>,
     /// Output column name.
     pub output_name: String,
 }

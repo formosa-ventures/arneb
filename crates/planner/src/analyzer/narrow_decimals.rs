@@ -229,10 +229,15 @@ fn collect_decimal_carry_and_blocks(
                 }
             }
         }
+        LogicalPlan::Window { input, functions } => {
+            for expr in functions.iter().flat_map(|function| &function.args) {
+                block_expr_sources(expr, input, blocked);
+            }
+            collect_decimal_carry_and_blocks(input, carried_by_parent, carried, blocked);
+        }
         LogicalPlan::Limit { input, .. }
         | LogicalPlan::Explain { input, .. }
         | LogicalPlan::Distinct { input }
-        | LogicalPlan::Window { input, .. }
         | LogicalPlan::AssignUniqueId { input, .. } => {
             collect_decimal_carry_and_blocks(input, carried_by_parent, carried, blocked);
         }

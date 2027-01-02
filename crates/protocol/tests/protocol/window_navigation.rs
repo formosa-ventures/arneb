@@ -204,7 +204,6 @@ async fn invalid_calls_are_rejected() {
             "does not take a frame clause",
         ),
         ("lag() OVER (ORDER BY id)", "wrong number of arguments"),
-        ("lag(v, id) OVER (ORDER BY id)", "must be a constant"),
         ("lag(v, 1.5) OVER (ORDER BY id)", "must be an integer"),
         ("lag(v, -1) OVER (ORDER BY id)", "must be at least 0"),
         ("lag(v, NULL) OVER (ORDER BY id)", "must not be NULL"),
@@ -234,8 +233,8 @@ async fn invalid_calls_are_rejected() {
         ),
         ("array_agg(v) IGNORE NULLS", "without an OVER clause"),
         (
-            "sum(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW)",
-            "window frame clause",
+            "sum(v) OVER (ORDER BY id RANGE BETWEEN v PRECEDING AND CURRENT ROW)",
+            "must be an integer, decimal or interval literal",
         ),
         (
             "sum(v) OVER (ORDER BY id ROWS BETWEEN v PRECEDING AND CURRENT ROW)",

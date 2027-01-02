@@ -223,13 +223,15 @@ impl Accumulator for NthValueAccumulator {
 /// The NTH_VALUE column of `batch`, which holds whole partitions, those at
 /// `partitions`. `values` is the function's argument over the batch, and
 /// `changed` the rows that are no peers of the one before, if its frame ends
-/// with the peers of the current row.
+/// with the peers of the current row. `frames` are the rows of each row's
+/// frame if that is one of [`super::frames`].
 pub(super) fn nth_value_column(
     func: &WindowFunctionDef,
     batch: &RecordBatch,
     values: &ArrayRef,
     partitions: impl Iterator<Item = (usize, usize)>,
     changed: &[bool],
+    frames: &[Range<usize>],
 ) -> Result<ArrayRef, ExecutionError> {
     let positions = expression::evaluate(&func.args[1], batch, None)?;
     let positions = cast_strict(&positions, &ArrowDataType::Int64)?;
@@ -254,11 +256,8 @@ pub(super) fn nth_value_column(
     let mut rows = Vec::with_capacity(batch.num_rows());
     for (start, end) in partitions {
         let mut peer_end = start;
+        #[allow(clippy::needless_range_loop)] // `frames` is empty for the other frames
         for row in start..end {
-            let clamp = |offset: i64| {
-                let row = (row as i64).saturating_add(offset);
-                row.clamp(start as i64, end as i64) as usize
-            };
             let frame = match func.frame {
                 WindowFrame::Rows => start..row + 1,
                 WindowFrame::Range if !changed.is_empty() => {
@@ -268,13 +267,9 @@ pub(super) fn nth_value_column(
                     start..peer_end
                 }
                 WindowFrame::Range | WindowFrame::Partition => start..end,
-                WindowFrame::RowsBetween {
-                    start: first,
-                    end: last,
-                } => {
-                    first.map_or(start, clamp)
-                        ..last.map_or(end, |last| clamp(last.saturating_add(1)))
-                }
+                WindowFrame::RowsBetween { .. }
+                | WindowFrame::GroupsBetween { .. }
+                | WindowFrame::RangeBetween { .. } => frames[row].clone(),
             };
             rows.push(nth(row, frame)?);
         }
@@ -337,30 +332,49 @@ pub(super) fn ntile_column(
     Ok(Arc::new(column))
 }
 
-/// The offset of a LAG or LEAD, 1 if it has none. The planner allows only
-/// constants, so the first row of `batch` has it.
+/// Whether every row of a LAG or LEAD has the same offset.
+pub(super) fn has_one_offset(func: &WindowFunctionDef) -> bool {
+    let mut constant = true;
+    if let Some(offset) = func.args.get(1) {
+        arneb_planner::cost::visit_columns(offset, &mut |_, _| constant = false);
+    }
+    constant
+}
+
+/// The offset of a LAG or LEAD that [`has_one_offset`], 1 if it has none.
 pub(super) fn lag_offset(
     func: &WindowFunctionDef,
     batch: &RecordBatch,
 ) -> Result<usize, ExecutionError> {
+    Ok(lag_offsets(func, &batch.slice(0, 1))?[0])
+}
+
+/// The offset of a LAG or LEAD for each row of `batch`.
+pub(super) fn lag_offsets(
+    func: &WindowFunctionDef,
+    batch: &RecordBatch,
+) -> Result<Vec<usize>, ExecutionError> {
     let Some(offset) = func.args.get(1) else {
-        return Ok(1);
+        return Ok(vec![1; batch.num_rows()]);
     };
-    let offset = expression::evaluate(offset, &batch.slice(0, 1), None)?;
-    let offset = cast_strict(&offset, &ArrowDataType::Int64)?;
-    if offset.is_null(0) {
+    let offsets = expression::evaluate(offset, batch, None)?;
+    let offsets = cast_strict(&offsets, &ArrowDataType::Int64)?;
+    if offsets.null_count() > 0 {
         return Err(invalid_argument(format!(
             "the offset of {} must not be NULL",
             func.name
         )));
     }
-    let offset = offset.as_primitive::<Int64Type>().value(0);
-    usize::try_from(offset).map_err(|_| {
-        invalid_argument(format!(
-            "the offset of {} must be at least 0, not {offset}",
-            func.name
-        ))
-    })
+    let offsets = offsets.as_primitive::<Int64Type>().values().iter();
+    let offsets = offsets.map(|&offset| {
+        usize::try_from(offset).map_err(|_| {
+            invalid_argument(format!(
+                "the offset of {} must be at least 0, not {offset}",
+                func.name
+            ))
+        })
+    });
+    offsets.collect()
 }
 
 fn invalid_argument(message: String) -> ExecutionError {
@@ -473,12 +487,12 @@ impl ValueQueue {
 
     /// Where each row finds its value, as `interleave` takes it: the chunk,
     /// counted from 1, and the place in it. `None` if it is outside of the
-    /// row's partition. `partitions` has the partition number of each row
+    /// row's partition, or the row itself (offset 0). `partitions` has the partition number of each row
     /// from `first_row` on.
     fn locate(
         &self,
         lead: bool,
-        offset: usize,
+        offsets: impl Fn(usize) -> usize,
         first_row: u64,
         partitions: &[u64],
     ) -> Vec<Option<(usize, usize)>> {
@@ -499,12 +513,17 @@ impl ValueQueue {
         partitions
             .iter()
             .zip(first_row..)
-            .map(|(&partition, row)| {
+            .enumerate()
+            .map(|(i, (&partition, row))| {
                 while rows
                     .next_if(|&&r| if lead { r <= row } else { r < row })
                     .is_some()
                 {
                     passed += 1;
+                }
+                let offset = offsets(i);
+                if offset == 0 {
+                    return None;
                 }
                 let index = if lead {
                     passed.checked_add(offset - 1)
@@ -520,7 +539,7 @@ impl ValueQueue {
 
 /// The LAG or LEAD column of `batch`, whose first row is `first_row`.
 /// `values` is the function's argument over the batch; `queue` has the
-/// values around it, as far as `offset` reaches.
+/// values around it, as far as the offsets reach.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn lag_or_lead(
     func: &WindowFunctionDef,
@@ -530,16 +549,19 @@ pub(super) fn lag_or_lead(
     queue: &ValueQueue,
     first_row: u64,
     partitions: &[u64],
-    offset: usize,
+    offsets: impl Fn(usize) -> usize,
 ) -> Result<ArrayRef, ExecutionError> {
-    if offset == 0 {
-        return Ok(values.clone());
-    }
     let lead = func.name.eq_ignore_ascii_case("LEAD");
-    let places = queue.locate(lead, offset, first_row, partitions);
+    let mut places = queue.locate(lead, &offsets, first_row, partitions);
+    for (row, place) in places.iter_mut().enumerate() {
+        if offsets(row) == 0 {
+            *place = Some((queue.chunks.len() + 1, row));
+        }
+    }
     let null = new_null_array(output_type, 1);
     let sources: Vec<&dyn Array> = std::iter::once(null.as_ref())
         .chain(queue.chunks.iter().map(|c| c.values.as_ref()))
+        .chain(std::iter::once(values.as_ref()))
         .collect();
     let indices: Vec<(usize, usize)> = places.iter().map(|p| p.unwrap_or((0, 0))).collect();
     let column = arrow::compute::interleave(&sources, &indices)?;

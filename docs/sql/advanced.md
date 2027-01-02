@@ -192,9 +192,9 @@ SELECT
 FROM monthly_revenue;
 ```
 
-As in Trino, both need an `ORDER BY` and take no frame clause, `offset` must
-be at least 0 and not NULL. Unlike in Trino, `offset` must be a constant, not a
-column.
+As in Trino, both need an `ORDER BY` and take no frame clause, and `offset` must
+be at least 0 and not NULL. If `offset` is a column, a partition has to fit in
+memory.
 
 #### FIRST_VALUE and LAST_VALUE
 
@@ -261,6 +261,26 @@ SELECT
 FROM employees;
 ```
 
+So can the other aggregates, with `DISTINCT` and with the `ORDER BY` of
+`ARRAY_AGG` and `LISTAGG`, but not `PERCENTILE_CONT` and `PERCENTILE_DISC`:
+
+```sql
+SELECT
+    order_date,
+    COUNT(DISTINCT customer_id) OVER (ORDER BY order_date) AS customers_so_far,
+    STDDEV(amount) OVER (ORDER BY order_date ROWS 29 PRECEDING) AS spread,
+    MAX_BY(order_id, amount) OVER (PARTITION BY customer_id) AS largest_order,
+    LISTAGG(status, ',') WITHIN GROUP (ORDER BY order_id)
+        OVER (PARTITION BY customer_id) AS statuses
+FROM orders;
+```
+
+`DISTINCT` aggregates, `ARRAY_AGG`, `LISTAGG`, `APPROX_DISTINCT` and
+`APPROX_PERCENTILE` read each frame again unless it contains the one before
+it, so a long frame whose start moves takes long. `ARRAY_AGG` and `LISTAGG`
+make one array for each row. A query with one of these fails if a partition
+does not fit in memory.
+
 ### Window with ORDER BY
 
 When ORDER BY is specified, aggregate window functions compute a running total:
@@ -282,9 +302,12 @@ frame:
 |-------|------|
 | `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (default) | From the start of the partition to the last row that ties with the current one on the `ORDER BY` key |
 | `ROWS BETWEEN <start> AND <end>` | From row to row, even when rows tie. An end is `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`, `n FOLLOWING` or `UNBOUNDED FOLLOWING`, where `n` is an integer literal |
+| `RANGE BETWEEN <start> AND <end>` | The rows whose `ORDER BY` key is at most `n` below or above that of the current row. `n` is an integer or decimal literal for a numeric key and an interval for a date or timestamp, and the window needs exactly one key |
+| `GROUPS BETWEEN <start> AND <end>` | From group to group, where a group is the rows that tie |
 | `RANGE BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING` | The whole partition |
 
-`ROWS n PRECEDING` is short for `ROWS BETWEEN n PRECEDING AND CURRENT ROW`.
+`ROWS n PRECEDING` is short for `ROWS BETWEEN n PRECEDING AND CURRENT ROW`, and
+so for `RANGE` and `GROUPS`.
 
 A moving average over the last seven rows:
 
@@ -294,6 +317,21 @@ SELECT
     AVG(amount) OVER (ORDER BY order_date ROWS BETWEEN 6 PRECEDING AND CURRENT ROW) AS moving_avg
 FROM daily_orders;
 ```
+
+A `RANGE` frame counts time instead of rows, so days without an order do not
+matter:
+
+```sql
+SELECT
+    order_date,
+    SUM(amount) OVER (
+        ORDER BY order_date RANGE BETWEEN INTERVAL '6' DAY PRECEDING AND CURRENT ROW
+    ) AS last_7_days
+FROM orders;
+```
+
+With an offset, a row whose key is `NULL` has the other `NULL` rows as its
+frame, and `CURRENT ROW` includes the rows that tie with it.
 
 A frame without rows gives `NULL`, and 0 for `COUNT`. Near the ends of the
 partition a frame has fewer rows.
@@ -309,10 +347,12 @@ SELECT
 FROM orders;
 ```
 
-Other `RANGE` frames, such as `RANGE BETWEEN INTERVAL '7' DAY PRECEDING AND
-CURRENT ROW`, and `GROUPS` frames are rejected. A partition that does not fit
-in memory is spilled to disk, except under a frame that starts after the start
-of the partition and ends at `UNBOUNDED FOLLOWING`: that query fails. So does
+An offset that is a column or another expression is rejected. Offsets of
+months or years need a date or a timestamp without time zone. A partition that
+does not fit in memory is spilled to disk, except under a frame that starts
+after the start of the partition and ends at `UNBOUNDED FOLLOWING`, and under
+`RANGE` and `GROUPS` frames other than the default and the whole partition:
+that query fails. So does
 one with an `NTH_VALUE` whose frame starts after the start of the partition or
 whose `n` is not a constant.
 

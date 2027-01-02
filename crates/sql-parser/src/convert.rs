@@ -1930,6 +1930,10 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         }
         _ => func.name.to_string(),
     };
+    // The standard's name.
+    if name.eq_ignore_ascii_case("EVERY") {
+        name = "BOOL_AND".to_string();
+    }
     let name_upper = name.to_uppercase();
     clauses::check_function(&name, &func)?;
 
@@ -2175,56 +2179,69 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         args = filtered_aggregate_args(&name, args, convert_expr(*condition)?, span)?;
     }
 
-    // Check for window function (OVER clause)
-    if let Some(over) = func.over {
-        if !agg_order_by.is_empty() {
-            return Err(ParseError::UnsupportedFeature(format!(
-                "ORDER BY inside {name}(...) in a window function"
-            )));
-        }
-        let spec = match over {
-            sp::WindowType::WindowSpec(spec) => resolve_window_spec(spec)?,
-            sp::WindowType::NamedWindow(name) => named_window(&name)?,
-        };
-        let frame = spec.window_frame.map(convert_window_frame).transpose()?;
-        if is_distinct {
-            return Err(ParseError::UnsupportedFeature(
-                "DISTINCT in window function arguments".to_string(),
-            ));
-        }
-        let partition_by = spec
-            .partition_by
-            .into_iter()
-            .map(convert_expr)
-            .collect::<Result<Vec<_>, _>>()?;
-        let order_by = spec
-            .order_by
-            .into_iter()
-            .map(convert_order_by_expr)
-            .collect::<Result<Vec<_>, _>>()?;
-        let plain_args = args
-            .into_iter()
-            .filter_map(|a| match a {
-                ast::FunctionArg::Unnamed(e) => Some(e),
-                ast::FunctionArg::Wildcard => None,
-            })
-            .collect();
-        return Ok(ast::Expr::WindowFunction {
-            name,
-            args: plain_args,
-            partition_by,
-            order_by,
-            ignore_nulls,
-            frame,
-            span,
-        });
-    }
-
-    Ok(ast::Expr::Function {
+    let call = ast::Expr::Function {
         name,
         args,
         distinct: is_distinct,
         order_by: agg_order_by,
+        span,
+    };
+    match func.over {
+        Some(over) => window_call(call, over, ignore_nulls),
+        None => Ok(call),
+    }
+}
+
+/// The function call `call` with its `OVER` clause.
+fn window_call(
+    call: ast::Expr,
+    over: sp::WindowType,
+    ignore_nulls: bool,
+) -> Result<ast::Expr, ParseError> {
+    let ast::Expr::Function {
+        name,
+        args,
+        distinct,
+        order_by: arg_order,
+        span,
+    } = call
+    else {
+        unreachable!("OVER follows a function call");
+    };
+    let spec = match over {
+        sp::WindowType::WindowSpec(spec) => resolve_window_spec(spec)?,
+        sp::WindowType::NamedWindow(name) => named_window(&name)?,
+    };
+    let frame = spec
+        .window_frame
+        .map(|frame| convert_window_frame(frame, !spec.order_by.is_empty()))
+        .transpose()?;
+    let partition_by = spec
+        .partition_by
+        .into_iter()
+        .map(convert_expr)
+        .collect::<Result<Vec<_>, _>>()?;
+    let order_by = spec
+        .order_by
+        .into_iter()
+        .map(convert_order_by_expr)
+        .collect::<Result<Vec<_>, _>>()?;
+    let args = args
+        .into_iter()
+        .filter_map(|a| match a {
+            ast::FunctionArg::Unnamed(e) => Some(e),
+            ast::FunctionArg::Wildcard => None,
+        })
+        .collect();
+    Ok(ast::Expr::WindowFunction {
+        name,
+        args,
+        distinct,
+        arg_order: arg_order.into_boxed_slice(),
+        partition_by,
+        order_by,
+        ignore_nulls,
+        frame,
         span,
     })
 }
@@ -2320,9 +2337,12 @@ fn filtered_aggregate_args(
     Ok(filtered)
 }
 
-/// The frames of `ROWS`, with ends any constant number of rows from the
-/// current one, and those of `RANGE` and `GROUPS` that Arneb runs.
-fn convert_window_frame(frame: sp::WindowFrame) -> Result<ast::WindowFrame, ParseError> {
+/// A frame, with ends any constant distance from the current row. `ordered`:
+/// the window has an ORDER BY.
+fn convert_window_frame(
+    frame: sp::WindowFrame,
+    ordered: bool,
+) -> Result<ast::WindowFrame, ParseError> {
     use sp::{WindowFrameBound as Bound, WindowFrameUnits as Units};
     let sp::WindowFrame {
         units,
@@ -2347,13 +2367,83 @@ fn convert_window_frame(frame: sp::WindowFrame) -> Result<ast::WindowFrame, Pars
             (None, Some(0)) => Ok(ast::WindowFrame::Rows),
             (start, end) => Ok(ast::WindowFrame::RowsBetween { start, end }),
         },
-        _ => Err(ParseError::UnsupportedFeature(
-            "this window frame clause: RANGE frames start at UNBOUNDED PRECEDING and end at \
-             CURRENT ROW or UNBOUNDED FOLLOWING, and GROUPS frames are the whole partition; ROWS \
-             frames may start and end at any row"
-                .to_string(),
-        )),
+        (Units::Range, start, end) => range_frame(start, end, ordered),
+        (Units::Groups, start, end) => match (frame_offset(start)?, frame_offset(end)?) {
+            (None, Some(0)) => Ok(ast::WindowFrame::Range),
+            (Some(n), _) | (_, Some(n)) if n != 0 && !ordered => {
+                invalid("a GROUPS frame with an offset needs an ORDER BY")
+            }
+            (start, end) => Ok(ast::WindowFrame::GroupsBetween { start, end }),
+        },
     }
+}
+
+/// A `RANGE` frame other than the default and the whole partition.
+fn range_frame(
+    start: sp::WindowFrameBound,
+    end: sp::WindowFrameBound,
+    ordered: bool,
+) -> Result<ast::WindowFrame, ParseError> {
+    use ast::RangeBound as Bound;
+    let (start, end) = (range_bound(start)?, range_bound(end)?);
+    let has_offset = matches!(start, Bound::Offset(_)) || matches!(end, Bound::Offset(_));
+    if has_offset && !ordered {
+        return Err(ParseError::InvalidSyntax(
+            "window frame: a RANGE frame with an offset needs an ORDER BY".to_string(),
+        ));
+    }
+    if has_offset {
+        return Ok(ast::WindowFrame::RangeBetween { start, end });
+    }
+    // Without an offset the frame ends with whole groups of ties.
+    let group = |bound| (bound == Bound::CurrentRow).then_some(0);
+    Ok(ast::WindowFrame::GroupsBetween {
+        start: group(start),
+        end: group(end),
+    })
+}
+
+fn range_bound(bound: sp::WindowFrameBound) -> Result<ast::RangeBound, ParseError> {
+    use ast::{RangeBound, RangeOffset};
+    let (offset, sign) = match bound {
+        sp::WindowFrameBound::CurrentRow => return Ok(RangeBound::CurrentRow),
+        sp::WindowFrameBound::Preceding(None) | sp::WindowFrameBound::Following(None) => {
+            return Ok(RangeBound::Unbounded)
+        }
+        sp::WindowFrameBound::Preceding(Some(offset)) => (offset, -1),
+        sp::WindowFrameBound::Following(Some(offset)) => (offset, 1),
+    };
+    let text = offset.to_string();
+    let converted = match *offset {
+        sp::Expr::Value(value) => match convert_value(value.value)? {
+            ScalarValue::Int64(value) => Some(RangeOffset::Number {
+                value: sign * value,
+                scale: 0,
+            }),
+            ScalarValue::Decimal128 { value, scale, .. } => i64::try_from(value)
+                .ok()
+                .zip(u8::try_from(scale).ok())
+                .map(|(value, scale)| RangeOffset::Number {
+                    value: sign * value,
+                    scale,
+                }),
+            _ => None,
+        },
+        sp::Expr::Interval(interval) => {
+            let (count, unit) = interval_parts(&interval)?;
+            (count >= 0).then_some(RangeOffset::Interval {
+                count: sign * count,
+                unit,
+            })
+        }
+        _ => None,
+    };
+    converted.map(RangeBound::Offset).ok_or_else(|| {
+        ParseError::UnsupportedFeature(format!(
+            "window frame offset {text}: it must be an integer, decimal or interval literal of \
+             at least 0"
+        ))
+    })
 }
 
 /// The end of a `ROWS` frame, counted from the current row; `None` if it is
@@ -2523,11 +2613,6 @@ fn convert_listagg(
     filter: Option<Box<sp::Expr>>,
     span: Span,
 ) -> Result<ast::Expr, ParseError> {
-    if func.over.is_some() {
-        return Err(ParseError::UnsupportedFeature(
-            "listagg(...) as a window function".to_string(),
-        ));
-    }
     if within_group.is_empty() {
         return Err(ParseError::InvalidSyntax(
             "listagg requires WITHIN GROUP (ORDER BY ...)".to_string(),
@@ -2597,7 +2682,7 @@ fn convert_listagg(
         .into_iter()
         .map(convert_order_by_expr)
         .collect::<Result<Vec<_>, _>>()?;
-    let values = ast::Expr::Function {
+    let mut values = ast::Expr::Function {
         name: "ARRAY_AGG".to_string(),
         args: filtered_aggregate_args(
             "ARRAY_AGG",
@@ -2609,6 +2694,9 @@ fn convert_listagg(
         order_by,
         span,
     };
+    if let Some(over) = func.over {
+        values = window_call(values, over, false)?;
+    }
     Ok(ast::Expr::Function {
         name: "ARRAY_JOIN".to_string(),
         args: vec![

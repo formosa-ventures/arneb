@@ -1,13 +1,15 @@
-//! Aggregates over a `ROWS` frame that does not start at the start of the
-//! partition or ends elsewhere than at the current row, such as `ROWS
-//! BETWEEN 6 PRECEDING AND CURRENT ROW`. The in-memory path and the pass
+//! Aggregates over a frame that does not start at the start of the
+//! partition or ends elsewhere than at the current row or its peers, such as
+//! `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`. The in-memory path and the pass
 //! over a spilled partition share this code.
 
 use std::collections::VecDeque;
+use std::ops::Range;
 
 use arneb_common::error::ExecutionError;
 use arneb_common::types::ScalarValue;
 use arneb_planner::WindowFunctionDef;
+use arneb_sql_parser::ast::{RangeBound, WindowFrame};
 use arrow::array::{Array, ArrayRef};
 use arrow::datatypes::DataType as ArrowDataType;
 
@@ -123,10 +125,16 @@ impl SlidingFrame {
 
     /// The aggregate for `row`, once the rows its frame reaches are added.
     pub(super) fn evaluate(&mut self, row: i64) -> Result<ScalarValue, ExecutionError> {
-        let Some(start) = self.start else {
+        let start = self.start.map(|start| row.saturating_add(start));
+        self.evaluate_from(start)
+    }
+
+    /// The aggregate of the rows from `start` on that are added, or of all
+    /// of them if the frame starts with the partition.
+    fn evaluate_from(&mut self, start: Option<i64>) -> Result<ScalarValue, ExecutionError> {
+        let Some(start) = start else {
             return self.back_total.evaluate();
         };
-        let start = row.saturating_add(start);
         while self.first < start.min(self.next) {
             self.pop()?;
         }
@@ -150,55 +158,91 @@ impl SlidingFrame {
 }
 
 /// Bytes a [`SlidingFrame`] holds at most over partitions of `rows` rows.
-pub(super) fn frame_bytes(start: Option<i64>, end: Option<i64>, rows: usize) -> usize {
-    let (Some(start), Some(end)) = (start, end) else {
-        return 0;
+pub(super) fn frame_bytes(frame: WindowFrame, rows: usize) -> usize {
+    let width = match frame {
+        WindowFrame::RowsBetween {
+            start: Some(start),
+            end: Some(end),
+        } => end.saturating_sub(start).saturating_add(1).max(0),
+        WindowFrame::GroupsBetween {
+            start: Some(_),
+            end: Some(_),
+        } => i64::MAX,
+        WindowFrame::RangeBetween { start, end }
+            if start != RangeBound::Unbounded && end != RangeBound::Unbounded =>
+        {
+            i64::MAX
+        }
+        _ => 0,
     };
-    let width = end.saturating_sub(start).saturating_add(1).max(0);
     // A vector may have room for twice its length.
     rows.min(usize::try_from(width).unwrap_or(usize::MAX))
         .saturating_mul(2 * ACCUMULATOR_BYTES)
 }
 
-/// The aggregate of each row of the partition at `partition` of `values`.
+/// Whether `frame` starts with the partition, and whether it ends with it.
+pub(super) fn unbounded(frame: WindowFrame) -> (bool, bool) {
+    match frame {
+        WindowFrame::RowsBetween { start, end } | WindowFrame::GroupsBetween { start, end } => {
+            (start.is_none(), end.is_none())
+        }
+        WindowFrame::RangeBetween { start, end } => {
+            (start == RangeBound::Unbounded, end == RangeBound::Unbounded)
+        }
+        WindowFrame::Range | WindowFrame::Rows => (true, false),
+        WindowFrame::Partition => (true, true),
+    }
+}
+
+/// The aggregate of each row of the partition at `partition` of `values`,
+/// whose rows have the frames `frames`.
 pub(super) fn partition_values(
     func: &WindowFunctionDef,
     values: &ArrayRef,
-    partition: std::ops::Range<usize>,
-    start: Option<i64>,
-    end: Option<i64>,
+    partition: Range<usize>,
+    frames: &[Range<usize>],
     out: &mut Vec<ScalarValue>,
 ) -> Result<(), ExecutionError> {
-    let rows = partition.len();
-    let Some(end) = end else {
-        return tail_values(func, values, partition, start.unwrap_or(i64::MIN), out);
-    };
-    let mut frame = SlidingFrame::new(func, start, end)?;
-    frame.start_partition(0);
-    let mut pushed = 0;
-    for row in 0..rows as i64 {
-        while pushed < rows && frame.wants_next(row) {
-            frame.push(&values.slice(partition.start + pushed, 1))?;
+    let (from_start, to_end) = unbounded(func.frame);
+    if to_end {
+        return tail_values(func, values, partition, frames, out);
+    }
+    let longest = frames.iter().map(Range::len).max().unwrap_or(0);
+    let mut sliding = SlidingFrame::new(func, (!from_start).then_some(0), 0)?;
+    sliding.row_by_row = !from_start && longest as i64 <= ROW_BY_ROW;
+    sliding.start_partition(partition.start as i64);
+    let mut pushed = partition.start;
+    let mut last: Option<(&Range<usize>, ScalarValue)> = None;
+    for frame in frames {
+        // Peers have the same frame.
+        if let Some((_, value)) = last.as_ref().filter(|(before, _)| *before == frame) {
+            out.push(value.clone());
+            continue;
+        }
+        while pushed < frame.end {
+            sliding.push(&values.slice(pushed, 1))?;
             pushed += 1;
         }
-        out.push(frame.evaluate(row)?);
+        let value = sliding.evaluate_from((!from_start).then_some(frame.start as i64))?;
+        out.push(value.clone());
+        last = Some((frame, value));
     }
     Ok(())
 }
 
-/// [`partition_values`] of a frame that ends with the partition: totals from
+/// [`partition_values`] of frames that end with the partition: totals from
 /// each row to the end, built from the end.
 fn tail_values(
     func: &WindowFunctionDef,
     values: &ArrayRef,
-    partition: std::ops::Range<usize>,
-    start: i64,
+    partition: Range<usize>,
+    frames: &[Range<usize>],
     out: &mut Vec<ScalarValue>,
 ) -> Result<(), ExecutionError> {
-    let rows = partition.len();
+    let (rows, end) = (partition.len(), partition.end);
     let mut tail = window_accumulator(func)?;
-    let empty = tail.evaluate()?;
-    let mut totals = Vec::with_capacity(rows);
+    let mut totals = Vec::with_capacity(rows + 1);
+    totals.push(tail.evaluate()?);
     for row in partition.rev() {
         let mut one = window_accumulator(func)?;
         one.update_batch(&values.slice(row, 1))?;
@@ -206,14 +250,7 @@ fn tail_values(
         tail = one;
         totals.push(tail.evaluate()?);
     }
-    out.extend((0..rows as i64).map(|row| {
-        let first = usize::try_from(row.saturating_add(start)).unwrap_or(0);
-        if first < rows {
-            totals[rows - 1 - first].clone()
-        } else {
-            empty.clone()
-        }
-    }));
+    out.extend(frames.iter().map(|frame| totals[end - frame.start].clone()));
     Ok(())
 }
 

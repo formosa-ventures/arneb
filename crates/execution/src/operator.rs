@@ -2623,6 +2623,29 @@ impl AggrInfo {
     }
 }
 
+/// The input column of the aggregate `name` over `batch`, as the accumulator
+/// of [`aggregate::create_accumulator`] takes it. The ORDER BY keys of the
+/// call are the last ones of `args`, in the directions `order`.
+pub(crate) fn aggregate_input(
+    name: &str,
+    args: &[PlanExpr],
+    order: &[(bool, bool)],
+    batch: &RecordBatch,
+) -> Result<ArrayRef, ExecutionError> {
+    let (args, keys) = args.split_at(args.len() - order.len());
+    let keys = keys.iter().cloned().zip(order);
+    let info = AggrInfo {
+        name: name.to_string(),
+        args: args.to_vec(),
+        is_count_star: false,
+        distinct: false,
+        order: keys
+            .map(|(key, &(asc, nulls_first))| (key, asc, nulls_first))
+            .collect(),
+    };
+    info.eval_arg(batch)
+}
+
 fn parse_agg_spill(value: &str) -> Option<bool> {
     match value.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),

@@ -135,7 +135,7 @@ async fn calls_that_cannot_run_are_refused() {
             "listagg(DISTINCT 'x') WITHIN GROUP (ORDER BY v)",
             "DISTINCT",
         ),
-        ("max_by(a, b) OVER ()", "not supported"),
+        ("max_by(a) OVER ()", "two arguments"),
     ] {
         let error = plan_error(&format!("SELECT {sql} FROM s")).await;
         assert!(error.contains(needle), "{sql}: {error}");

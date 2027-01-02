@@ -441,6 +441,10 @@ pub enum Expr {
         name: String,
         /// Function arguments.
         args: Vec<Expr>,
+        /// Whether `DISTINCT` stands before the arguments.
+        distinct: bool,
+        /// `ORDER BY` behind the arguments, as in `array_agg(x ORDER BY y)`.
+        arg_order: Box<[OrderByExpr]>,
         /// PARTITION BY expressions.
         partition_by: Vec<Expr>,
         /// ORDER BY expressions.
@@ -534,7 +538,7 @@ pub enum Expr {
 }
 
 /// The unit of an [`Expr::Interval`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum IntervalUnit {
     /// Years.
     Year,
@@ -944,6 +948,75 @@ pub enum WindowFrame {
         /// `None`: `UNBOUNDED FOLLOWING`.
         end: Option<i64>,
     },
+    /// A `GROUPS` frame that is none of the above, its ends counted like
+    /// those of `RowsBetween` but in groups of rows that tie on ORDER BY. Also
+    /// a `RANGE` frame from the current row to `UNBOUNDED FOLLOWING`.
+    GroupsBetween {
+        /// `None`: `UNBOUNDED PRECEDING`.
+        start: Option<i64>,
+        /// `None`: `UNBOUNDED FOLLOWING`.
+        end: Option<i64>,
+    },
+    /// A `RANGE` frame with an offset: the rows whose ORDER BY key is at most
+    /// so far from that of the current row.
+    RangeBetween {
+        /// Where it starts.
+        start: RangeBound,
+        /// Where it ends.
+        end: RangeBound,
+    },
+}
+
+/// An end of a [`WindowFrame::RangeBetween`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum RangeBound {
+    /// `UNBOUNDED PRECEDING` or `UNBOUNDED FOLLOWING`.
+    Unbounded,
+    /// `CURRENT ROW`: the first or the last row that ties with it.
+    CurrentRow,
+    /// `n PRECEDING`, as a negative offset, or `n FOLLOWING`.
+    Offset(RangeOffset),
+}
+
+/// A distance between ORDER BY keys, negative for `PRECEDING`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub enum RangeOffset {
+    /// `value / 10^scale`.
+    Number {
+        /// The digits.
+        value: i64,
+        /// How many of them are after the decimal point.
+        scale: u8,
+    },
+    /// An interval.
+    Interval {
+        /// How many units.
+        count: i64,
+        /// The unit.
+        unit: IntervalUnit,
+    },
+}
+
+impl fmt::Display for RangeOffset {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let negative = match *self {
+            Self::Number { value, scale } => {
+                let unit = 10u64.saturating_pow(u32::from(scale));
+                let (whole, part) = (value.unsigned_abs() / unit, value.unsigned_abs() % unit);
+                write!(f, "{whole}")?;
+                if scale > 0 {
+                    write!(f, ".{part:0width$}", width = usize::from(scale))?;
+                }
+                value < 0
+            }
+            Self::Interval { count, unit } => {
+                let unit = unit.name().to_uppercase();
+                write!(f, "INTERVAL '{}' {unit}", count.unsigned_abs())?;
+                count < 0
+            }
+        };
+        f.write_str(if negative { " PRECEDING" } else { " FOLLOWING" })
+    }
 }
 
 impl fmt::Display for WindowFrame {
@@ -958,6 +1031,19 @@ impl fmt::Display for WindowFrame {
             WindowFrame::RowsBetween { start, end } => {
                 let (start, end) = (bound(*start, "PRECEDING"), bound(*end, "FOLLOWING"));
                 return write!(f, "ROWS BETWEEN {start} AND {end}");
+            }
+            WindowFrame::GroupsBetween { start, end } => {
+                let (start, end) = (bound(*start, "PRECEDING"), bound(*end, "FOLLOWING"));
+                return write!(f, "GROUPS BETWEEN {start} AND {end}");
+            }
+            WindowFrame::RangeBetween { start, end } => {
+                let bound = |bound: &RangeBound, unbounded: &str| match bound {
+                    RangeBound::Unbounded => format!("UNBOUNDED {unbounded}"),
+                    RangeBound::CurrentRow => "CURRENT ROW".to_string(),
+                    RangeBound::Offset(offset) => offset.to_string(),
+                };
+                let (start, end) = (bound(start, "PRECEDING"), bound(end, "FOLLOWING"));
+                return write!(f, "RANGE BETWEEN {start} AND {end}");
             }
             WindowFrame::Range => "RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
             WindowFrame::Rows => "ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW",
@@ -1093,6 +1179,23 @@ impl Expr {
     }
 }
 
+fn fmt_order_by(f: &mut fmt::Formatter<'_>, keys: &[OrderByExpr]) -> fmt::Result {
+    for (i, key) in keys.iter().enumerate() {
+        write!(f, "{}{}", if i == 0 { "" } else { ", " }, key.expr)?;
+        match key.asc {
+            Some(true) => write!(f, " ASC")?,
+            Some(false) => write!(f, " DESC")?,
+            None => {}
+        }
+        match key.nulls_first {
+            Some(true) => write!(f, " NULLS FIRST")?,
+            Some(false) => write!(f, " NULLS LAST")?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some((left, right)) = self.distinct_from_operands() {
@@ -1132,18 +1235,9 @@ impl fmt::Display for Expr {
                     }
                     write!(f, "{arg}")?;
                 }
-                for (i, ob) in order_by.iter().enumerate() {
-                    write!(f, "{}{}", if i == 0 { " ORDER BY " } else { ", " }, ob.expr)?;
-                    match ob.asc {
-                        Some(true) => write!(f, " ASC")?,
-                        Some(false) => write!(f, " DESC")?,
-                        None => {}
-                    }
-                    match ob.nulls_first {
-                        Some(true) => write!(f, " NULLS FIRST")?,
-                        Some(false) => write!(f, " NULLS LAST")?,
-                        None => {}
-                    }
+                if !order_by.is_empty() {
+                    write!(f, " ORDER BY ")?;
+                    fmt_order_by(f, order_by)?;
                 }
                 write!(f, ")")
             }
@@ -1219,6 +1313,8 @@ impl fmt::Display for Expr {
             Expr::WindowFunction {
                 name,
                 args,
+                distinct,
+                arg_order,
                 partition_by,
                 order_by,
                 ignore_nulls,
@@ -1226,11 +1322,18 @@ impl fmt::Display for Expr {
                 ..
             } => {
                 write!(f, "{name}(")?;
+                if *distinct {
+                    write!(f, "DISTINCT ")?;
+                }
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
                     write!(f, "{arg}")?;
+                }
+                if !arg_order.is_empty() {
+                    write!(f, " ORDER BY ")?;
+                    fmt_order_by(f, arg_order)?;
                 }
                 write!(f, ")")?;
                 if *ignore_nulls {
@@ -1251,22 +1354,7 @@ impl fmt::Display for Expr {
                         write!(f, " ")?;
                     }
                     write!(f, "ORDER BY ")?;
-                    for (i, o) in order_by.iter().enumerate() {
-                        if i > 0 {
-                            write!(f, ", ")?;
-                        }
-                        write!(f, "{}", o.expr)?;
-                        match o.asc {
-                            Some(true) => write!(f, " ASC")?,
-                            Some(false) => write!(f, " DESC")?,
-                            None => {}
-                        }
-                        match o.nulls_first {
-                            Some(true) => write!(f, " NULLS FIRST")?,
-                            Some(false) => write!(f, " NULLS LAST")?,
-                            None => {}
-                        }
-                    }
+                    fmt_order_by(f, order_by)?;
                 }
                 if let Some(frame) = frame {
                     write!(f, " {frame}")?;

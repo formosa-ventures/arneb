@@ -3216,13 +3216,10 @@ mod tests {
             Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());
         for (sql, needle) in [
             (
-                "SELECT sum(v) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w",
+                "SELECT sum(v) OVER (ORDER BY id RANGE BETWEEN v PRECEDING AND CURRENT ROW) FROM w",
                 "window frame",
             ),
-            (
-                "SELECT max_by(v, id) OVER (ORDER BY id) FROM w",
-                "not supported",
-            ),
+            ("SELECT lower(v) OVER (ORDER BY id) FROM w", "not supported"),
             ("SELECT id FROM w WHERE row_number() OVER () > 1", "window"),
         ] {
             let err = execute_query(sql, &cm, &reg, None, &pool)

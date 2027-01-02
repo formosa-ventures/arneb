@@ -427,6 +427,16 @@ once (see `ARNEB_SCAN_BACKPRESSURE` above). Batches waiting between
 operators are counted too; under the limit their producers wait, and each
 channel can hold one uncounted batch past it (see `ARNEB_CHANNEL_BACKPRESSURE`).
 
+A node runs at most 256 reads of data files at once, local or in S3, over all
+queries; the others wait. A scan opens all of its files at the same time, so without
+the limit a table of thousands of small files has that many files or connections open,
+and can use up what the process may have (`ulimit -n`, often 1024).
+`ARNEB_STORAGE_MAX_READS` changes the number, and `0` removes the limit. It is for
+Parquet files: CSV and JSON files, which are read as one stream, count only until their
+first byte arrives. Each catalog also keeps its S3 connections open for a while after
+a read. A server with many S3 catalogs needs a higher `ulimit -n`, or fewer idle
+connections for each: `AWS_POOL_MAX_IDLE_PER_HOST=32`.
+
 S3 requests run on the query's own runtime. `ARNEB_S3_IO_THREADS=2`
 moves them to a separate runtime, so a response body keeps arriving while
 the query's execution is busy. It is a switch for one known problem (S3

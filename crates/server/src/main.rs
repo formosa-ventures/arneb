@@ -853,6 +853,7 @@ async fn run(
     // to the other effective values, rather than at the first connection.
     let _ = arneb_rpc::flight_io_threads();
     let _ = arneb_connectors::storage::storage_io_threads();
+    let _ = arneb_connectors::storage::storage_max_reads();
     let _ = arneb_planner::default_max_recursion_depth();
     // 5.1. Files read directly in SQL. Every node registers the connector
     // that reads them, so workers can scan what the coordinator planned;

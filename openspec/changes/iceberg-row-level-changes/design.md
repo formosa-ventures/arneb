@@ -90,6 +90,27 @@ Format versions other than 2, and delete formats other than Parquet. Unlike an
 `INSERT`, a `DELETE` takes tables with columns Arneb cannot write, as it writes
 none of them.
 
+### D6: How a `MERGE` is planned
+
+In three steps, so that every condition is evaluated once for a row and a value
+only for the rows of its clause:
+
+1. `source LEFT JOIN t ON condition` with the row IDs of `t`, an inner join if
+   there is no `INSERT`. A row matched if it has a row ID.
+2. The number of the first clause that applies.
+3. For each of these rows the new values, the row ID, and whether the table gets
+   the new row. Each value is cast to its column's type, so the clauses need not
+   agree on one.
+
+A row of `t` that several source rows change is an error (`21000`). Each writer
+sees repeats among its own rows in its bitmaps. Two writers can have rows of one
+data file, so the commit reads the delete files of such data files back and
+compares them. *Alternative: a count per row ID in the plan*, which would send
+every changed row through a shuffle or a sort.
+
+A `MERGE` into a table without a snapshot conflicts with any that is there at the
+commit: two of them at the same time would add the same keys.
+
 ## Risks / Trade-offs
 
 - **Erasure.** Deleted rows stay in the data files until the table is compacted,

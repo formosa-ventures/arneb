@@ -496,6 +496,38 @@ pub(crate) fn check_update(update: &sp::Update) -> Result<(), ParseError> {
     check_table_factor(&table.relation)
 }
 
+pub(crate) fn check_merge(merge: &sp::Merge) -> Result<(), ParseError> {
+    use sp::{MergeAction, MergeClauseKind};
+    let sp::Merge {
+        merge_token: _,
+        optimizer_hints: _,
+        into: _,
+        table: _,
+        source: _,
+        on: _,
+        clauses,
+        output,
+    } = merge;
+    let any = |refused: fn(&sp::MergeClause) -> bool| clauses.iter().any(refused);
+    refuse([
+        (output.is_some(), "MERGE ... OUTPUT / RETURNING"),
+        (
+            any(|c| c.clause_kind == MergeClauseKind::NotMatchedBySource),
+            "MERGE ... WHEN NOT MATCHED BY SOURCE",
+        ),
+        (
+            any(|c| match &c.action {
+                MergeAction::Insert(insert) => insert.insert_predicate.is_some(),
+                MergeAction::Update(update) => {
+                    update.update_predicate.is_some() || update.delete_predicate.is_some()
+                }
+                _ => false,
+            }),
+            "MERGE ... WHERE (use WHEN ... AND condition)",
+        ),
+    ])
+}
+
 /// Whether the statement is an `EXPLAIN ANALYZE`, written either as a
 /// keyword or as PostgreSQL's `EXPLAIN (ANALYZE)`. The plan is always
 /// printed as text, so other formats are refused.
@@ -607,6 +639,9 @@ mod tests {
             "UPDATE t SET (x, y) = (1, 2)",
             "UPDATE t SET t.x = 1",
             "UPDATE (SELECT 1 AS x) AS t SET x = 1",
+            "MERGE INTO t USING u ON t.x = u.x WHEN NOT MATCHED BY SOURCE THEN DELETE",
+            "MERGE INTO t USING u ON t.x = u.x WHEN MATCHED THEN DO NOTHING",
+            "MERGE INTO t USING u ON t.x = u.x WHEN MATCHED THEN DELETE RETURNING x",
             "DROP TABLE t PURGE",
             "DROP TEMPORARY TABLE t",
             "EXPLAIN (FORMAT JSON) SELECT 1",

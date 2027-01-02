@@ -273,6 +273,18 @@ pub fn check_write_privileges(
             RowChange::Insert => (table, Insert, "insert into table"),
             RowChange::Delete => (table, Delete, "delete from table"),
             RowChange::Update => (table, Update, "update table"),
+            RowChange::Merge(actions) => {
+                for (does, privilege, verb) in [
+                    (actions.inserts, Insert, "insert into table"),
+                    (actions.updates, Update, "update table"),
+                    (actions.deletes, Delete, "delete from table"),
+                ] {
+                    if does {
+                        catalogs.check_table_privilege(table, privilege, verb)?;
+                    }
+                }
+                return Ok(());
+            }
         },
         LogicalPlan::DeleteFrom { table, .. } => (table, Delete, "delete from table"),
         LogicalPlan::CreateTable { name, .. } | LogicalPlan::CreateTableAsSelect { name, .. } => {

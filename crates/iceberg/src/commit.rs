@@ -247,6 +247,9 @@ pub struct Append<'a> {
     pub files: &'a [NewDataFile],
     /// What the statement has read of the table, if it deletes rows.
     pub scanned: Option<&'a ScannedSnapshot>,
+    /// Whether the statement has read the table without a snapshot, and would
+    /// have done something else with one.
+    pub read_empty: bool,
 }
 
 impl Append<'_> {
@@ -670,6 +673,11 @@ impl<'a> Attempt<'a> {
             let bytes = read_object(self.append.storage, uri).await?;
             entries.extend(read_manifest_list_entries(&bytes)?);
             totals = &parent.summary;
+        }
+        if self.append.read_empty && parent.is_some() {
+            return Err(
+                self.write_conflict("another writer has added rows since the table was read")
+            );
         }
         if let Some(scanned) = self.append.scanned {
             if parent != Some(scanned.snapshot_id) {

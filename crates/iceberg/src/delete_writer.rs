@@ -58,6 +58,8 @@ pub(crate) struct PositionDeleteWriter {
     /// By data file.
     rows: HashMap<String, DeletedRows>,
     memory: MemoryReservation,
+    /// Whether a row came twice, as far as its file was not written yet.
+    repeated: bool,
     done: Vec<NewDataFile>,
 }
 
@@ -82,8 +84,15 @@ impl PositionDeleteWriter {
             ])),
             rows: HashMap::new(),
             memory: MemoryConsumer::new("PositionDeleteWriter").register(Arc::clone(memory_pool)),
+            repeated: false,
             done: Vec::new(),
         })
+    }
+
+    /// Whether a row was deleted twice. Of rows that were written early, this
+    /// writer does not know any more.
+    pub(crate) fn repeated(&self) -> bool {
+        self.repeated
     }
 
     /// Notes the rows of a batch, and the memory in use.
@@ -117,7 +126,8 @@ impl PositionDeleteWriter {
             if let Some(rows) = self.rows.get_mut(path) {
                 for run in runs(&positions[at..end]) {
                     let run = run.ok_or("a position is negative")?;
-                    rows.positions.insert_range(run);
+                    let length = run.end() - run.start() + 1;
+                    self.repeated |= rows.positions.insert_range(run) < length;
                 }
                 let memory = ENTRY_BYTES
                     + path.len()

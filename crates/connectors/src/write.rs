@@ -6,7 +6,8 @@
 //!
 //! 1. [`begin_insert`](TableWriteProvider::begin_insert),
 //!    [`begin_delete`](TableWriteProvider::begin_delete),
-//!    [`begin_update`](TableWriteProvider::begin_update) or
+//!    [`begin_update`](TableWriteProvider::begin_update),
+//!    [`begin_merge`](TableWriteProvider::begin_merge) or
 //!    [`begin_create`](TableWriteProvider::begin_create) checks the target
 //!    and returns a [`WriteHandle`];
 //! 2. one or more [`TableWriter`]s write files that no reader sees yet;
@@ -127,6 +128,25 @@ pub trait TableWriteProvider: Send + Sync + Debug {
         let _ = (query_id, planned);
         Err(ConnectorError::UnsupportedOperation(format!(
             "UPDATE: rows of '{table}' cannot be replaced"
+        )))
+    }
+
+    /// Begins to merge rows into an existing table. The handle's schema is that
+    /// of [`begin_update`](Self::begin_update) and then a BOOLEAN. A writer
+    /// deletes the row that its row names, if it names one, and adds the new
+    /// one if the BOOLEAN is true; a row with NULL there is not for it. All
+    /// columns take NULL: the writer checks those of a new row, and that no
+    /// row is named twice, see [`ConnectorError::Data`]. What is said there
+    /// about conflicts holds.
+    async fn begin_merge(
+        &self,
+        query_id: QueryId,
+        table: &TableReference,
+        planned: &HashMap<String, String>,
+    ) -> Result<WriteHandle, ConnectorError> {
+        let _ = (query_id, planned);
+        Err(ConnectorError::UnsupportedOperation(format!(
+            "MERGE: rows cannot be merged into '{table}'"
         )))
     }
 

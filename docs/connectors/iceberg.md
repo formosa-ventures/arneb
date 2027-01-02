@@ -68,7 +68,7 @@ SELECT count(*) FROM lake.sales.orders;
 | `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
 | `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
 | `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
-| `writes_enabled` | no | Allow [`INSERT`, `DELETE`, `UPDATE`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
+| `writes_enabled` | no | Allow [`INSERT`, `DELETE`, `UPDATE`, `MERGE`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
 [PostgreSQL](/connectors/postgresql) connector.
@@ -99,7 +99,7 @@ SELECT count(*) FROM lake.sales.orders;
 
 In a REST catalog that has `writes_enabled = true`, `INSERT INTO` appends to a
 table, [`DELETE FROM`](#deleting-rows) removes rows, [`UPDATE`](#updating-rows)
-changes them, `CREATE TABLE` makes a new table, empty or from a query (CTAS), and `DROP TABLE` removes one:
+changes them, [`MERGE`](#merging-rows) does all three, `CREATE TABLE` makes a new table, empty or from a query (CTAS), and `DROP TABLE` removes one:
 
 ```toml
 [[catalogs]]
@@ -116,18 +116,21 @@ CREATE TABLE lake.sales.big_orders AS SELECT * FROM lake.sales.orders WHERE tota
 CREATE TABLE IF NOT EXISTS lake.sales.notes (id BIGINT NOT NULL, note VARCHAR);
 DELETE FROM lake.sales.orders WHERE id IN (SELECT id FROM postgresql.public.cancelled);
 UPDATE lake.sales.orders SET note = upper(note), total = total * 2 WHERE id = 7;
+MERGE INTO lake.sales.orders AS t USING postgresql.public.new_orders AS s ON t.id = s.id
+  WHEN MATCHED THEN UPDATE SET total = s.total
+  WHEN NOT MATCHED THEN INSERT (id, total) VALUES (s.id, s.total);
 DROP TABLE IF EXISTS lake.sales.big_orders;
 ```
 
 The storage credentials need to create, list and delete objects under the
 table's location, and the catalog's credential needs to be allowed to change
 the table. [Access rules](/guide/configuration) and read-only API tokens apply
-as for any other write. `MERGE` and views are refused.
+as for any other write. Views are refused.
 
 ### Tables in a Hive Metastore
 
 A `hive` catalog takes `writes_enabled = true`, too, and then `INSERT INTO`,
-`DELETE FROM` and `UPDATE` of its Iceberg tables work as described here. Plain Hive tables stay read-only, and
+`DELETE FROM`, `UPDATE` and `MERGE` of its Iceberg tables work as described here. Plain Hive tables stay read-only, and
 `CREATE TABLE` and `DROP TABLE` are refused.
 
 A Hive Metastore only knows where a table's metadata file is, so writers have to
@@ -259,6 +262,38 @@ applies, and:
 - `UPDATE ... FROM`, `SET (a, b) = ...`, `ORDER BY`, `LIMIT` and `RETURNING` are
   refused. Use a subquery in place of `FROM`.
 - It needs the `UPDATE` and the `SELECT` privilege.
+
+### Merging rows
+
+`MERGE` adds, updates and deletes rows in one snapshot, according to what the
+rows of another table or query match:
+
+```sql
+MERGE INTO t [AS a] USING source [AS s] ON condition
+  WHEN MATCHED [AND condition] THEN UPDATE SET column = value, ...
+  WHEN MATCHED [AND condition] THEN DELETE
+  WHEN NOT MATCHED [AND condition] THEN INSERT [(column, ...)] VALUES (value, ...);
+```
+
+The first clause that applies to a source row, and the row of `t` it matches,
+says what happens; if none does, nothing happens. What is said about
+[`DELETE`](#deleting-rows) and [`UPDATE`](#updating-rows) applies, and:
+
+- **A row is changed once.** If several source rows update or delete the same
+  row of `t`, the statement fails with SQLSTATE `21000` and has changed
+  nothing. Aggregate the source first. Trino can be less strict when the source
+  rows fall under different clauses.
+- **Other writers.** The table property is `write.merge.isolation-level`. By
+  default two statements that run at the same time cannot both add a row for
+  the same key: the second one fails with `40001`. With `snapshot` they can.
+- Columns that `INSERT` does not name get `NULL`. Its values and its condition
+  can only refer to the source.
+- A condition after `WHEN` and a value can have a scalar subquery, but not `IN
+  (SELECT ...)` or `EXISTS`. Do that in the source.
+- `WHEN NOT MATCHED BY SOURCE`, `DO NOTHING`, `UPDATE SET *`, `INSERT *` and
+  `RETURNING` are refused.
+- It needs the `SELECT` privilege, and `INSERT`, `UPDATE` and `DELETE` according
+  to its clauses.
 
 ### Creating tables
 
@@ -479,7 +514,7 @@ filters on a field do not skip files. See
 | `CREATE TABLE` and `DROP TABLE` in a Hive Metastore | ❌ Not supported |
 | `DELETE` | ✅ Off by default, format v2; see [Deleting rows](#deleting-rows) |
 | `UPDATE` | ✅ Off by default, format v2; see [Updating rows](#updating-rows) |
-| `MERGE` | ❌ Not supported |
+| `MERGE` | ✅ Off by default, format v2; see [Merging rows](#merging-rows) |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ✅ See [Time Travel](#time-travel) |
 | Metadata tables `$snapshots`, `$history`, `$refs` | ✅ See [Metadata Tables](#metadata-tables) |
 | Other metadata tables (`$files`, `$partitions`, ...) | ❌ Planned follow-up |

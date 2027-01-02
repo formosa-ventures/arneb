@@ -91,7 +91,7 @@ pub struct QueryPlanner<'a> {
     /// [`versions`].
     version_stats: Arc<std::sync::Mutex<versions::VersionStats>>,
     /// See [`row_changes`].
-    changed_table: std::sync::Mutex<Option<row_changes::ChangedTable>>,
+    changed_table: std::sync::Mutex<Option<row_changes::Changed>>,
     /// See [`Self::with_constant_evaluator`].
     evaluate_constant: Option<ConstantEvaluator>,
     /// The views being planned. See [`views`].
@@ -208,6 +208,17 @@ impl PlanningContext {
 
     fn new() -> Self {
         Self::default()
+    }
+
+    /// The scope of the first `width` columns, which come from FROM.
+    fn first_columns(&self, width: usize) -> Self {
+        let joined = self.joined.iter().map(|(i, left)| (*i, *left));
+        Self {
+            columns: self.columns[..width].to_vec(),
+            merged: self.merged.iter().copied().filter(|i| *i < width).collect(),
+            joined: joined.filter(|(i, _)| *i < width).collect(),
+            ..Self::default()
+        }
     }
 
     /// Add columns from a table scan into the context.
@@ -947,6 +958,7 @@ impl<'a> QueryPlanner<'a> {
                 self.plan_update(table, alias.as_deref(), assignments, predicate.as_deref())
                     .await
             }
+            ast::Statement::Merge { merge, .. } => self.plan_merge(merge).await,
             ast::Statement::CreateView {
                 name,
                 columns,

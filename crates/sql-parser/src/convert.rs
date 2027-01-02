@@ -254,36 +254,11 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
         }
         sp::Statement::Update(update) => {
             clauses::check_update(&update)?;
-            let (name, alias) = match update.table.relation {
-                sp::TableFactor::Table {
-                    version: Some(_), ..
-                } => {
-                    return Err(ParseError::InvalidSyntax(
-                        "UPDATE takes no FOR VERSION / TIMESTAMP AS OF".to_string(),
-                    ))
-                }
-                sp::TableFactor::Table { name, alias, .. } => (name, alias),
-                _ => {
-                    return Err(ParseError::UnsupportedFeature(
-                        "UPDATE of a non-table".to_string(),
-                    ))
-                }
-            };
-            let assignments = update.assignments.into_iter().map(|assignment| {
-                let target = match &assignment.target {
-                    sp::AssignmentTarget::ColumnName(sp::ObjectName(parts)) => match &parts[..] {
-                        [sp::ObjectNamePart::Identifier(column)] => Ok(column.value.clone()),
-                        _ => Err("UPDATE ... SET table.column = (name the column alone)"),
-                    },
-                    sp::AssignmentTarget::Tuple(_) => Err("UPDATE ... SET (a, b) = ..."),
-                };
-                let target = target.map_err(|e| ParseError::UnsupportedFeature(e.to_string()))?;
-                Ok((target, convert_expr(assignment.value)?))
-            });
+            let (table, alias) = convert_changed_table(update.table.relation, "UPDATE")?;
             Ok(ast::Statement::Update {
-                table: object_name_to_table_reference(&name)?,
-                alias: alias.map(|a| a.name.value),
-                assignments: assignments.collect::<Result<_, ParseError>>()?,
+                table,
+                alias,
+                assignments: convert_assignments(update.assignments)?,
                 predicate: match update.selection {
                     Some(expr) => Some(Box::new(convert_expr(expr)?)),
                     None => None,
@@ -291,6 +266,10 @@ pub(crate) fn convert_statement(stmt: sp::Statement) -> Result<ast::Statement, P
                 span,
             })
         }
+        sp::Statement::Merge(merge) => Ok(ast::Statement::Merge {
+            merge: Box::new(convert_merge(merge)?),
+            span,
+        }),
         sp::Statement::CreateView(cv) => {
             check_view_options(&cv)?;
             let view_name = object_name_to_table_reference(&cv.name)?;
@@ -780,6 +759,119 @@ fn convert_grouping_element(expr: sp::Expr) -> Result<ast::GroupingElement, Pars
         // `GROUP BY (a, b)` and `GROUP BY ()`: one grouping set.
         sp::Expr::Tuple(exprs) => ast::GroupingElement::GroupingSets(lists(vec![exprs])?),
         expr => ast::GroupingElement::Expr(convert_expr(expr)?),
+    })
+}
+
+/// The table a statement changes, and its alias.
+fn convert_changed_table(
+    relation: sp::TableFactor,
+    statement: &str,
+) -> Result<(TableReference, Option<String>), ParseError> {
+    clauses::check_table_factor(&relation)?;
+    match relation {
+        sp::TableFactor::Table {
+            version: Some(_), ..
+        } => Err(ParseError::InvalidSyntax(format!(
+            "{statement} takes no FOR VERSION / TIMESTAMP AS OF"
+        ))),
+        sp::TableFactor::Table {
+            name,
+            alias,
+            args: None,
+            ..
+        } => Ok((
+            object_name_to_table_reference(&name)?,
+            alias.map(|a| a.name.value),
+        )),
+        _ => Err(ParseError::UnsupportedFeature(format!(
+            "{statement} of a non-table"
+        ))),
+    }
+}
+
+/// The `SET` list of an `UPDATE`.
+fn convert_assignments(
+    assignments: Vec<sp::Assignment>,
+) -> Result<Vec<(String, ast::Expr)>, ParseError> {
+    let convert = |assignment: sp::Assignment| {
+        let target = match &assignment.target {
+            sp::AssignmentTarget::ColumnName(sp::ObjectName(parts)) => match &parts[..] {
+                [sp::ObjectNamePart::Identifier(column)] => Ok(column.value.clone()),
+                _ => Err("UPDATE ... SET table.column = (name the column alone)"),
+            },
+            sp::AssignmentTarget::Tuple(_) => Err("UPDATE ... SET (a, b) = ..."),
+        };
+        let target = target.map_err(|e| ParseError::UnsupportedFeature(e.to_string()))?;
+        Ok((target, convert_expr(assignment.value)?))
+    };
+    assignments.into_iter().map(convert).collect()
+}
+
+fn convert_merge(merge: sp::Merge) -> Result<ast::Merge, ParseError> {
+    clauses::check_merge(&merge)?;
+    let (table, alias) = convert_changed_table(merge.table, "MERGE")?;
+    let convert = |clause: sp::MergeClause| {
+        let matched = clause.clause_kind == sp::MergeClauseKind::Matched;
+        let action = match clause.action {
+            sp::MergeAction::Insert(insert) if !matched => {
+                let columns = insert.columns.iter().map(insert_column_name);
+                let sp::MergeInsertKind::Values(mut values) = insert.kind else {
+                    return Err(ParseError::UnsupportedFeature(
+                        "MERGE ... INSERT without VALUES".to_string(),
+                    ));
+                };
+                let row = values.rows.pop().filter(|_| values.rows.is_empty());
+                let row = row.ok_or_else(|| {
+                    ParseError::InvalidSyntax("MERGE ... INSERT takes one row".to_string())
+                })?;
+                ast::MergeAction::Insert {
+                    columns: columns.collect::<Result<_, _>>()?,
+                    values: row
+                        .content
+                        .into_iter()
+                        .map(convert_expr)
+                        .collect::<Result<_, _>>()?,
+                }
+            }
+            sp::MergeAction::Update(update) if matched => match update.kind {
+                sp::MergeUpdateKind::Set(set) => {
+                    ast::MergeAction::Update(convert_assignments(set)?)
+                }
+                sp::MergeUpdateKind::Wildcard => {
+                    return Err(ParseError::UnsupportedFeature(
+                        "MERGE ... UPDATE SET *".to_string(),
+                    ))
+                }
+            },
+            sp::MergeAction::Delete { .. } if matched => ast::MergeAction::Delete,
+            sp::MergeAction::DoNothing { .. } => {
+                return Err(ParseError::UnsupportedFeature(
+                    "MERGE ... DO NOTHING".to_string(),
+                ))
+            }
+            action => {
+                let when = if matched { "MATCHED" } else { "NOT MATCHED" };
+                return Err(ParseError::InvalidSyntax(format!(
+                    "WHEN {when} cannot be followed by {action}"
+                )));
+            }
+        };
+        Ok(ast::MergeClause {
+            matched,
+            condition: clause.predicate.map(convert_expr).transpose()?,
+            action,
+        })
+    };
+    Ok(ast::Merge {
+        table,
+        alias,
+        source: convert_table_factor(merge.source)?,
+        on: convert_expr(*merge.on)?,
+        clauses: merge
+            .clauses
+            .into_iter()
+            .map(convert)
+            .collect::<Result<_, _>>()?,
     })
 }
 

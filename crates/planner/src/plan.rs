@@ -2059,6 +2059,21 @@ pub enum RowChange {
     /// They have the table's columns and then those: each takes the place of
     /// the row they name.
     Update,
+    /// They have the columns of [`Update`](Self::Update), and then a BOOLEAN:
+    /// whether the table gets the row. The row they name goes, if they name
+    /// one.
+    Merge(MergeActions),
+}
+
+/// What the clauses of a `MERGE` do, each of which needs a privilege.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub struct MergeActions {
+    /// One adds rows.
+    pub inserts: bool,
+    /// One changes rows.
+    pub updates: bool,
+    /// One deletes rows.
+    pub deletes: bool,
 }
 
 /// A write as planned.
@@ -2314,6 +2329,7 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
                 RowChange::Insert => "InsertInto",
                 RowChange::Delete => "DeleteFrom",
                 RowChange::Update => "Update",
+                RowChange::Merge(_) => "MergeInto",
             };
             writeln!(f, "{pad}{what}: {table}")?;
             fmt_plan(source, f, indent + 1)

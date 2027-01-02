@@ -19,6 +19,21 @@
 - **WHEN** the table's format version is 3
 - **THEN** the statement SHALL fail with an error that says so, and write no file
 
+### Requirement: Merge rows into Iceberg tables
+`MERGE INTO` SHALL apply to each source row, and the row of the table it matches, the first clause whose condition is true, all in one snapshot, and report the number of rows added, changed and deleted.
+
+#### Scenario: Same rows as Trino
+- **WHEN** Arneb and Trino run the same `MERGE` on two copies of a table
+- **THEN** Arneb, Trino and Spark SHALL read the same rows from both
+
+#### Scenario: Several source rows for one row
+- **WHEN** two source rows change the same row of the table, be it on different workers
+- **THEN** the statement SHALL fail with SQLSTATE `21000` and leave the table unchanged
+
+#### Scenario: Two upserts at once
+- **WHEN** two `MERGE` statements add a row for the same missing key at the same time
+- **THEN** one SHALL fail as a write conflict, unless `write.merge.isolation-level` is `snapshot`
+
 ### Requirement: Changes next to other writers
 A statement that changes rows SHALL commit only if what it has read still holds. Otherwise it SHALL fail as a write conflict (SQLSTATE `40001`) and leave the table unchanged.
 

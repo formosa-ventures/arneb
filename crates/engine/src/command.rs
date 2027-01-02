@@ -1,7 +1,7 @@
 //! DDL and DML: `CREATE TABLE [AS SELECT]`, `DROP TABLE`, `CREATE VIEW`,
 //! `DROP VIEW`, `INSERT INTO` and `DELETE FROM`, run against the target
 //! catalog's connector through its [`DDLProvider`], or for an `INSERT` into
-//! or a `DELETE` or `UPDATE` of a table of an external catalog through its
+//! or a `DELETE`, `UPDATE` or `MERGE` of a table of an external catalog through its
 //! `TableWriteProvider` ([`write_table`](crate::write_table)). A source query (`INSERT ... SELECT`,
 //! CTAS) runs through the same pipeline as any query.
 //!
@@ -47,7 +47,7 @@ pub(crate) fn is_command(plan: &LogicalPlan) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandExec {
     /// The statement, as PostgreSQL's command tag names it: `CREATE TABLE`,
-    /// `DROP TABLE`, `INSERT`, `DELETE`, `UPDATE`, `SELECT` (for CTAS) or `COPY`.
+    /// `DROP TABLE`, `INSERT`, `DELETE`, `UPDATE`, `MERGE`, `SELECT` (for CTAS) or `COPY`.
     pub tag: &'static str,
     /// The rows inserted, deleted or copied; `None` for DDL.
     pub rows: Option<u64>,
@@ -247,6 +247,7 @@ async fn run(
         } if planned.change != RowChange::Insert => {
             let statement = match planned.change {
                 RowChange::Update => "UPDATE",
+                RowChange::Merge(_) => "MERGE",
                 _ => "DELETE",
             };
             let Some((provider, table)) = write_provider(&name, catalogs, connectors) else {
@@ -258,6 +259,7 @@ async fn run(
             let (id, planned) = (crate::statement_query_id(), &planned.properties);
             let handle = match statement {
                 "UPDATE" => provider.begin_update(id, &table, planned).await?,
+                "MERGE" => provider.begin_merge(id, &table, planned).await?,
                 _ => provider.begin_delete(id, &table, planned).await?,
             };
             let rows = Box::pin(crate::write_table::write(
@@ -448,8 +450,8 @@ fn writable(
         .is_some_and(|f| f.write_provider().is_some())
     {
         return Err(ConnectorError::UnsupportedOperation(format!(
-            "{statement}: catalog {catalog} takes only INSERT, DELETE and UPDATE of \
-             Iceberg tables, and unless it is a Hive catalog CREATE TABLE [AS] and DROP TABLE"
+            "{statement}: catalog {catalog} takes only INSERT, DELETE, UPDATE and MERGE \
+             of Iceberg tables, and unless it is a Hive catalog CREATE TABLE [AS] and DROP TABLE"
         ))
         .into());
     }

@@ -28,6 +28,7 @@ pub(crate) mod deletion_vector;
 mod encoder;
 pub mod manifest;
 pub mod manifest_writer;
+mod merge_writer;
 pub mod metadata;
 pub mod metadata_file;
 pub mod metadata_tables;

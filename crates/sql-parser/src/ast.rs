@@ -35,6 +35,48 @@ pub enum InsertSource {
     Query(Box<Query>),
 }
 
+/// The parts of a `MERGE`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Merge {
+    /// Target table.
+    pub table: TableReference,
+    /// What the expressions call it instead.
+    pub alias: Option<String>,
+    /// The rows to merge into it.
+    pub source: TableFactor,
+    /// Which of its rows a source row matches.
+    pub on: Expr,
+    /// The first that applies to a source row says what happens.
+    pub clauses: Vec<MergeClause>,
+}
+
+/// `WHEN [NOT] MATCHED [AND condition] THEN action`
+#[derive(Debug, Clone, PartialEq)]
+pub struct MergeClause {
+    /// Whether it is about source rows that match a row of the target.
+    pub matched: bool,
+    /// Which of those.
+    pub condition: Option<Expr>,
+    /// What to do with them.
+    pub action: MergeAction,
+}
+
+/// What a [`MergeClause`] does.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MergeAction {
+    /// INSERT [(columns)] VALUES (values), only for rows without a match.
+    Insert {
+        /// Target columns; empty for all of them.
+        columns: Vec<String>,
+        /// Their values.
+        values: Vec<Expr>,
+    },
+    /// UPDATE SET column = expr, ... of the matched row.
+    Update(Vec<(String, Expr)>),
+    /// DELETE of the matched row.
+    Delete,
+}
+
 /// A top-level SQL statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Statement {
@@ -120,6 +162,13 @@ pub enum Statement {
         /// Source span.
         span: Span,
     },
+    /// MERGE INTO table [AS alias] USING source ON condition WHEN ...
+    Merge {
+        /// What to do.
+        merge: Box<Merge>,
+        /// Source span.
+        span: Span,
+    },
     /// CREATE [OR REPLACE] VIEW name [(columns)] AS query
     CreateView {
         /// View name.
@@ -182,6 +231,7 @@ impl Statement {
             | Statement::InsertInto { span, .. }
             | Statement::DeleteFrom { span, .. }
             | Statement::Update { span, .. }
+            | Statement::Merge { span, .. }
             | Statement::CreateView { span, .. }
             | Statement::DropView { span, .. }
             | Statement::CopyTo { span, .. } => *span,
@@ -1055,6 +1105,7 @@ impl fmt::Display for Statement {
             Statement::InsertInto { table, .. } => write!(f, "INSERT INTO {table}"),
             Statement::DeleteFrom { table, .. } => write!(f, "DELETE FROM {table}"),
             Statement::Update { table, .. } => write!(f, "UPDATE {table}"),
+            Statement::Merge { merge, .. } => write!(f, "MERGE INTO {}", merge.table),
             Statement::CreateView { name, .. } => write!(f, "CREATE VIEW {name}"),
             Statement::DropView { name, .. } => write!(f, "DROP VIEW {name}"),
             Statement::CopyTo { path, .. } => write!(f, "COPY (...) TO '{path}'"),

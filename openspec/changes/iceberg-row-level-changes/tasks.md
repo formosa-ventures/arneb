@@ -16,9 +16,9 @@
 
 ## 3. MERGE
 
-- [ ] 3.1 Parser and planner: `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...`
-- [ ] 3.2 An error when several source rows match one target row
-- [ ] 3.3 Tests, smoke script, docs
+- [x] 3.1 Parser and planner: `MERGE INTO t USING s ON ... WHEN [NOT] MATCHED ...`
+- [x] 3.2 An error when several source rows match one target row
+- [x] 3.3 Tests, smoke script, docs
 
 ## 4. Follow-ups
 

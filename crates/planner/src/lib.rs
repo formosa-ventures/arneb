@@ -43,8 +43,8 @@ pub use plan::{
     map_get_field, map_get_field_ref, null_extend, scan_name, simple_column_projection_indices,
     try_map_array_contains, try_map_array_contains_ref, try_map_array_element,
     try_map_array_element_ref, try_map_get_field, try_map_get_field_ref, DynamicFilterConsumer,
-    DynamicFilterProducer, JoinCondition, LogicalPlan, NewView, PlanExpr, PlannedWrite, RowChange,
-    SortExpr, SrfKind, WindowFunctionDef,
+    DynamicFilterProducer, JoinCondition, LogicalPlan, MergeActions, NewView, PlanExpr,
+    PlannedWrite, RowChange, SortExpr, SrfKind, WindowFunctionDef,
 };
 pub use planner::{
     default_max_recursion_depth, parse_max_recursion_depth, ConstantEvaluator, QueryPlanner,

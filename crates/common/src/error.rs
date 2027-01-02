@@ -98,6 +98,7 @@ impl ArnebError {
             ArnebError::Connector(ConnectorError::WrongObjectType(_)) => "42809",
             // serialization_failure: clients know that they can retry.
             ArnebError::Connector(ConnectorError::WriteConflict(_)) => "40001",
+            ArnebError::Connector(ConnectorError::Data { kind, .. }) => kind.sqlstate(),
             ArnebError::Connector(_) => "58030",
             ArnebError::Catalog(CatalogError::AccessDenied(_)) => "42501",
             ArnebError::Catalog(CatalogError::Unavailable(_)) => "58030",
@@ -135,7 +136,8 @@ impl ArnebError {
                 | CatalogError::AccessDenied(_),
             ) => return self.to_string(),
             ArnebError::Plan(PlanError::Data { kind, .. })
-            | ArnebError::Execution(ExecutionError::Data { kind, .. }) => match kind {
+            | ArnebError::Execution(ExecutionError::Data { kind, .. })
+            | ArnebError::Connector(ConnectorError::Data { kind, .. }) => match kind {
                 DataErrorKind::DivisionByZero => return "Division by zero".to_string(),
                 kind => kind.description(),
             },
@@ -486,6 +488,10 @@ pub enum DataErrorKind {
     /// (`not_null_violation`, class 23 rather than 22), Trino
     /// `CONSTRAINT_VIOLATION`.
     NotNullViolation,
+    /// Several rows of the source of a `MERGE` change one row of its target.
+    /// pgwire `21000` (`cardinality_violation`), Trino
+    /// `MERGE_TARGET_ROW_MULTIPLE_MATCHES`.
+    MultipleMatches,
     /// A floating-point NaN cast to an integer type. pgwire `22003`, as
     /// PostgreSQL reports `'NaN'::float8::int`; Trino `INVALID_CAST_ARGUMENT`.
     NanToInteger,
@@ -548,6 +554,7 @@ impl DataErrorKind {
             Self::InvalidDatetimeFormat => "22007",
             Self::DivisionByZero => "22012",
             Self::NotNullViolation => "23502",
+            Self::MultipleMatches => "21000",
             Self::InvalidFunctionArgument => "22023",
             Self::RecursionLimit => "54001",
         }
@@ -562,6 +569,7 @@ impl DataErrorKind {
             Self::DivisionByZero => "division by zero",
             Self::NanToInteger => "NaN cast to an integer",
             Self::NotNullViolation => "NULL in a NOT NULL column",
+            Self::MultipleMatches => "a row matched by several rows of a MERGE",
             Self::InvalidFunctionArgument => "invalid function argument",
             Self::RecursionLimit => "recursion depth limit exceeded",
         }
@@ -576,6 +584,7 @@ impl DataErrorKind {
             Self::DivisionByZero => "division-by-zero",
             Self::NanToInteger => "nan-to-integer",
             Self::NotNullViolation => "not-null-violation",
+            Self::MultipleMatches => "multiple-matches",
             Self::InvalidFunctionArgument => "invalid-function-argument",
             Self::RecursionLimit => "recursion-limit",
         }
@@ -590,6 +599,7 @@ impl DataErrorKind {
             Self::DivisionByZero,
             Self::NanToInteger,
             Self::NotNullViolation,
+            Self::MultipleMatches,
             Self::InvalidFunctionArgument,
             Self::RecursionLimit,
         ]
@@ -632,6 +642,16 @@ pub enum ConnectorError {
     /// be run again.
     #[error("write conflict: {0}; nothing was written, the statement can be run again")]
     WriteConflict(String),
+
+    /// The rows given to a writer are bad for the table: the connector's twin
+    /// of [`ExecutionError::Data`].
+    #[error("{message}")]
+    Data {
+        /// What is wrong with them.
+        kind: DataErrorKind,
+        /// Human-readable description.
+        message: String,
+    },
 
     /// The table can be read but not written (a registered file, say). The
     /// message names the table and what to do instead.

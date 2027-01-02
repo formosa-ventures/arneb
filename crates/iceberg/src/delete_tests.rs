@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arneb_catalog::ROW_IDS_PROPERTY;
-use arneb_common::error::ConnectorError;
+use arneb_common::error::{ConnectorError, DataErrorKind};
 use arneb_common::identifiers::QueryId;
 use arneb_common::memory_pool::{GreedyMemoryPool, MemoryPool};
 use arneb_common::stream::collect_stream;
@@ -13,7 +13,7 @@ use arneb_common::types::{ScalarValue, TableReference};
 use arneb_connectors::storage::StorageRegistry;
 use arneb_connectors::{CommitOutcome, TableWriteProvider, WriteHandle, WrittenFile};
 use arneb_execution::{DataSource, ScanContext};
-use arrow::array::{ArrayRef, Int64Array, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, BooleanArray, Int64Array, RecordBatch, StringArray};
 use object_store::ObjectStoreExt;
 use serde_json::{json, Value};
 
@@ -519,4 +519,146 @@ async fn an_update_needs_columns_that_arneb_can_write() {
     lake.env.set("schemas", schemas);
     let e = lake.begin_update().await.unwrap_err().to_string();
     assert!(e.contains("column 'at'"), "{e}");
+}
+
+/// A row to merge: the one it is about, if any, and the new `n`.
+type Merged = (Option<i64>, Option<i64>);
+
+impl Lake {
+    /// Finds the rows to merge in the table as it is now. A row without a new
+    /// `n` is deleted.
+    async fn find_to_merge(&self, rows: &[Merged]) -> Found {
+        let mut batches = Vec::new();
+        for (old, new) in rows {
+            let n: ArrayRef = Arc::new(Int64Array::from(vec![*new]));
+            let ids = match old {
+                Some(old) => {
+                    let found = self.find(&[*old]).await.unwrap().batches.remove(0);
+                    found.columns().to_vec()
+                }
+                None => vec![
+                    Arc::new(StringArray::from(vec![None::<&str>])) as ArrayRef,
+                    Arc::new(Int64Array::from(vec![None])),
+                    Arc::new(StringArray::from(vec![None::<&str>])),
+                ],
+            };
+            let written: ArrayRef = Arc::new(BooleanArray::from(vec![new.is_some()]));
+            let columns = [vec![n], ids, vec![written]].concat();
+            let names = ["n", "$path", "$pos", "$partition", "written"];
+            batches.push(RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap());
+        }
+        let handle = self.begin_merge().await.unwrap();
+        Found { handle, batches }
+    }
+
+    async fn begin_merge(&self) -> Result<WriteHandle, ConnectorError> {
+        let snapshot = self.env.table()["current-snapshot-id"].as_i64();
+        let snapshot = snapshot.filter(|id| *id >= 0);
+        let planned = snapshot.map(|id| ("snapshot_id".to_owned(), id.to_string()));
+        let table = TableReference {
+            schema: Some("s".into()),
+            ..TableReference::table("t")
+        };
+        self.provider
+            .begin_merge(QueryId::new(), &table, &planned.into_iter().collect())
+            .await
+    }
+}
+
+#[tokio::test]
+async fn merged_rows_are_added_replaced_and_deleted_at_once() {
+    let lake = Lake::new(&[&[1, 2, 3], &[4, 5]]).await;
+    let rows = [
+        (Some(1), Some(101)),
+        (Some(3), None),
+        (Some(4), None),
+        (None, Some(7)),
+        (None, Some(8)),
+    ];
+    let found = lake.find_to_merge(&rows).await;
+    let files = lake.write(&found.handle, found.batches, &pool()).await;
+    assert_eq!(files.iter().map(|f| f.rows).sum::<u64>(), 5);
+    committed(lake.provider.commit(&found.handle, files).await);
+    assert_eq!(lake.rows().await, ["101", "2", "5", "7", "8"]);
+    assert_eq!(lake.summary()["operation"], "overwrite");
+    assert_eq!(lake.env.snapshots().len(), 3);
+}
+
+#[tokio::test]
+async fn a_row_is_merged_once_at_most() {
+    let lake = Lake::new(&[&[1, 2, 3]]).await;
+    let several = |e: &ConnectorError| {
+        let kind = DataErrorKind::MultipleMatches;
+        matches!(e, ConnectorError::Data { kind: k, .. } if *k == kind)
+    };
+    // By one writer.
+    let rows = [(Some(1), Some(101)), (Some(2), None), (Some(1), None)];
+    let found = lake.find_to_merge(&rows).await;
+    let pool = pool();
+    let mut writer = lake.provider.writer(&found.handle, &pool).await.unwrap();
+    let mut batches = found.batches.into_iter();
+    writer.write(batches.next().unwrap()).await.unwrap();
+    writer.write(batches.next().unwrap()).await.unwrap();
+    let e = writer.write(batches.next().unwrap()).await.unwrap_err();
+    assert!(several(&e), "{e}");
+    writer.abort().await;
+
+    // By two, which the commit finds out.
+    for (second, once) in [(Some(1), false), (Some(3), true)] {
+        let rows = [(Some(1), Some(101)), (second, None)];
+        let mut found = lake.find_to_merge(&rows).await;
+        let of_second = found.batches.split_off(1);
+        let mut files = lake.write(&found.handle, found.batches, &pool).await;
+        files.extend(lake.write(&found.handle, of_second, &pool).await);
+        match lake.provider.commit(&found.handle, files).await {
+            CommitOutcome::Committed => assert!(once),
+            CommitOutcome::NotCommitted(e) => assert!(!once && several(&e), "{e}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(lake.rows().await, ["101", "2"]);
+}
+
+/// Somebody else may have added the very rows that matched nothing.
+#[tokio::test]
+async fn a_merge_into_a_table_that_was_empty_is_a_conflict() {
+    let lake = Lake::new(&[]).await;
+    let (first, second) = (
+        lake.find_to_merge(&[(None, Some(1))]).await,
+        lake.find_to_merge(&[(None, Some(1))]).await,
+    );
+    committed(lake.apply(first).await);
+    lost(lake.apply(second).await, "has added rows");
+    assert_eq!(lake.rows().await, ["1"]);
+
+    let rows = [(None, Some(2))];
+    let found = lake.find_to_merge(&rows).await;
+    lake.insert(&[2]).await;
+    lost(lake.apply(found).await, "has added rows");
+
+    let isolation = json!({"write.merge.isolation-level": "snapshot"});
+    lake.env.set("properties", isolation);
+    let found = lake.find_to_merge(&rows).await;
+    lake.insert(&[3]).await;
+    committed(lake.apply(found).await);
+    assert_eq!(lake.rows().await, ["1", "2", "2", "3"]);
+}
+
+#[tokio::test]
+async fn a_merge_checks_the_nulls_of_new_rows_only() {
+    let lake = Lake::new(&[&[1, 2]]).await;
+    let schema = json!([{"type": "struct", "schema-id": 0, "fields": [
+        {"id": 1, "name": "n", "required": true, "type": "long"}
+    ]}]);
+    lake.env.set("schemas", schema);
+    let mut found = lake.find_to_merge(&[(Some(1), None)]).await;
+    let mut columns = found.batches[0].columns().to_vec();
+    columns[4] = Arc::new(BooleanArray::from(vec![true]));
+    let null = RecordBatch::try_new(found.batches[0].schema(), columns).unwrap();
+    let mut writer = lake.provider.writer(&found.handle, &pool()).await.unwrap();
+    let e = writer.write(null).await.unwrap_err();
+    assert!(e.to_string().contains("violates not-null"), "{e}");
+    found.batches.truncate(1);
+    committed(lake.apply(found).await);
+    assert_eq!(lake.rows().await, ["2"]);
 }

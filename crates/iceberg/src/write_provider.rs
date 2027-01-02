@@ -1,4 +1,4 @@
-//! `INSERT`, `DELETE` and `UPDATE` of the Iceberg tables of a catalog, `CREATE
+//! `INSERT`, `DELETE`, `UPDATE` and `MERGE` of the Iceberg tables of a catalog, `CREATE
 //! TABLE [AS]` and `DROP TABLE` in it: the checks before a file is written, one
 //! directory of files per statement, and the commit.
 
@@ -26,6 +26,7 @@ use crate::data_writer::{check_writable, IcebergDataWriter};
 use crate::datasource::{resolve, row_id_columns};
 use crate::delete_writer::PositionDeleteWriter;
 use crate::manifest_writer::NewDataFile;
+use crate::merge_writer::{check_matched_once, MergeWriter};
 use crate::metadata::IcebergField;
 use crate::metadata_tables::MetadataTable;
 use crate::table_catalog::TableCatalog;
@@ -65,6 +66,8 @@ enum Kind {
     Delete(Option<ScannedSnapshot>),
     /// They are the table's columns, then row IDs.
     Update(Option<ScannedSnapshot>),
+    /// As before, then whether the table gets the new row.
+    Merge(Option<ScannedSnapshot>),
 }
 
 impl WriteState {
@@ -264,6 +267,13 @@ fn check_table(
     Ok(fields.iter().filter_map(column).collect())
 }
 
+/// Whether rows that others add meanwhile are a conflict for `statement`.
+fn serializable(base: &TableState, statement: &str) -> bool {
+    let isolation = format!("write.{statement}.isolation-level");
+    let isolation = base.properties.get(&isolation);
+    isolation.is_none_or(|i| !i.eq_ignore_ascii_case("snapshot"))
+}
+
 /// The snapshot that the rows `statement` changes were planned to be read from.
 fn scanned(
     table: &TableReference,
@@ -283,12 +293,10 @@ fn scanned(
              has expired; run it again"
         ))
     })?;
-    let isolation = format!("write.{statement}.isolation-level");
-    let isolation = base.properties.get(&isolation);
     Ok(Some(ScannedSnapshot {
         snapshot_id: id,
         manifest_list: manifest_list.to_owned(),
-        serializable: isolation.is_none_or(|i| !i.eq_ignore_ascii_case("snapshot")),
+        serializable: serializable(base, statement),
         replaces: statement != "delete",
     }))
 }
@@ -331,6 +339,27 @@ impl TableWriteProvider for IcebergWriteProvider {
         let scanned = scanned(table, &base, planned, "update")?;
         schema.extend(row_id_columns().map(|(_, column)| column));
         self.begin(query_id, table, base, schema, Kind::Update(scanned))
+    }
+
+    async fn begin_merge(
+        &self,
+        query_id: QueryId,
+        table: &TableReference,
+        planned: &HashMap<String, String>,
+    ) -> Result<WriteHandle, ConnectorError> {
+        let base = self.load_planned(table, planned).await?;
+        let mut schema = check_table(table, &base)?;
+        check_format(table, &base, "write.delete.format.default")?;
+        let scanned = scanned(table, &base, planned, "merge")?;
+        schema.extend(row_id_columns().map(|(_, column)| column));
+        schema.push(ColumnInfo {
+            name: "written".to_owned(),
+            data_type: DataType::Boolean,
+            nullable: true,
+        });
+        // The writer checks them, as a row that is only deleted has no values.
+        schema.iter_mut().for_each(|c| c.nullable = true);
+        self.begin(query_id, table, base, schema, Kind::Merge(scanned))
     }
 
     async fn begin_create(
@@ -397,6 +426,16 @@ impl TableWriteProvider for IcebergWriteProvider {
                 rows: Box::new(rows),
                 deletes: Box::new(deletes()?),
             }),
+            Kind::Merge(_) => Box::new(MergeWriter {
+                table: handle.table.table.clone(),
+                columns: fields
+                    .iter()
+                    .map(|f| (f.name.clone(), !f.required))
+                    .collect(),
+                rows: Box::new(rows),
+                deletes: Box::new(deletes()?),
+                only_deleted: 0,
+            }),
             _ => Box::new(rows),
         })
     }
@@ -430,6 +469,12 @@ impl TableWriteProvider for IcebergWriteProvider {
         if files.is_empty() && !creates {
             return CommitOutcome::Committed;
         }
+        let merges = matches!(state.kind, Kind::Merge(_));
+        if merges {
+            if let Err(e) = check_matched_once(&self.storage, &files).await {
+                return CommitOutcome::NotCommitted(e);
+            }
+        }
         let append = Append {
             catalog: self.catalog.as_ref(),
             storage: &self.storage,
@@ -438,9 +483,13 @@ impl TableWriteProvider for IcebergWriteProvider {
             query_id: &handle.query_id.to_string(),
             files: &files,
             scanned: match &state.kind {
-                Kind::Delete(scanned) | Kind::Update(scanned) => scanned.as_ref(),
+                Kind::Delete(scanned) | Kind::Update(scanned) | Kind::Merge(scanned) => {
+                    scanned.as_ref()
+                }
                 Kind::Insert | Kind::Create => None,
             },
+            read_empty: matches!(state.kind, Kind::Merge(None))
+                && serializable(&state.base, "merge"),
         };
         match creates {
             true => append.create(state.base).await,

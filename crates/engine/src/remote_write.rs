@@ -5,7 +5,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use arneb_common::error::{ArnebError, ExecutionError};
+use arneb_common::error::{ArnebError, ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, DataType};
 use arneb_connectors::{
@@ -168,6 +168,9 @@ impl ExecutionPlan for TableWriteExec {
     async fn execute(&self, _: usize) -> Result<SendableRecordBatchStream, ExecutionError> {
         let files = self.write().await.map_err(|e| match e {
             ArnebError::Execution(e) => e,
+            ArnebError::Connector(ConnectorError::Data { kind, message }) => {
+                ExecutionError::Data { kind, message }
+            }
             e => ExecutionError::InvalidOperation(e.to_string()),
         })?;
         let files: Result<Vec<_>, _> = files.iter().map(serde_json::to_string).collect();

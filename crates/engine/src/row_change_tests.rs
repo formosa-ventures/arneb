@@ -67,6 +67,9 @@ impl TableProvider for Table {
 /// A row's position and its new values.
 type Updated = (i64, Option<i64>, Option<i64>);
 
+/// The same of a merged row, which may have no position, and whether it stays.
+type Merged = (Option<i64>, Option<i64>, Option<i64>, bool);
+
 /// What the connector was asked to do.
 #[derive(Debug, Default)]
 struct Lake {
@@ -74,6 +77,7 @@ struct Lake {
     deleted: Mutex<Vec<i64>>,
     /// The ID of each row that was replaced, and its `n` and `m` now.
     updated: Mutex<Vec<Updated>>,
+    merged: Mutex<Vec<Merged>>,
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +169,20 @@ impl TableWriteProvider for Connector {
         Ok(WriteHandle { schema, ..handle })
     }
 
+    async fn begin_merge(
+        &self,
+        query_id: QueryId,
+        table: &TableReference,
+        planned: &HashMap<String, String>,
+    ) -> Result<WriteHandle, ConnectorError> {
+        let mut handle = self.begin_update(query_id, table, planned).await?;
+        handle.schema.push(ColumnInfo {
+            data_type: DataType::Boolean,
+            ..column("written")
+        });
+        Ok(handle)
+    }
+
     fn renew(&self, handle: &WriteHandle) -> Result<WriteHandle, ConnectorError> {
         Ok(handle.clone())
     }
@@ -189,6 +207,14 @@ struct Writer(Arc<Lake>, u64);
 #[async_trait]
 impl TableWriter for Writer {
     async fn write(&mut self, batch: RecordBatch) -> Result<(), ConnectorError> {
+        if let [n, m, ids, stays] = batch.columns() {
+            let [n, m, ids] = [n, m, ids].map(|c| c.as_primitive::<Int64Type>());
+            let rows = ids.iter().zip(n).zip(m).zip(stays.as_boolean());
+            let rows = rows.map(|(((id, n), m), stays)| (id, n, m, stays.unwrap()));
+            self.0.merged.lock().unwrap().extend(rows);
+            self.1 += batch.num_rows() as u64;
+            return Ok(());
+        }
         let columns: Vec<_> = batch
             .columns()
             .iter()
@@ -378,6 +404,107 @@ async fn an_update_that_makes_no_sense_is_refused() {
 }
 
 #[tokio::test]
+async fn a_merge_does_what_the_first_clause_that_applies_says() {
+    let (gone, kept) = (false, true);
+    for (sql, rows) in [
+        (
+            "MERGE INTO t USING (SELECT DISTINCT n FROM u) s ON t.n = s.n \
+             WHEN MATCHED AND t.m = 4 THEN DELETE \
+             WHEN MATCHED THEN UPDATE SET m = t.m * 10 \
+             WHEN NOT MATCHED THEN INSERT VALUES (s.n, -1)",
+            vec![
+                (None, Some(9), Some(-1), kept),
+                (Some(103), Some(3), Some(30), kept),
+                (Some(104), None, None, gone),
+                (Some(105), Some(5), Some(50), kept),
+            ],
+        ),
+        // Every source row, and the other columns get NULL.
+        (
+            "MERGE INTO t USING u ON t.n = u.n WHEN NOT MATCHED THEN INSERT (m) VALUES (u.n)",
+            vec![(None, None, Some(9), kept)],
+        ),
+        (
+            "MERGE INTO t USING u ON false WHEN NOT MATCHED AND u.n > 4 THEN INSERT VALUES (u.n, u.m)",
+            vec![
+                (None, Some(5), Some(2), kept),
+                (None, Some(9), Some(3), kept),
+            ],
+        ),
+        // A value is computed for the rows of its clause alone, and converted
+        // as by an INSERT, whatever those of the other clauses are.
+        (
+            "MERGE INTO t AS x USING t AS y ON x.m = y.m \
+             WHEN MATCHED AND x.m = 0 THEN UPDATE SET n = '7' \
+             WHEN MATCHED AND x.m = 1 THEN UPDATE SET n = y.n * 1.6, m = 1 / x.m \
+             WHEN NOT MATCHED THEN INSERT VALUES (1, 1)",
+            vec![
+                (Some(100), Some(7), Some(0), kept),
+                (Some(101), Some(3), Some(1), kept),
+            ],
+        ),
+        // Conditions that are NULL do not apply.
+        (
+            "MERGE INTO t USING (VALUES 1, 2) AS s(k) ON t.m = s.k \
+             WHEN MATCHED AND t.n > 2 THEN DELETE \
+             WHEN MATCHED AND t.n IS NULL THEN UPDATE SET n = (SELECT max(n) FROM u)",
+            vec![(Some(102), Some(9), Some(2), kept)],
+        ),
+        (
+            "MERGE INTO s.t USING u ON s.t.n = u.n AND u.m = 1 \
+             WHEN MATCHED AND 2 = (SELECT count(*) FROM u AS v WHERE v.n = t.n) THEN DELETE",
+            vec![(Some(103), None, None, gone), (Some(104), None, None, gone)],
+        ),
+        // Seen by the connector, whose writers tell.
+        (
+            "MERGE INTO t USING u ON t.n = u.n AND t.m = 3 WHEN MATCHED THEN DELETE",
+            vec![(Some(103), None, None, gone), (Some(103), None, None, gone)],
+        ),
+        (
+            "MERGE INTO t USING (SELECT * FROM u WHERE false) s ON t.n = s.n \
+             WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (1, 1)",
+            vec![],
+        ),
+    ] {
+        let lake = Arc::new(Lake::default());
+        let count = run_as(&lake, sql, |c| c).await;
+        let mut merged = lake.merged.lock().unwrap().clone();
+        assert_eq!(count, Ok(Some(merged.len() as u64)), "{sql}");
+        merged.sort();
+        assert_eq!(merged, rows, "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn a_merge_that_makes_no_sense_is_refused() {
+    for (rest, reason) in [
+        ("WHEN MATCHED THEN UPDATE SET x = 1", "x (of table t)"),
+        ("WHEN MATCHED THEN UPDATE SET n = 1, N = 2", "twice"),
+        ("WHEN NOT MATCHED THEN INSERT (n, n) VALUES (1, 2)", "twice"),
+        ("WHEN NOT MATCHED THEN INSERT (n) VALUES (1, 2)", "2 values"),
+        ("WHEN NOT MATCHED THEN INSERT VALUES (1)", "1 values"),
+        // There is no row of `t`.
+        ("WHEN NOT MATCHED THEN INSERT VALUES (t.n, 1)", "t.n"),
+        (
+            "WHEN NOT MATCHED AND t.n = 1 THEN INSERT VALUES (1, 1)",
+            "t.n",
+        ),
+        ("WHEN MATCHED THEN UPDATE SET n = \"$row\"", "$row"),
+        ("WHEN MATCHED THEN UPDATE SET n = m", "m"),
+        ("WHEN MATCHED AND t.n = 3 THEN UPDATE SET n = 'x'", "x"),
+    ] {
+        let lake = Arc::new(Lake::default());
+        let sql = format!("MERGE INTO t USING u ON t.n = u.n {rest}");
+        let e = run_as(&lake, &sql, |c| c).await.unwrap_err();
+        assert!(e.contains(reason), "{sql}: {e}");
+        assert!(lake.merged.lock().unwrap().is_empty());
+    }
+    let sql = "MERGE INTO u USING t ON t.n = u.n WHEN MATCHED THEN DELETE";
+    let e = run_as(&Arc::new(Lake::default()), sql, |c| c).await;
+    assert!(e.unwrap_err().contains("no Iceberg table"));
+}
+
+#[tokio::test]
 async fn row_ids_are_out_of_reach() {
     let lake = Arc::new(Lake::default());
     for sql in [
@@ -403,6 +530,10 @@ async fn explaining_a_delete_deletes_nothing() {
 /// A condition tells about the rows, so it takes the right to read them.
 #[tokio::test]
 async fn a_change_takes_the_rights_it_needs() {
+    const MERGE: &str = "MERGE INTO t USING (VALUES 1, 3) AS s(k) ON n = k \
+                         WHEN MATCHED AND n = 1 THEN DELETE \
+                         WHEN MATCHED THEN UPDATE SET n = 1 \
+                         WHEN NOT MATCHED THEN INSERT VALUES (1, 1)";
     let may = |privileges: &str| {
         let rules = format!(r#"{{"tables": [{{"user": "ann", "privileges": [{privileges}]}}]}}"#);
         Arc::new(AccessRules::from_json(&rules).unwrap())
@@ -420,6 +551,11 @@ async fn a_change_takes_the_rights_it_needs() {
             r#""SELECT", "INSERT", "DELETE""#,
             false,
         ),
+        (MERGE, r#""SELECT", "INSERT", "UPDATE", "DELETE""#, true),
+        (MERGE, r#""SELECT", "INSERT", "UPDATE""#, false),
+        (MERGE, r#""SELECT", "INSERT", "DELETE""#, false),
+        (MERGE, r#""SELECT", "UPDATE", "DELETE""#, false),
+        (MERGE, r#""INSERT", "UPDATE", "DELETE""#, false),
     ] {
         let lake = Arc::new(Lake::default());
         let rules = may(privileges);
@@ -431,7 +567,7 @@ async fn a_change_takes_the_rights_it_needs() {
         }
     }
     let lake = Arc::new(Lake::default());
-    for sql in ["DELETE FROM t", "UPDATE t SET n = 1"] {
+    for sql in ["DELETE FROM t", "UPDATE t SET n = 1", MERGE] {
         let read_only = run_as(&lake, sql, |c| c.with_read_only(true)).await;
         assert!(read_only.unwrap_err().contains("read-only"));
     }
@@ -443,5 +579,5 @@ async fn a_change_takes_the_rights_it_needs() {
 async fn a_table_without_row_ids_is_refused() {
     let lake = Arc::new(Lake::default());
     let e = run_as(&lake, "DELETE FROM u", |c| c).await.unwrap_err();
-    assert!(e.contains("DELETE and UPDATE of Iceberg tables"), "{e}");
+    assert!(e.contains("UPDATE and MERGE of Iceberg tables"), "{e}");
 }

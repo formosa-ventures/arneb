@@ -390,6 +390,7 @@ impl Env {
             query_id,
             files: &files,
             scanned: None,
+            read_empty: false,
         };
         match creates {
             true => append.create(base).await,

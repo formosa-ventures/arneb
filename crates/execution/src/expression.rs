@@ -230,6 +230,27 @@ fn evaluate_node(
             ..
         } => {
             let value = evaluate(expr, batch, registry)?;
+            if let PlanExpr::Literal {
+                value: ScalarValue::List { values, element },
+                ..
+            } = array.as_ref()
+            {
+                // One array for all rows, such as the values of a subquery.
+                let element: ArrowDataType = (**element).clone().into();
+                let value = if value.data_type() == &element {
+                    value
+                } else {
+                    arrow::compute::cast(&value, &element)?
+                };
+                let list: Vec<PlanExpr> = values
+                    .iter()
+                    .map(|value| PlanExpr::Literal {
+                        value: value.clone(),
+                        span: None,
+                    })
+                    .collect();
+                return evaluate_in_list(&value, &list, *negated, batch, registry);
+            }
             let list = evaluate(array, batch, registry)?;
             array_contains(&value, &list, *negated)
         }
@@ -312,38 +333,7 @@ fn evaluate_node(
         } => {
             let val = evaluate(expr, batch, registry)?;
 
-            // Fast path: build a typed `FastHashSet<T>` of the constants of a
-            // moderately large list (every item, in the dynamic-filter shape
-            // from `inject_inlist_dynamic_filters`) once and check membership
-            // O(1) per row. For small lists (< INLIST_HASHSET_THRESHOLD) the
-            // OR-of-kernels path below is faster because Arrow's vectorised
-            // `eq` plus `boolean::or_kleene` outperforms scalar set lookups
-            // when there are only a handful of literals.
-            let (mut result, items) = if list.len() >= INLIST_HASHSET_THRESHOLD {
-                evaluate_inlist_hashset(&val, list)?
-            } else {
-                (None, list.iter().collect())
-            };
-
-            // OR together equality checks for each item the set does not cover
-            for item in items {
-                let item_val = evaluate(item, batch, registry)?;
-                let eq = inlist_item_eq(&val, &item_val)?;
-                result = Some(match result {
-                    Some(prev) => kernels::boolean::or_kleene(&prev, &eq)?,
-                    None => eq,
-                });
-            }
-
-            let final_result =
-                result.unwrap_or_else(|| BooleanArray::from(vec![false; batch.num_rows()]));
-
-            if *negated {
-                let negated_result = kernels::boolean::not(&final_result)?;
-                Ok(Arc::new(negated_result))
-            } else {
-                Ok(Arc::new(final_result))
-            }
+            evaluate_in_list(&val, list, *negated, batch, registry)
         }
 
         PlanExpr::Function {
@@ -1099,6 +1089,47 @@ pub(crate) fn get_field(value: &ArrayRef, name: &str) -> Result<ArrayRef, Execut
     let nulls = arrow::buffer::NullBuffer::union(Some(outer), column.nulls());
     let data = column.to_data().into_builder().nulls(nulls).build()?;
     Ok(arrow::array::make_array(data))
+}
+
+/// `val [NOT] IN (list)`, row by row.
+fn evaluate_in_list(
+    val: &ArrayRef,
+    list: &[PlanExpr],
+    negated: bool,
+    batch: &RecordBatch,
+    registry: Option<&FunctionRegistry>,
+) -> Result<ArrayRef, ExecutionError> {
+    // Fast path: build a typed `FastHashSet<T>` of the constants of a
+    // moderately large list (every item, in the dynamic-filter shape
+    // from `inject_inlist_dynamic_filters`) once and check membership
+    // O(1) per row. For small lists (< INLIST_HASHSET_THRESHOLD) the
+    // OR-of-kernels path below is faster because Arrow's vectorised
+    // `eq` plus `boolean::or_kleene` outperforms scalar set lookups
+    // when there are only a handful of literals.
+    let (mut result, items) = if list.len() >= INLIST_HASHSET_THRESHOLD {
+        evaluate_inlist_hashset(val, list)?
+    } else {
+        (None, list.iter().collect())
+    };
+
+    // OR together equality checks for each item the set does not cover
+    for item in items {
+        let item_val = evaluate(item, batch, registry)?;
+        let eq = inlist_item_eq(val, &item_val)?;
+        result = Some(match result {
+            Some(prev) => kernels::boolean::or_kleene(&prev, &eq)?,
+            None => eq,
+        });
+    }
+
+    let final_result = result.unwrap_or_else(|| BooleanArray::from(vec![false; batch.num_rows()]));
+
+    if negated {
+        let negated_result = kernels::boolean::not(&final_result)?;
+        Ok(Arc::new(negated_result))
+    } else {
+        Ok(Arc::new(final_result))
+    }
 }
 
 /// `value = ANY (list)` per row, or `value <> ALL (list)` when `negated`,
@@ -2311,6 +2342,49 @@ mod tests {
             span: None,
         };
         assert_eq!(eval_bool(&expr, &batch), vec![Some(true), None, None]);
+    }
+
+    /// One array for all rows, short and long enough for a hash set, answers
+    /// like an array per row.
+    #[test]
+    fn a_literal_array_contains_what_an_array_column_does() {
+        let values = vec![Some(1i32), Some(77), None];
+        for (length, with_null) in [(0, false), (3, false), (3, true), (40, false), (40, true)] {
+            let mut items: Vec<Option<i64>> = (0..length).map(Some).collect();
+            items.extend(with_null.then_some(None));
+            let rows = (0..values.len()).map(|_| Some(items.clone()));
+            let lists =
+                arrow::array::ListArray::from_iter_primitive::<arrow::datatypes::Int64Type, _, _>(
+                    rows,
+                );
+            let schema = Schema::new(vec![
+                Field::new("x", ArrowDataType::Int32, true),
+                Field::new("list", lists.data_type().clone(), true),
+            ]);
+            let columns: Vec<ArrayRef> =
+                vec![Arc::new(Int32Array::from(values.clone())), Arc::new(lists)];
+            let batch = RecordBatch::try_new(Arc::new(schema), columns).unwrap();
+            let literal = lit(ScalarValue::List {
+                values: items
+                    .iter()
+                    .map(|v| v.map_or(ScalarValue::Null, ScalarValue::Int64))
+                    .collect(),
+                element: Box::new(DataType::Int64),
+            });
+            for negated in [false, true] {
+                let contains = |array: PlanExpr| PlanExpr::ArrayContains {
+                    expr: Box::new(col_ref(0, "x")),
+                    array: Box::new(array),
+                    negated,
+                    span: None,
+                };
+                assert_eq!(
+                    eval_bool(&contains(literal.clone()), &batch),
+                    eval_bool(&contains(col_ref(1, "list")), &batch),
+                    "{length} {with_null} {negated}"
+                );
+            }
+        }
     }
 
     /// A long list of literals answers row by row as the same list does in

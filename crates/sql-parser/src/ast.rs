@@ -435,6 +435,20 @@ pub enum Expr {
         /// Source span.
         span: Span,
     },
+    /// `expr op ALL (subquery)` or `expr op ANY (subquery)`, also written
+    /// `SOME`. `= ANY` and `<> ALL` are [`Expr::InSubquery`].
+    Quantified {
+        /// The expression being compared.
+        expr: Box<Expr>,
+        /// The comparison.
+        op: BinaryOp,
+        /// Whether it has to hold for all values rather than for one.
+        all: bool,
+        /// The subquery providing the values.
+        subquery: Box<Query>,
+        /// Source span.
+        span: Span,
+    },
     /// A window function call: `func(...) OVER (PARTITION BY ... ORDER BY ...)`.
     WindowFunction {
         /// Function name (e.g., ROW_NUMBER, SUM).
@@ -605,6 +619,7 @@ impl Expr {
             | Expr::Subquery { span, .. }
             | Expr::InSubquery { span, .. }
             | Expr::Exists { span, .. }
+            | Expr::Quantified { span, .. }
             | Expr::WindowFunction { span, .. }
             | Expr::Case { span, .. }
             | Expr::Array { span, .. }
@@ -1215,6 +1230,10 @@ impl fmt::Display for Expr {
                 } else {
                     write!(f, "{expr} IN (subquery)")
                 }
+            }
+            Expr::Quantified { expr, op, all, .. } => {
+                let quantifier = if *all { "ALL" } else { "ANY" };
+                write!(f, "{expr} {op} {quantifier} (subquery)")
             }
             Expr::WindowFunction {
                 name,

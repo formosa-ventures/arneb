@@ -1,6 +1,7 @@
 //! Query planner that converts a parsed SQL AST into a logical plan.
 
 use async_recursion::async_recursion;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -17,12 +18,15 @@ use crate::plan::{
     null_extend, JoinCondition, LogicalPlan, PlanExpr, SortExpr, SrfKind, WindowFunctionDef,
 };
 
+mod predicate_subquery;
 mod recursion;
 mod select_clauses;
 mod select_subquery;
 mod unnest;
+mod value_subquery;
 mod versions;
 mod views;
+use predicate_subquery::SubqueryPredicate;
 pub use recursion::{default_max_recursion_depth, parse_max_recursion_depth};
 use select_clauses::{AggregateRows, Output};
 use select_subquery::{SelectSubquery, SELECT_SUBQUERY_QUALIFIER};
@@ -65,7 +69,7 @@ pub struct QueryPlanner<'a> {
     /// scope. Scoping is enforced via snapshot-restore around each
     /// `plan_query` call. While the step of a recursive query is planned,
     /// its name stands for the previous step. See [`recursion`].
-    cte_plans: std::sync::Mutex<std::collections::HashMap<String, Arc<LogicalPlan>>>,
+    cte_plans: std::sync::Mutex<CtePlans>,
     /// How much the statement's plan has been copied. See
     /// [`Self::copy_plan`]. Shared with the planners of the views the
     /// statement reads.
@@ -960,23 +964,7 @@ impl<'a> QueryPlanner<'a> {
         query: &ast::Query,
         order_by: &[ast::OrderByExpr],
     ) -> Result<LogicalPlan, PlanError> {
-        // Snapshot the CTE registry on entry and restore it on exit so
-        // a CTE defined in a nested WITH doesn't leak into the outer
-        // scope and so two sibling queries that reuse the same CTE
-        // name don't collide.
-        let saved_ctes = self.cte_plans.lock().unwrap().clone();
-
-        for cte in &query.ctes {
-            let cte_plan = if cte.recursive {
-                Box::pin(self.plan_recursive_cte(cte)).await?
-            } else {
-                recursion::name_cte_columns(self.plan_query(&cte.query).await?, cte)?
-            };
-            self.cte_plans
-                .lock()
-                .unwrap()
-                .insert(cte.name.clone(), Arc::new(cte_plan));
-        }
+        let _ctes = self.enter_ctes(&query.ctes).await?;
 
         check_set_operation_depth(&query.body)?;
         let mut plan = self.plan_query_body(&query.body, order_by).await?;
@@ -992,11 +980,30 @@ impl<'a> QueryPlanner<'a> {
             };
         }
 
-        // Restore the outer CTE scope.
-        *self.cte_plans.lock().unwrap() = saved_ctes;
-
         check_levels(PlanSize::of(&plan).levels)?;
         Ok(plan)
+    }
+
+    /// Plans the CTEs of a query and makes them known while the returned
+    /// scope lives, so that one of a nested WITH is not seen outside of it and
+    /// two queries can use the same name.
+    async fn enter_ctes(&self, ctes: &[ast::CTEDefinition]) -> Result<CteScope<'_>, PlanError> {
+        let scope = CteScope {
+            plans: &self.cte_plans,
+            outer: self.cte_plans.lock().unwrap().clone(),
+        };
+        for cte in ctes {
+            let cte_plan = if cte.recursive {
+                Box::pin(self.plan_recursive_cte(cte)).await?
+            } else {
+                recursion::name_cte_columns(self.plan_query(&cte.query).await?, cte)?
+            };
+            self.cte_plans
+                .lock()
+                .unwrap()
+                .insert(cte.name.clone(), Arc::new(cte_plan));
+        }
+        Ok(scope)
     }
 
     /// Copies a plan that the statement's plan reads more than once. Fails
@@ -1144,141 +1151,141 @@ impl<'a> QueryPlanner<'a> {
 
         // 2. WHERE
         if let Some(selection) = &body.selection {
-            // Pre-pass: extract `EXISTS (...)` / `NOT EXISTS (...)`
-            // sub-predicates from the WHERE AND-tree and rewrite each
-            // one as a SemiJoin / AntiJoin against the outer plan.
-            // Nested subqueries in the remainder are planned separately.
-            //
-            // Correlation handling: each EXISTS subquery's inner
-            // WHERE is split into AND parts; the one shape we
-            // currently decorrelate is `outer_col = inner_col` (or
-            // mirror), which translates 1:1 to SemiJoin's single
-            // `(left_key, right_key)` pair. Other parts of the inner
-            // WHERE become a Filter applied to the inner plan before
-            // the SemiJoin. Anything more complex (multi-correlation,
-            // non-equi correlation, correlation in JOIN ON, …) bails
-            // out as `UnsupportedFeature`.
-            let (residual, semi_specs) = self.extract_exists_subqueries(selection, &ctx).await?;
-
-            for spec in semi_specs {
-                plan = match spec.kind {
-                    SemiJoinKind::Semi => LogicalPlan::SemiJoin {
-                        left: Box::new(plan),
-                        right: Box::new(spec.right_plan),
-                        left_key: spec.left_key,
-                        right_key: spec.right_key,
-                        residual: spec.residual,
-                        dynamic_filter_ids: Vec::new(),
-                        probe_side_filter_ids: Vec::new(),
-                    },
-                    SemiJoinKind::Anti => LogicalPlan::AntiJoin {
-                        left: Box::new(plan),
-                        right: Box::new(spec.right_plan),
-                        left_key: spec.left_key,
-                        right_key: spec.right_key,
-                        residual: spec.residual,
-                        probe_side_filter_ids: Vec::new(),
-                    },
-                };
-            }
-
-            // Second pre-pass: extract correlated scalar subqueries
-            // (e.g. TPC-H Q17's `l_quantity < (SELECT 0.2 * AVG(...)
-            // FROM lineitem WHERE l_partkey = p_partkey)`). Each one
-            // becomes a LEFT JOIN onto a decorrelated aggregate plus a
-            // residual rewrite that swaps the subquery for a column
-            // reference to the joined value.
-            let residual = if let Some(rem) = residual {
-                let (rem, leftjoin_specs) =
-                    self.extract_correlated_scalar_subqueries(rem, &ctx).await?;
-                for spec in leftjoin_specs {
-                    // Plan each outer correlation against the current
-                    // ctx BEFORE appending spec's columns (so outer
-                    // resolves only against outer-scope columns).
-                    let mut outer_keys: Vec<PlanExpr> = Vec::with_capacity(spec.correlations.len());
-                    for (outer_ast, _) in &spec.correlations {
-                        outer_keys.push(self.plan_expr(outer_ast, &ctx).await?);
-                    }
-                    let inner_offset = ctx.columns.len();
-                    let spec_schema = spec.plan.schema();
-                    ctx.add_table_columns(Some(WHERE_SUBQUERY_QUALIFIER.into()), &spec_schema);
-                    // Build the conjunctive equi-join condition: every
-                    // (outer_key_i = inner_key_i) AND-ed together.
-                    let mut keys = Vec::with_capacity(outer_keys.len());
-                    for (i, (_, inner_idx)) in spec.correlations.iter().enumerate() {
-                        let inner_key = PlanExpr::Column {
-                            index: inner_offset + inner_idx,
-                            name: spec_schema[*inner_idx].name.clone(),
-                            span: None,
-                        };
-                        keys.push(PlanExpr::BinaryOp {
-                            left: Box::new(outer_keys[i].clone()),
-                            op: ast::BinaryOp::Eq,
-                            right: Box::new(inner_key),
-                            span: None,
-                        });
-                    }
-                    let condition = JoinCondition::On(
-                        PlanExpr::conjunction(keys).expect("at least one correlation"),
-                    );
-                    plan = LogicalPlan::Join {
-                        left: Box::new(plan),
-                        right: Box::new(spec.plan),
-                        join_type: ast::JoinType::Left,
-                        condition,
-                        dynamic_filter_ids: Vec::new(),
-                    };
-                }
-                rem
-            } else {
-                None
-            };
-
-            if let Some(remaining) = residual {
-                if contains_nested_subquery(&remaining) {
-                    let parts = split_and(&remaining);
-                    if parts.iter().any(|part| {
-                        matches!(
-                            part,
-                            ast::Expr::BinaryOp {
-                                op: ast::BinaryOp::Or,
-                                ..
-                            }
-                        ) && contains_nested_subquery(part)
-                    }) {
-                        let (ordinary, nested): (Vec<_>, Vec<_>) = parts
-                            .into_iter()
-                            .partition(|part| !contains_nested_subquery(part));
-                        if let Some(ordinary) = combine_and(ordinary) {
-                            let predicate = self.plan_expr(&ordinary, &ctx).await?;
-                            plan = LogicalPlan::Filter {
-                                input: Box::new(plan),
-                                predicate,
-                            };
-                        }
-                        if let Some(nested) = combine_and(nested) {
-                            plan = self
-                                .filter_nested_subqueries(plan, &nested, &ctx, PredicateTruth::True)
-                                .await?;
-                        }
-                    } else {
-                        plan = self
-                            .filter_nested_subqueries(plan, &remaining, &ctx, PredicateTruth::True)
-                            .await?;
-                    }
-                } else {
-                    let predicate = self.plan_expr(&remaining, &ctx).await?;
-                    plan = LogicalPlan::Filter {
-                        input: Box::new(plan),
-                        predicate,
-                    };
-                }
-            }
+            plan = self.plan_where(plan, &mut ctx, selection).await?;
         }
 
         // 3. GROUP BY / HAVING, the SELECT list, DISTINCT and ORDER BY
         let clauses = Box::pin(self.plan_select_clauses(body, order_by, &mut ctx)).await?;
         self.build_select(plan, ctx, clauses)
+    }
+
+    /// The rows of `plan` where `selection` is true. Appends the columns that
+    /// decorrelated subqueries add to `ctx`.
+    async fn plan_where(
+        &self,
+        mut plan: LogicalPlan,
+        ctx: &mut PlanningContext,
+        selection: &ast::Expr,
+    ) -> Result<LogicalPlan, PlanError> {
+        let mut lowered = Cow::Borrowed(selection);
+        if value_subquery::contains_quantified(selection) {
+            value_subquery::lower_quantified(lowered.to_mut());
+        }
+        let selection = lowered.as_ref();
+
+        // Pre-pass: extract `EXISTS (...)` / `NOT EXISTS (...)`
+        // sub-predicates from the WHERE AND-tree and rewrite each
+        // one as a SemiJoin / AntiJoin against the outer plan.
+        // Nested subqueries in the remainder are planned separately.
+        let (residual, subqueries) = self.extract_exists_subqueries(selection, ctx).await?;
+
+        // A semi join lets the conditions planned above it through to the
+        // tables of a comma join; the others go on top of those conditions.
+        let (joins, others): (Vec<_>, Vec<_>) = subqueries
+            .into_iter()
+            .partition(|predicate| matches!(predicate, SubqueryPredicate::Join(_)));
+        for predicate in joins {
+            plan = predicate.apply(plan);
+        }
+
+        // Second pre-pass: extract correlated scalar subqueries
+        // (e.g. TPC-H Q17's `l_quantity < (SELECT 0.2 * AVG(...)
+        // FROM lineitem WHERE l_partkey = p_partkey)`). Each one
+        // becomes a LEFT JOIN onto a decorrelated aggregate plus a
+        // residual rewrite that swaps the subquery for a column
+        // reference to the joined value.
+        let residual = if let Some(rem) = residual {
+            let (rem, leftjoin_specs) = self.extract_correlated_scalar_subqueries(rem, ctx).await?;
+            for spec in leftjoin_specs {
+                // Plan each outer correlation against the current
+                // ctx BEFORE appending spec's columns (so outer
+                // resolves only against outer-scope columns).
+                let mut outer_keys: Vec<PlanExpr> = Vec::with_capacity(spec.correlations.len());
+                for (outer_ast, _) in &spec.correlations {
+                    outer_keys.push(self.plan_expr(outer_ast, ctx).await?);
+                }
+                let inner_offset = ctx.columns.len();
+                let spec_schema = spec.plan.schema();
+                ctx.add_table_columns(Some(WHERE_SUBQUERY_QUALIFIER.into()), &spec_schema);
+                // Build the conjunctive equi-join condition: every
+                // (outer_key_i = inner_key_i) AND-ed together.
+                let mut keys = Vec::with_capacity(outer_keys.len());
+                for (i, (_, inner_idx)) in spec.correlations.iter().enumerate() {
+                    let inner_key = PlanExpr::Column {
+                        index: inner_offset + inner_idx,
+                        name: spec_schema[*inner_idx].name.clone(),
+                        span: None,
+                    };
+                    keys.push(PlanExpr::BinaryOp {
+                        left: Box::new(outer_keys[i].clone()),
+                        op: ast::BinaryOp::Eq,
+                        right: Box::new(inner_key),
+                        span: None,
+                    });
+                }
+                let condition = JoinCondition::On(
+                    PlanExpr::conjunction(keys).expect("at least one correlation"),
+                );
+                plan = LogicalPlan::Join {
+                    left: Box::new(plan),
+                    right: Box::new(spec.plan),
+                    join_type: ast::JoinType::Left,
+                    condition,
+                    dynamic_filter_ids: Vec::new(),
+                };
+            }
+            rem
+        } else {
+            None
+        };
+
+        if let Some(remaining) = residual {
+            let (joined, remaining) =
+                Box::pin(self.join_value_subqueries(plan, remaining, ctx)).await?;
+            plan = joined;
+            if contains_nested_subquery(&remaining) {
+                let parts = split_and(&remaining);
+                if parts.iter().any(|part| {
+                    matches!(
+                        part,
+                        ast::Expr::BinaryOp {
+                            op: ast::BinaryOp::Or,
+                            ..
+                        }
+                    ) && contains_nested_subquery(part)
+                }) {
+                    let (ordinary, nested): (Vec<_>, Vec<_>) = parts
+                        .into_iter()
+                        .partition(|part| !contains_nested_subquery(part));
+                    if let Some(ordinary) = combine_and(ordinary) {
+                        let predicate = self.plan_expr(&ordinary, ctx).await?;
+                        plan = LogicalPlan::Filter {
+                            input: Box::new(plan),
+                            predicate,
+                        };
+                    }
+                    if let Some(nested) = combine_and(nested) {
+                        plan = self
+                            .filter_nested_subqueries(plan, &nested, ctx, PredicateTruth::True)
+                            .await?;
+                    }
+                } else {
+                    plan = self
+                        .filter_nested_subqueries(plan, &remaining, ctx, PredicateTruth::True)
+                        .await?;
+                }
+            } else {
+                let predicate = self.plan_expr(&remaining, ctx).await?;
+                plan = LogicalPlan::Filter {
+                    input: Box::new(plan),
+                    predicate,
+                };
+            }
+        }
+        for predicate in others {
+            plan = predicate.apply(plan);
+        }
+        Ok(plan)
     }
 
     /// Plans the SELECT list's window-function calls over `ctx`, those with
@@ -1594,19 +1601,16 @@ impl<'a> QueryPlanner<'a> {
         &self,
         selection: &ast::Expr,
         outer_ctx: &PlanningContext,
-    ) -> Result<(Option<ast::Expr>, Vec<SemiJoinSpec>), PlanError> {
+    ) -> Result<(Option<ast::Expr>, Vec<SubqueryPredicate>), PlanError> {
         let parts = split_and(selection);
         let mut residual: Vec<ast::Expr> = Vec::new();
-        let mut specs: Vec<SemiJoinSpec> = Vec::new();
+        let mut specs: Vec<SubqueryPredicate> = Vec::new();
         for part in parts {
             match part {
                 ast::Expr::Exists {
                     subquery, negated, ..
                 } => {
-                    let spec = self
-                        .decorrelate_exists(*subquery, outer_ctx, negated)
-                        .await?;
-                    specs.push(spec);
+                    specs.push(self.exists_predicate(&subquery, outer_ctx, negated).await?);
                 }
                 ast::Expr::InSubquery {
                     expr,
@@ -1614,10 +1618,21 @@ impl<'a> QueryPlanner<'a> {
                     negated,
                     ..
                 } => {
-                    let in_specs = self
-                        .decorrelate_in_subquery(*expr, *subquery, outer_ctx, negated)
-                        .await?;
-                    specs.extend(in_specs);
+                    let truth = if negated {
+                        PredicateTruth::False
+                    } else {
+                        PredicateTruth::True
+                    };
+                    match self
+                        .decorrelate_in_subquery(&expr, &subquery, outer_ctx, negated)
+                        .await
+                    {
+                        Ok(joins) => specs.extend(joins.into_iter().map(SubqueryPredicate::from)),
+                        Err(e) => specs.push(
+                            self.in_after_error(e, &expr, &subquery, outer_ctx, truth)
+                                .await?,
+                        ),
+                    }
                 }
                 other => residual.push(other),
             }
@@ -1751,10 +1766,10 @@ impl<'a> QueryPlanner<'a> {
                 subquery, negated, ..
             } => {
                 let anti = matches!(truth, PredicateTruth::False | PredicateTruth::NotTrue);
-                let spec = self
-                    .decorrelate_exists(*subquery.clone(), ctx, *negated ^ anti)
+                let predicate = self
+                    .exists_predicate(subquery, ctx, *negated ^ anti)
                     .await?;
-                Ok(apply_semi_join(input, spec))
+                Ok(predicate.apply(input))
             }
             ast::Expr::InSubquery {
                 expr,
@@ -1772,27 +1787,33 @@ impl<'a> QueryPlanner<'a> {
                 } else {
                     truth
                 };
-                let specs = match requested {
+                let uncorrelated = match requested {
                     PredicateTruth::True | PredicateTruth::False => {
-                        self.decorrelate_in_subquery(
-                            *expr.clone(),
-                            *subquery.clone(),
-                            ctx,
-                            requested == PredicateTruth::False,
-                        )
-                        .await?
+                        let negated = requested == PredicateTruth::False;
+                        self.decorrelate_in_subquery(expr, subquery, ctx, negated)
+                            .await
                     }
-                    PredicateTruth::NotTrue => {
-                        let mut specs = self
-                            .decorrelate_in_subquery(*expr.clone(), *subquery.clone(), ctx, false)
-                            .await?;
-                        specs[0].kind = SemiJoinKind::Anti;
-                        specs
-                    }
-                    PredicateTruth::NotFalse => {
-                        return self.in_subquery_not_false(input, expr, subquery, ctx).await;
+                    PredicateTruth::NotTrue | PredicateTruth::NotFalse => {
+                        self.decorrelate_in_subquery(expr, subquery, ctx, false)
+                            .await
                     }
                 };
+                let mut specs = match uncorrelated {
+                    Ok(specs) => specs,
+                    Err(e) => {
+                        let predicate = self
+                            .in_after_error(e, expr, subquery, ctx, requested)
+                            .await?;
+                        return Ok(predicate.apply(input));
+                    }
+                };
+                match requested {
+                    PredicateTruth::True | PredicateTruth::False => {}
+                    PredicateTruth::NotTrue => specs[0].kind = SemiJoinKind::Anti,
+                    PredicateTruth::NotFalse => {
+                        return self.in_subquery_not_false(input, specs.remove(0), ctx)
+                    }
+                }
                 Ok(specs.into_iter().fold(input, apply_semi_join))
             }
             _ => self.filter_by_truth(input, expr, ctx, truth).await,
@@ -1855,17 +1876,13 @@ impl<'a> QueryPlanner<'a> {
     ///
     /// A row of a NULL `<expr>` over an empty subquery is FALSE and is left
     /// out. A part that cannot have rows (non-nullable column) is skipped.
-    async fn in_subquery_not_false(
+    /// `matched` is the semi join for the first part.
+    fn in_subquery_not_false(
         &self,
         input: LogicalPlan,
-        expr: &ast::Expr,
-        subquery: &ast::Query,
+        matched: SemiJoinSpec,
         ctx: &PlanningContext,
     ) -> Result<LogicalPlan, PlanError> {
-        let mut specs = self
-            .decorrelate_in_subquery(expr.clone(), subquery.clone(), ctx, false)
-            .await?;
-        let matched = specs.remove(0);
         let sub_plan = self.copy_plan(&matched.right_plan)?;
         let sub_column = sub_plan.schema().remove(0);
         let outer_nullable = match &matched.left_key {
@@ -2063,12 +2080,12 @@ impl<'a> QueryPlanner<'a> {
     /// and rejects a NULL outer key when the subquery is nonempty.
     async fn decorrelate_in_subquery(
         &self,
-        outer_expr: ast::Expr,
-        subquery: ast::Query,
+        outer_expr: &ast::Expr,
+        subquery: &ast::Query,
         outer_ctx: &PlanningContext,
         negated: bool,
     ) -> Result<Vec<SemiJoinSpec>, PlanError> {
-        let subplan = self.plan_query(&subquery).await?;
+        let subplan = self.plan_query(subquery).await?;
         let sub_schema = subplan.schema();
         if sub_schema.len() != 1 {
             return Err(PlanError::invalid_expression(format!(
@@ -2077,7 +2094,7 @@ impl<'a> QueryPlanner<'a> {
             )));
         }
 
-        let left_key = self.plan_expr(&outer_expr, outer_ctx).await?;
+        let left_key = self.plan_expr(outer_expr, outer_ctx).await?;
         let right_key = PlanExpr::Column {
             index: 0,
             name: sub_schema[0].name.clone(),
@@ -2526,125 +2543,23 @@ impl<'a> QueryPlanner<'a> {
         }))
     }
 
-    /// Decorrelate one `EXISTS (...) / NOT EXISTS (...)` subquery.
-    /// Currently handles the single-equi-correlation shape (the only
-    /// one needed by TPC-H Q04/Q21/Q22). The inner subquery's body
-    /// MUST be a SELECT with a FROM clause and at least one
-    /// `outer_col = inner_col` AND-conjunct in its WHERE.
-    async fn decorrelate_exists(
+    /// `expr IN (subquery)` after planning it as an uncorrelated one failed
+    /// with `error`: an unknown column may be one of the outer query.
+    async fn in_after_error(
         &self,
-        subquery: ast::Query,
-        outer_ctx: &PlanningContext,
-        negated: bool,
-    ) -> Result<SemiJoinSpec, PlanError> {
-        let body = match subquery.body {
-            ast::QueryBody::Select(s) => s,
-            _ => {
-                return Err(PlanError::invalid_expression(
-                    "EXISTS subquery body must be a SELECT (no UNION/INTERSECT/EXCEPT)".to_string(),
-                ))
-            }
-        };
-        if !subquery.ctes.is_empty() {
-            return Err(PlanError::invalid_expression(
-                "EXISTS subquery with CTE not yet supported".to_string(),
-            ));
+        error: PlanError,
+        expr: &ast::Expr,
+        subquery: &ast::Query,
+        ctx: &PlanningContext,
+        truth: PredicateTruth,
+    ) -> Result<SubqueryPredicate, PlanError> {
+        if !matches!(error, PlanError::ColumnNotFound { .. }) {
+            return Err(error);
         }
-        if body.distinct {
-            return Err(PlanError::invalid_expression(
-                "EXISTS subquery with DISTINCT not yet supported".to_string(),
-            ));
-        }
-        if !body.group_by.is_empty() || body.having.is_some() {
-            return Err(PlanError::invalid_expression(
-                "EXISTS subquery with GROUP BY / HAVING not yet supported".to_string(),
-            ));
-        }
-
-        let (inner_plan, inner_ctx) = self.plan_from(&body.from).await?;
-
-        let inner_where = body.selection.ok_or_else(|| {
-            PlanError::invalid_expression(
-                "EXISTS subquery without WHERE — no correlation predicate to extract".to_string(),
-            )
-        })?;
-        let parts = split_and(&inner_where);
-
-        let mut inner_only_parts: Vec<ast::Expr> = Vec::new();
-        let mut residual_parts: Vec<ast::Expr> = Vec::new();
-        let mut correlation: Option<(ast::Expr, ast::Expr)> = None;
-        for part in parts {
-            if let Some(pair) = try_match_correlation(&part, outer_ctx, &inner_ctx) {
-                if correlation.is_some() {
-                    return Err(PlanError::invalid_expression(
-                        "EXISTS subquery with multiple correlation predicates not yet supported"
-                            .to_string(),
-                    ));
-                }
-                correlation = Some(pair);
-            } else if references_outer(&part, &inner_ctx) {
-                // Mixed outer-and-inner predicate that isn't an
-                // equi-correlation. Carry as SemiJoin residual; it
-                // gets evaluated on each (outer_row, inner_row) match
-                // candidate at execution time. Covers TPC-H Q21's
-                // `l2.l_suppkey <> l1.l_suppkey`.
-                residual_parts.push(part);
-            } else {
-                inner_only_parts.push(part);
-            }
-        }
-
-        let (outer_key_ast, inner_key_ast) = correlation.ok_or_else(|| {
-            PlanError::invalid_expression(
-                "EXISTS subquery has no equi-correlation predicate (`outer.col = inner.col`)"
-                    .to_string(),
-            )
-        })?;
-
-        let left_key = self.plan_expr(&outer_key_ast, outer_ctx).await?;
-        let right_key = self.plan_expr(&inner_key_ast, &inner_ctx).await?;
-
-        let mut final_inner = inner_plan;
-        if !inner_only_parts.is_empty() {
-            let combined = combine_and(inner_only_parts).expect("non-empty");
-            let pred = self.plan_expr(&combined, &inner_ctx).await?;
-            final_inner = LogicalPlan::Filter {
-                input: Box::new(final_inner),
-                predicate: pred,
-            };
-        }
-
-        // Plan the residual against a combined ctx where outer columns
-        // sit at indices 0..outer_width and inner columns shift up to
-        // start at outer_width. This matches the joined-batch column
-        // layout that `SemiJoinExec` materializes at runtime.
-        let residual = if residual_parts.is_empty() {
-            None
-        } else {
-            let outer_width = outer_ctx.columns.len();
-            let mut combined_ctx = PlanningContext::new();
-            for (q, c) in &outer_ctx.columns {
-                combined_ctx.columns.push((q.clone(), c.clone()));
-            }
-            for (q, c) in &inner_ctx.columns {
-                combined_ctx.columns.push((q.clone(), c.clone()));
-            }
-            let _ = outer_width; // documents the layout; used implicitly via combined_ctx ordering
-            let combined = combine_and(residual_parts).expect("non-empty");
-            Some(self.plan_expr(&combined, &combined_ctx).await?)
-        };
-
-        Ok(SemiJoinSpec {
-            kind: if negated {
-                SemiJoinKind::Anti
-            } else {
-                SemiJoinKind::Semi
-            },
-            right_plan: final_inner,
-            left_key,
-            right_key,
-            residual,
-        })
+        let predicate = self
+            .correlated_in_predicate(expr, subquery, ctx, truth)
+            .await?;
+        predicate.ok_or_else(|| select_subquery::outer_reference_error(error, ctx))
     }
 
     /// Plan the FROM clause: resolve tables, build join tree.
@@ -3063,9 +2978,11 @@ impl<'a> QueryPlanner<'a> {
             } => {
                 // `x ± INTERVAL` and `INTERVAL + x`: lowered by `x`'s type.
                 let interval = match (as_interval(left), op, as_interval(right)) {
-                    (None, ast::BinaryOp::Plus | ast::BinaryOp::Minus, Some((value, unit, span))) => {
-                        Some((left.as_ref(), value, unit, span, false))
-                    }
+                    (
+                        None,
+                        ast::BinaryOp::Plus | ast::BinaryOp::Minus,
+                        Some((value, unit, span)),
+                    ) => Some((left.as_ref(), value, unit, span, false)),
                     (Some((value, unit, span)), ast::BinaryOp::Plus, None) => {
                         Some((right.as_ref(), value, unit, span, true))
                     }
@@ -3191,7 +3108,8 @@ impl<'a> QueryPlanner<'a> {
                         ctx.columns.iter().map(|(_, col)| col.clone()).collect();
                     check_percentile_call(name, &plan_args, &schema, node_span)?;
                 }
-                let keeps_one_row = check_common_aggregate(name, &plan_args, *distinct, ctx, node_span)?;
+                let keeps_one_row =
+                    check_common_aggregate(name, &plan_args, *distinct, ctx, node_span)?;
                 let approx_distinct = name.eq_ignore_ascii_case("APPROX_DISTINCT");
                 if approx_distinct {
                     check_approx_distinct_call(&plan_args, node_span)?;
@@ -3282,7 +3200,10 @@ impl<'a> QueryPlanner<'a> {
                 };
                 let mut when_clauses = Vec::with_capacity(conditions.len());
                 for (cond, res) in conditions.iter().zip(results.iter()) {
-                    when_clauses.push((self.plan_expr(cond, ctx).await?, self.plan_expr(res, ctx).await?));
+                    when_clauses.push((
+                        self.plan_expr(cond, ctx).await?,
+                        self.plan_expr(res, ctx).await?,
+                    ));
                 }
                 let el = match else_result {
                     Some(expr) => Some(Box::new(self.plan_expr(expr, ctx).await?)),
@@ -3295,15 +3216,21 @@ impl<'a> QueryPlanner<'a> {
                     span: node_span,
                 })
             }
-            ast::Expr::InSubquery { .. } | ast::Expr::Exists { .. } => {
-                Err(PlanError::invalid_expression(
-                    "IN/EXISTS subquery expressions are handled at the plan level, not in plan_expr"
-                        .to_string(),
-                ))
+            ast::Expr::Exists {
+                subquery, negated, ..
+            } => Box::pin(self.plan_exists_once(subquery, *negated, ctx)).await,
+            ast::Expr::InSubquery {
+                expr,
+                subquery,
+                negated,
+                span,
+            } => Box::pin(self.plan_in_collected(expr, subquery, *negated, *span, ctx)).await,
+            ast::Expr::Quantified { .. } => {
+                let mut lowered = expr.clone();
+                value_subquery::lower_quantified(&mut lowered);
+                Box::pin(self.plan_expr(&lowered, ctx)).await
             }
-            ast::Expr::WindowFunction { .. } => {
-                Box::pin(self.plan_window_result(expr, ctx)).await
-            }
+            ast::Expr::WindowFunction { .. } => Box::pin(self.plan_window_result(expr, ctx)).await,
             ast::Expr::Array { elements, .. } => {
                 if elements.is_empty() {
                     return Err(PlanError::invalid_expression(
@@ -3702,6 +3629,20 @@ fn is_aggregate_function(name: &str) -> bool {
             | "VAR_POP"
             | "APPROX_DISTINCT"
     )
+}
+
+type CtePlans = std::collections::HashMap<String, Arc<LogicalPlan>>;
+
+/// See [`QueryPlanner::enter_ctes`].
+struct CteScope<'a> {
+    plans: &'a std::sync::Mutex<CtePlans>,
+    outer: CtePlans,
+}
+
+impl Drop for CteScope<'_> {
+    fn drop(&mut self) {
+        *self.plans.lock().unwrap() = std::mem::take(&mut self.outer);
+    }
 }
 
 /// Direction of an EXISTS/NOT EXISTS rewrite.
@@ -5089,64 +5030,11 @@ fn check_navigation_args(
 
 /// Collects the window-function calls in `expr`.
 fn collect_window_calls<'e>(expr: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
-    use ast::Expr as E;
-    match expr {
-        E::WindowFunction { .. } => out.push(expr),
-        E::BinaryOp { left, right, .. } => {
-            collect_window_calls(left, out);
-            collect_window_calls(right, out);
-        }
-        E::UnaryOp { expr, .. }
-        | E::IsNull { expr, .. }
-        | E::IsNotNull { expr, .. }
-        | E::Cast { expr, .. }
-        | E::Nested { expr, .. }
-        | E::FieldAccess { expr, .. } => collect_window_calls(expr, out),
-        E::Subscript { expr, index, .. } => {
-            collect_window_calls(expr, out);
-            collect_window_calls(index, out);
-        }
-        E::Between {
-            expr, low, high, ..
-        } => {
-            collect_window_calls(expr, out);
-            collect_window_calls(low, out);
-            collect_window_calls(high, out);
-        }
-        E::InList { expr, list, .. } => {
-            collect_window_calls(expr, out);
-            for e in list {
-                collect_window_calls(e, out);
-            }
-        }
-        E::Function { args, order_by, .. } => {
-            for a in args {
-                if let ast::FunctionArg::Unnamed(e) = a {
-                    collect_window_calls(e, out);
-                }
-            }
-            for o in order_by {
-                collect_window_calls(&o.expr, out);
-            }
-        }
-        E::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-            ..
-        } => {
-            for e in operand
-                .iter()
-                .chain(else_result.iter())
-                .map(|b| &**b)
-                .chain(conditions)
-                .chain(results)
-            {
-                collect_window_calls(e, out);
-            }
-        }
-        _ => {}
+    if let ast::Expr::WindowFunction { .. } = expr {
+        return out.push(expr);
+    }
+    for child in select_subquery::children(expr) {
+        collect_window_calls(child, out);
     }
 }
 
@@ -5545,6 +5433,11 @@ fn write_ast_unqualified(out: &mut String, expr: &ast::Expr) {
             );
             write_ast_unqualified(out, array);
             let _ = write!(out, ")");
+        }
+        ast::Expr::Quantified { expr, op, all, .. } => {
+            write_ast_unqualified(out, expr);
+            let quantifier = if *all { "ALL" } else { "ANY" };
+            let _ = write!(out, " {op} {quantifier} (subquery)");
         }
         ast::Expr::Subscript { expr, index, .. } => {
             write_ast_unqualified(out, expr);

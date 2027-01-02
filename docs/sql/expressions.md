@@ -457,12 +457,67 @@ logic: `x NOT IN (...)` is NULL, so the row is dropped, when `x` is NULL
 and the subquery has rows, or when the subquery returns a NULL and nothing
 matches.
 
+The subquery may refer to the outer row, and a list of rows works in its
+place:
+
+```sql
+SELECT * FROM orders o
+WHERE o.price IN (SELECT p.price FROM prices p WHERE p.item = o.item);
+
+SELECT * FROM orders WHERE region IN (VALUES 'US', 'CA');
+```
+
 ### EXISTS Subquery
 
 ```sql
 SELECT * FROM customers c
 WHERE EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
 ```
+
+The subquery may compare with the outer row in any way, for example with
+several columns, with `<` or inside an `OR`, or not refer to it at all. At
+least one `=` between a column of the subquery and one of the outer row makes
+it a hash join; without one every pair of rows is compared, which is slow for
+large tables.
+
+A correlated `EXISTS` or `IN` subquery is refused with a planning error when
+it has a `LIMIT 0`, an `OFFSET`, or a `GROUP BY` / `HAVING` next to a
+condition other than `=`, when an `IN` subquery aggregates or has a `LIMIT`,
+and when a subquery nested inside it refers to the outermost query.
+
+### Comparison with ALL, ANY or SOME
+
+```sql
+SELECT * FROM products WHERE price >= ALL (SELECT price FROM products);
+SELECT * FROM orders WHERE total > ANY (SELECT total FROM refunds);
+```
+
+`ALL` is true if the comparison holds for every value of the subquery, also
+if there is none. `ANY`, or `SOME`, is true if it holds for at least one. A
+NULL among the values makes the result NULL unless the others decide it.
+`= ANY` is `IN` and `<> ALL` is `NOT IN`. With an array in place of the
+subquery only these two are supported.
+
+### Subqueries as values
+
+`EXISTS`, `IN` and the comparisons above are boolean expressions and can stand
+anywhere, for example in the `SELECT` list or under `CASE`:
+
+```sql
+SELECT id,
+       EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id) AS has_orders,
+       CASE WHEN id IN (SELECT customer_id FROM vip) THEN 'vip' END AS tier
+FROM customers c;
+```
+
+- Outside the conditions of a `WHERE` clause, a correlated one follows the
+  rules of the next section: it needs an `=` correlation and takes no other
+  kind. It works in the `SELECT` list and in `WHERE`, not in `HAVING`,
+  `ORDER BY` or `ON`.
+- In a query with `GROUP BY` or aggregates, and in `HAVING`, `ORDER BY` and
+  `ON`, the distinct values of an `IN` subquery are held in memory.
+
+A list of rows can take the place of a subquery: `SELECT (VALUES 3)`.
 
 ### Correlated scalar subquery in the SELECT list
 

@@ -122,6 +122,7 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
             .with_tokens_with_locations(tokens)
             .parse_statements()
     };
+    let tokens = bare_values::as_subqueries(tokens);
     // Only text that does not parse as it is: `values` can also be a name.
     let bare = bare_values::may_have(&tokens).then(|| tokens.clone());
     let statements = parse(tokens)
@@ -2022,6 +2023,25 @@ mod tests {
             select_body(&query).selection.as_deref(),
             Some(Expr::InSubquery { negated: false, .. })
         ));
+    }
+
+    /// sqlparser reads `VALUES -3` as a subtraction.
+    #[test]
+    fn in_values_that_start_with_a_sign() {
+        let same = |a: &str, b: &str| {
+            let text = |sql: &str| parse(sql).unwrap().to_string();
+            assert_eq!(text(a), text(b));
+        };
+        same(
+            "SELECT 1 WHERE x IN (VALUES -3, 2)",
+            "SELECT 1 WHERE x IN (VALUES (-3), (2))",
+        );
+        same(
+            "SELECT 1 WHERE x NOT IN (values +3 * 2 - 1)",
+            "SELECT 1 WHERE x NOT IN (VALUES ((+3 * 2) - 1))",
+        );
+        let list = parse("SELECT 1 WHERE x IN (\"values\" - 3, 2)").unwrap();
+        assert!(!list.to_string().contains("VALUES"), "{list}");
     }
 
     #[test]

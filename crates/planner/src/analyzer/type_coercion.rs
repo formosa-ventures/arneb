@@ -621,6 +621,15 @@ fn analyze_window(
             None,
         )?;
         json::check_function(&function.name, &function.args, &input_schema, None)?;
+        let keys = function.args.len() - function.arg_order.len();
+        json::check_ordered(&function.args[keys..], &input_schema, None)?;
+        let args = std::mem::take(&mut function.args);
+        (function.name, function.args) = json::function_call(
+            std::mem::take(&mut function.name),
+            args,
+            function.distinct,
+            &input_schema,
+        );
         coerce_navigation_args(function, &input_schema, ctx)?;
     }
     Ok(LogicalPlan::Window {
@@ -3795,6 +3804,8 @@ mod tests {
                 order_by: vec![],
                 frame: arneb_sql_parser::ast::WindowFrame::Range,
                 ignore_nulls: false,
+                distinct: false,
+                arg_order: vec![],
                 output_name: "s".into(),
             }],
         };
@@ -3857,6 +3868,8 @@ mod tests {
                 }],
                 frame: arneb_sql_parser::ast::WindowFrame::Range,
                 ignore_nulls: false,
+                distinct: false,
+                arg_order: vec![],
                 output_name: "s".into(),
             }],
         };

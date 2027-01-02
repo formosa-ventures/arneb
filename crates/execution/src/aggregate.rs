@@ -1140,11 +1140,6 @@ pub(crate) fn create_accumulator(
     distinct: bool,
 ) -> Result<Box<dyn Accumulator>, ExecutionError> {
     let upper = func_name.to_uppercase();
-    if distinct && variance_mode(&upper).is_some() {
-        return Err(ExecutionError::InvalidOperation(format!(
-            "{upper}(DISTINCT) is not supported"
-        )));
-    }
     // DISTINCT changes nothing for a count of distinct values.
     if let Some(step) = approx_distinct::Step::from_name(&upper) {
         return Ok(Box::new(ApproxDistinctAccumulator::new(step)));
@@ -5183,6 +5178,14 @@ mod tests {
                     ScalarValue::Null,
                 ],
             ),
+            (
+                "STDDEV_POP",
+                [
+                    ScalarValue::Float64(1.0),
+                    ScalarValue::Float64(2.0),
+                    ScalarValue::Null,
+                ],
+            ),
         ];
         for (name, expected) in expected {
             let new = || create_grouped_accumulator(name, false, true).unwrap();
@@ -5203,7 +5206,6 @@ mod tests {
             }
             state_round_trips(new(), &ids, values.clone());
         }
-        assert!(create_grouped_accumulator("STDDEV", false, true).is_err());
     }
 
     #[test]

@@ -181,7 +181,7 @@ pub(super) fn frame_bytes(frame: WindowFrame, rows: usize) -> usize {
 }
 
 /// Whether `frame` starts with the partition, and whether it ends with it.
-fn unbounded(frame: WindowFrame) -> (bool, bool) {
+pub(super) fn unbounded(frame: WindowFrame) -> (bool, bool) {
     match frame {
         WindowFrame::RowsBetween { start, end } | WindowFrame::GroupsBetween { start, end } => {
             (start.is_none(), end.is_none())

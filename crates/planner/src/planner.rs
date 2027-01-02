@@ -1332,6 +1332,8 @@ impl<'a> QueryPlanner<'a> {
         let ast::Expr::WindowFunction {
             name,
             args,
+            distinct,
+            arg_order,
             partition_by,
             order_by,
             ignore_nulls,
@@ -1344,18 +1346,21 @@ impl<'a> QueryPlanner<'a> {
         let upper = name.to_ascii_uppercase();
         let arity_ok = match upper.as_str() {
             "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" => args.is_empty(),
-            "COUNT" => args.len() <= 1,
+            "COUNT" => args.len() == 1 || args.is_empty() && !distinct,
             "SUM" | "AVG" | "MIN" | "MAX" | "NTILE" | "FIRST_VALUE" | "LAST_VALUE" => {
                 args.len() == 1
             }
             "NTH_VALUE" => args.len() == 2,
             "LAG" | "LEAD" => (1..=3).contains(&args.len()),
+            // Checked with the GROUP BY form below.
+            _ if is_aggregate_function(&upper) && !is_percentile(&upper) => !args.is_empty(),
             _ => {
                 return Err(PlanError::UnsupportedExpression {
                     message: format!(
                         "window function {name} is not supported (supported: ROW_NUMBER, \
                          RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, \
-                         FIRST_VALUE, LAST_VALUE, NTH_VALUE, SUM, AVG, COUNT, MIN, MAX)"
+                         FIRST_VALUE, LAST_VALUE, NTH_VALUE and the aggregate functions \
+                         except PERCENTILE_CONT and PERCENTILE_DISC)"
                     ),
                     location: None,
                 })
@@ -1386,10 +1391,21 @@ impl<'a> QueryPlanner<'a> {
             )));
         }
 
-        let mut fn_args = Vec::with_capacity(args.len());
-        for a in args {
-            fn_args.push(self.plan_expr(a, ctx).await?);
-        }
+        let (fn_args, distinct, arg_order) = if is_aggregate_function(&upper) && !args.is_empty() {
+            self.plan_window_aggregate(name, args, *distinct, arg_order, ctx)
+                .await?
+        } else if *distinct || !arg_order.is_empty() {
+            let clause = if *distinct { "DISTINCT" } else { "ORDER BY" };
+            return Err(PlanError::invalid_expression(format!(
+                "window function {name} does not take {clause} in its arguments"
+            )));
+        } else {
+            let mut fn_args = Vec::with_capacity(args.len());
+            for a in args {
+                fn_args.push(self.plan_expr(a, ctx).await?);
+            }
+            (fn_args, false, vec![])
+        };
         check_navigation_args(&upper, &fn_args, ctx)?;
         let mut fn_partition = Vec::with_capacity(partition_by.len());
         for p in partition_by {
@@ -1414,8 +1430,54 @@ impl<'a> QueryPlanner<'a> {
             order_by: fn_order,
             frame: frame.unwrap_or(ast::WindowFrame::Range),
             ignore_nulls: *ignore_nulls,
+            distinct,
+            arg_order,
             output_name: call.to_string(),
         })
+    }
+
+    /// The arguments of an aggregate called with OVER, planned and checked as
+    /// for GROUP BY: `(args, distinct, arg_order)` of [`WindowFunctionDef`].
+    async fn plan_window_aggregate(
+        &self,
+        name: &str,
+        args: &[ast::Expr],
+        distinct: bool,
+        arg_order: &[ast::OrderByExpr],
+        ctx: &PlanningContext,
+    ) -> Result<(Vec<PlanExpr>, bool, Vec<(bool, bool)>), PlanError> {
+        if !arg_order.is_empty() {
+            check_aggregate_order_by(name)?;
+        }
+        let call = ast::Expr::Function {
+            name: name.to_string(),
+            args: args
+                .iter()
+                .cloned()
+                .map(ast::FunctionArg::Unnamed)
+                .collect(),
+            distinct,
+            order_by: arg_order.to_vec(),
+            span: args[0].span(),
+        };
+        let PlanExpr::Function {
+            mut args,
+            distinct,
+            order_by,
+            ..
+        } = Box::pin(self.plan_expr(&call, ctx)).await?
+        else {
+            return Err(PlanError::invalid_expression(format!(
+                "{name} is not an aggregate function"
+            )));
+        };
+        let keys = order_by.map_or_else(Vec::new, |keys| *keys);
+        let arg_order = keys.iter().map(|key| (key.asc, key.nulls_first)).collect();
+        args.extend(keys.into_iter().map(|key| key.expr));
+        // One value more or less changes nothing for these.
+        let any_number = ["MIN", "MAX", "BOOL_AND", "BOOL_OR"];
+        let distinct = distinct && !any_number.iter().any(|f| name.eq_ignore_ascii_case(f));
+        Ok((args, distinct, arg_order))
     }
 
     /// A window-function call as the column that holds its result: it is
@@ -4251,6 +4313,8 @@ fn wrap_matching_cte_with_window(
                     order_by: Vec::new(),
                     frame: ast::WindowFrame::Range,
                     ignore_nulls: false,
+                    distinct: false,
+                    arg_order: vec![],
                     output_name: "__cte_max".to_string(),
                 }],
             },
@@ -5079,14 +5143,6 @@ fn check_navigation_args(
         return Err(PlanError::invalid_expression(format!(
             "{what} of window function {name} must be an integer"
         )));
-    }
-    let mut has_column = false;
-    crate::cost::visit_columns(arg, &mut |_, _| has_column = true);
-    if matches!(name, "LAG" | "LEAD") && has_column {
-        return Err(PlanError::UnsupportedExpression {
-            message: format!("{what} of window function {name} must be a constant, not a column"),
-            location: None,
-        });
     }
     Ok(())
 }

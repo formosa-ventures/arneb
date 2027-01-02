@@ -915,11 +915,13 @@ fn children(expr: &ast::Expr) -> Vec<&ast::Expr> {
             .collect(),
         E::WindowFunction {
             args,
+            arg_order,
             partition_by,
             order_by,
             ..
         } => args
             .iter()
+            .chain(arg_order.iter().map(|o| &o.expr))
             .chain(partition_by)
             .chain(order_by.iter().map(|o| &o.expr))
             .collect(),
@@ -974,11 +976,13 @@ pub(super) fn children_mut(expr: &mut ast::Expr) -> Vec<&mut ast::Expr> {
             .collect(),
         E::WindowFunction {
             args,
+            arg_order,
             partition_by,
             order_by,
             ..
         } => args
             .iter_mut()
+            .chain(arg_order.iter_mut().map(|o| &mut o.expr))
             .chain(partition_by)
             .chain(order_by.iter_mut().map(|o| &mut o.expr))
             .collect(),

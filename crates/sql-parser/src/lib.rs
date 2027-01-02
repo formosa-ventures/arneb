@@ -2699,10 +2699,15 @@ mod tests {
     }
 
     #[test]
-    fn window_aggregate_order_by_is_refused() {
-        match parse("SELECT sum(x ORDER BY y) OVER () FROM t") {
-            Err(ParseError::UnsupportedFeature(msg)) => assert!(msg.contains("ORDER BY"), "{msg}"),
-            other => panic!("expected UnsupportedFeature, got {other:?}"),
+    fn window_aggregate_arguments_survive_display() {
+        for sql in [
+            "array_agg(x ORDER BY y DESC NULLS LAST, z) OVER (ORDER BY y)",
+            "count(DISTINCT x) OVER (PARTITION BY y)",
+        ] {
+            assert_eq!(
+                first_projection(&format!("SELECT {sql} FROM t")).to_string(),
+                sql
+            );
         }
     }
 

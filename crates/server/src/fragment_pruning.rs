@@ -811,6 +811,8 @@ mod tests {
                 order_by: vec![],
                 frame: arneb_sql_parser::ast::WindowFrame::Range,
                 ignore_nulls: false,
+                distinct: false,
+                arg_order: vec![],
                 output_name: "rn".into(),
             }],
         };

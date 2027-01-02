@@ -594,6 +594,8 @@ impl PlanningContext {
         a.name == b.name
             && a.frame == b.frame
             && a.ignore_nulls == b.ignore_nulls
+            && a.distinct == b.distinct
+            && a.arg_order == b.arg_order
             && self.same_list(&a.args, &b.args)
             && self.same_over(a, b)
     }
@@ -837,6 +839,8 @@ impl PlanningContext {
                     order_by,
                     frame: window.frame,
                     ignore_nulls: window.ignore_nulls,
+                    distinct: window.distinct,
+                    arg_order: window.arg_order.clone(),
                     output_name: window.output_name.clone(),
                 });
             }

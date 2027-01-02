@@ -441,6 +441,10 @@ pub enum Expr {
         name: String,
         /// Function arguments.
         args: Vec<Expr>,
+        /// Whether `DISTINCT` stands before the arguments.
+        distinct: bool,
+        /// `ORDER BY` behind the arguments, as in `array_agg(x ORDER BY y)`.
+        arg_order: Box<[OrderByExpr]>,
         /// PARTITION BY expressions.
         partition_by: Vec<Expr>,
         /// ORDER BY expressions.
@@ -1175,6 +1179,23 @@ impl Expr {
     }
 }
 
+fn fmt_order_by(f: &mut fmt::Formatter<'_>, keys: &[OrderByExpr]) -> fmt::Result {
+    for (i, key) in keys.iter().enumerate() {
+        write!(f, "{}{}", if i == 0 { "" } else { ", " }, key.expr)?;
+        match key.asc {
+            Some(true) => write!(f, " ASC")?,
+            Some(false) => write!(f, " DESC")?,
+            None => {}
+        }
+        match key.nulls_first {
+            Some(true) => write!(f, " NULLS FIRST")?,
+            Some(false) => write!(f, " NULLS LAST")?,
+            None => {}
+        }
+    }
+    Ok(())
+}
+
 impl fmt::Display for Expr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some((left, right)) = self.distinct_from_operands() {
@@ -1214,18 +1235,9 @@ impl fmt::Display for Expr {
                     }
                     write!(f, "{arg}")?;
                 }
-                for (i, ob) in order_by.iter().enumerate() {
-                    write!(f, "{}{}", if i == 0 { " ORDER BY " } else { ", " }, ob.expr)?;
-                    match ob.asc {
-                        Some(true) => write!(f, " ASC")?,
-                        Some(false) => write!(f, " DESC")?,
-                        None => {}
-                    }
-                    match ob.nulls_first {
-                        Some(true) => write!(f, " NULLS FIRST")?,
-                        Some(false) => write!(f, " NULLS LAST")?,
-                        None => {}
-                    }
+                if !order_by.is_empty() {
+                    write!(f, " ORDER BY ")?;
+                    fmt_order_by(f, order_by)?;
                 }
                 write!(f, ")")
             }
@@ -1301,6 +1313,8 @@ impl fmt::Display for Expr {
             Expr::WindowFunction {
                 name,
                 args,
+                distinct,
+                arg_order,
                 partition_by,
                 order_by,
                 ignore_nulls,
@@ -1308,11 +1322,18 @@ impl fmt::Display for Expr {
                 ..
             } => {
                 write!(f, "{name}(")?;
+                if *distinct {
+                    write!(f, "DISTINCT ")?;
+                }
                 for (i, arg) in args.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
                     write!(f, "{arg}")?;
+                }
+                if !arg_order.is_empty() {
+                    write!(f, " ORDER BY ")?;
+                    fmt_order_by(f, arg_order)?;
                 }
                 write!(f, ")")?;
                 if *ignore_nulls {
@@ -1333,22 +1354,7 @@ impl fmt::Display for Expr {
                         write!(f, " ")?;
                     }
                     write!(f, "ORDER BY ")?;
-                    for (i, o) in order_by.iter().enumerate() {
-                        if i > 0 {
-                            write!(f, ", ")?;
-                        }
-                        write!(f, "{}", o.expr)?;
-                        match o.asc {
-                            Some(true) => write!(f, " ASC")?,
-                            Some(false) => write!(f, " DESC")?,
-                            None => {}
-                        }
-                        match o.nulls_first {
-                            Some(true) => write!(f, " NULLS FIRST")?,
-                            Some(false) => write!(f, " NULLS LAST")?,
-                            None => {}
-                        }
-                    }
+                    fmt_order_by(f, order_by)?;
                 }
                 if let Some(frame) = frame {
                     write!(f, " {frame}")?;

@@ -28,18 +28,20 @@ use crate::aggregate::{create_accumulator, Accumulator};
 use crate::expression;
 use crate::fast_hash::FastHasher;
 use crate::operator::{
-    materialize_dictionary_array, record_batch_bytes, scalars_to_array, ExecutionPlan,
-    COALESCE_TARGET_ROWS,
+    aggregate_input, materialize_dictionary_array, record_batch_bytes, scalars_to_array,
+    ExecutionPlan, COALESCE_TARGET_ROWS,
 };
 use crate::spill::{SpillFile, SpillReader, SpillWriter};
 
 mod frames;
+mod growing;
 mod navigation;
 mod sliding;
 
 use navigation::{
-    constant_position, cume_dist, lag_offset, lag_or_lead, nth_value_column, ntile_buckets,
-    ntile_column, percent_rank, FrameEdgeAccumulator, NthValueAccumulator, NtileRow, ValueQueue,
+    constant_position, cume_dist, has_one_offset, lag_offset, lag_offsets, lag_or_lead,
+    nth_value_column, ntile_buckets, ntile_column, percent_rank, FrameEdgeAccumulator,
+    NthValueAccumulator, NtileRow, ValueQueue,
 };
 use sliding::FrameCursor;
 
@@ -121,6 +123,7 @@ fn compute_window_function(
     batch: &RecordBatch,
     partition_ids: &[u64],
     output_type: &ArrowDataType,
+    grow: &mut growing::Grow<'_>,
 ) -> Result<ArrayRef, ExecutionError> {
     let num_rows = batch.num_rows();
     debug_assert_eq!(partition_ids.len(), num_rows);
@@ -227,7 +230,7 @@ fn compute_window_function(
             let partitions = partition_ordinals(partition_ids);
             let mut queue = ValueQueue::default();
             queue.push(&values, 0, &partitions, func.ignore_nulls)?;
-            let offset = lag_offset(func, batch)?;
+            let offsets = lag_offsets(func, batch)?;
             lag_or_lead(
                 func,
                 batch,
@@ -236,7 +239,7 @@ fn compute_window_function(
                 &queue,
                 0,
                 &partitions,
-                offset,
+                |row| offsets[row],
             )
         }
         "NTILE" => {
@@ -256,6 +259,18 @@ fn compute_window_function(
             let values = aggregate_argument(func, batch, output_type)?;
             if has_own_frames(func) {
                 let frames = frames::frames(func, batch, partition_runs(partition_ids))?;
+                if growing::is_growing(func) {
+                    let partitions = partition_runs(partition_ids);
+                    return growing::column(
+                        func,
+                        &values,
+                        partitions,
+                        &frames,
+                        &[],
+                        output_type,
+                        grow,
+                    );
+                }
                 let mut out = Vec::with_capacity(num_rows);
                 for (from, to) in partition_runs(partition_ids) {
                     sliding::partition_values(
@@ -273,6 +288,18 @@ fn compute_window_function(
             } else {
                 Vec::new()
             };
+
+            if growing::is_growing(func) {
+                return growing::column(
+                    func,
+                    &values,
+                    partition_runs(partition_ids),
+                    &[],
+                    &changed,
+                    output_type,
+                    grow,
+                );
+            }
 
             // One value per peer group (or per partition without ORDER BY),
             // expanded to every row with `take`.
@@ -582,7 +609,7 @@ fn workspace_bytes(func: &WindowFunctionDef, rows: usize, partitions: usize) -> 
         "RANK" | "DENSE_RANK" | "PERCENT_RANK" | "CUME_DIST" => {
             rows.saturating_mul(std::mem::size_of::<i64>() + std::mem::size_of::<bool>())
         }
-        "LAG" | "LEAD" => rows.saturating_mul(ID_BYTES * 8),
+        "LAG" | "LEAD" => rows.saturating_mul(ID_BYTES * 9),
         "NTH_VALUE" => rows.saturating_mul(ID_BYTES * 4),
         "NTILE" => {
             rows.saturating_mul(2 * std::mem::size_of::<i64>() + std::mem::size_of::<NtileRow>())
@@ -898,8 +925,17 @@ impl WindowState {
                     "window function workspace",
                     n,
                 )?;
-                let column = compute_window_function(func, &chunk, chunk_ids, output_type)?;
-                self.reservation.shrink(workspace);
+                let mut grown = 0;
+                let reservation = &mut self.reservation;
+                let mut grow = |bytes| {
+                    Self::reserve(reservation, bytes, "window function state", n)?;
+                    grown += bytes;
+                    Ok(())
+                };
+                let column =
+                    compute_window_function(func, &chunk, chunk_ids, output_type, &mut grow);
+                self.reservation.shrink(workspace + grown);
+                let column = column?;
                 let column_bytes = column.get_array_memory_size();
                 Self::reserve(
                     &mut self.reservation,
@@ -1179,7 +1215,7 @@ fn aggregate_argument(
 ) -> Result<ArrayRef, ExecutionError> {
     match func.args.first() {
         Some(_) if is_frame_value(func) => typed_argument(func, batch, output_type),
-        Some(arg) => expression::evaluate(arg, batch, None),
+        Some(_) => aggregate_input(&func.name, &func.args, &func.arg_order, batch),
         None => Ok(Arc::new(Int64Array::from(vec![0i64; batch.num_rows()]))),
     }
 }
@@ -1215,7 +1251,7 @@ fn typed_values(
 /// Whether [`SpilledWindow`] can compute `func`: it reads a partition from
 /// its start, so not when a frame needs the total of the rows to the end. A
 /// `RANGE` or `GROUPS` frame with an end of its own is not found that way
-/// either.
+/// either, and the state of a growing aggregate has no limit.
 /// NTH_VALUE must find the same value for every row whose frame has it.
 fn can_spill(func: &WindowFunctionDef) -> bool {
     if func.name.eq_ignore_ascii_case("NTH_VALUE") {
@@ -1226,13 +1262,17 @@ fn can_spill(func: &WindowFunctionDef) -> bool {
         };
         return from_start && constant_position(func).is_some();
     }
+    if ["LAG", "LEAD"].contains(&func.name.to_uppercase().as_str()) {
+        return has_one_offset(func);
+    }
     !is_aggregate(func)
-        || !matches!(
-            func.frame,
-            WindowFrame::RowsBetween { end: None, .. }
-                | WindowFrame::GroupsBetween { .. }
-                | WindowFrame::RangeBetween { .. }
-        )
+        || !growing::is_growing(func)
+            && !matches!(
+                func.frame,
+                WindowFrame::RowsBetween { end: None, .. }
+                    | WindowFrame::GroupsBetween { .. }
+                    | WindowFrame::RangeBetween { .. }
+            )
 }
 
 /// Whether the rows of `func`'s frames come from [`frames::frames`].
@@ -1251,7 +1291,26 @@ fn is_aggregate(func: &WindowFunctionDef) -> bool {
     is_frame_value(func)
         || matches!(
             func.name.to_uppercase().as_str(),
-            "SUM" | "AVG" | "COUNT" | "MIN" | "MAX"
+            "SUM"
+                | "AVG"
+                | "COUNT"
+                | "MIN"
+                | "MAX"
+                | "BOOL_AND"
+                | "BOOL_OR"
+                | "ARRAY_AGG"
+                | "MAX_BY"
+                | "MIN_BY"
+                | "ARBITRARY"
+                | "ANY_VALUE"
+                | "APPROX_DISTINCT"
+                | "APPROX_PERCENTILE"
+                | "STDDEV"
+                | "STDDEV_SAMP"
+                | "STDDEV_POP"
+                | "VARIANCE"
+                | "VAR_SAMP"
+                | "VAR_POP"
         )
 }
 
@@ -1283,7 +1342,7 @@ fn window_accumulator(func: &WindowFunctionDef) -> Result<Box<dyn Accumulator>, 
             func.ignore_nulls,
         )));
     }
-    create_accumulator(&name, func.args.is_empty(), false)
+    create_accumulator(&name, func.args.is_empty(), func.distinct)
 }
 
 /// The read-ahead pass over a spilled run, for the aggregates whose frame
@@ -1880,7 +1939,7 @@ impl SpilledWindow {
                         queue,
                         first_row,
                         &partitions,
-                        offset,
+                        |_| offset,
                     )?;
                     queue.keep_last(offset);
                     column
@@ -1898,7 +1957,7 @@ impl SpilledWindow {
                         &cursor.queue,
                         first_row,
                         &partitions,
-                        offset,
+                        |_| offset,
                     )?;
                     cursor.queue.drop_through(last_row);
                     column
@@ -2167,6 +2226,8 @@ mod tests {
                 WindowFrame::Range
             },
             ignore_nulls: false,
+            distinct: false,
+            arg_order: vec![],
             output_name: format!("{name}_{rows_frame}"),
         }
     }
@@ -2191,11 +2252,21 @@ mod tests {
                 func("MIN", vec![col(3)], partitioned, ordered, false),
             ]
         };
+        let mut others = all(true, true);
+        others.truncate(8);
+        others.extend([
+            func("STDDEV", vec![col(3)], true, true, false),
+            func("VAR_POP", vec![col(2)], true, true, true),
+            func("MAX_BY", vec![col(3), col(2)], true, true, false),
+            func("MIN_BY", vec![col(2), col(3)], true, true, true),
+            func("ARBITRARY", vec![col(2)], true, true, true),
+        ]);
         vec![
             all(true, true),
             all(true, false),
             all(false, true),
             all(false, false),
+            others,
         ]
     }
 
@@ -2285,6 +2356,8 @@ mod tests {
                 f("MAX", vec![col(3)], false),
                 f("FIRST_VALUE", vec![col(2)], false),
                 f("LAST_VALUE", vec![col(2)], true),
+                f("MAX_BY", vec![col(3), col(2)], false),
+                f("ARBITRARY", vec![col(2)], false),
                 f("NTH_VALUE", vec![col(2), position(2)], false),
                 f("NTH_VALUE", vec![col(2), position(40)], true),
             ]
@@ -2329,6 +2402,85 @@ mod tests {
                     assert_eq!(column, &expected, "{} {}", func.name, func.frame);
                 }
             }
+        }
+    }
+
+    /// The aggregates that read a frame anew, over every kind of frame.
+    #[test]
+    fn growing_aggregates_match_their_definition() {
+        let input = sorted_rows(400, 4);
+        let specs = frame_specs(true, true);
+        let frames = specs.iter().map(|functions| functions[0].frame);
+        let defaults = [
+            WindowFrame::Range,
+            WindowFrame::Rows,
+            WindowFrame::Partition,
+        ];
+        for frame in frames.chain(defaults) {
+            let f = |name: &str, args: Vec<PlanExpr>, distinct: bool, keys: usize| {
+                let mut f = func(name, args, true, true, false);
+                f.frame = frame;
+                f.distinct = distinct;
+                f.arg_order = vec![(false, true); keys];
+                f
+            };
+            let functions = vec![
+                f("COUNT", vec![col(2)], true, 0),
+                f("SUM", vec![col(2)], true, 0),
+                f("APPROX_DISTINCT", vec![col(2)], false, 0),
+                f("ARRAY_AGG", vec![col(2)], false, 0),
+                f("ARRAY_AGG", vec![col(2)], true, 0),
+                f("ARRAY_AGG", vec![col(2), col(3), col(2)], false, 2),
+            ];
+            assert!(functions.iter().all(|f| !can_spill(f)));
+            let out = reference(&functions, &input);
+            let ids = partition_ids(&functions[0].partition_by, &input).unwrap();
+            let peers = order_changes(&functions[0], &input, &mut Vec::new()).unwrap();
+            for (func, column) in functions.iter().zip(&out.columns()[NAMES.len()..]) {
+                let values = aggregate_argument(func, &input, column.data_type()).unwrap();
+                let mut expected = Vec::new();
+                for (from, to) in partition_runs(&ids) {
+                    for row in from..to {
+                        let at = |o: i64| (row as i64 + o).clamp(from as i64, to as i64) as usize;
+                        let (first, last) = match frame {
+                            WindowFrame::RowsBetween { start, end } => {
+                                (start.map_or(from, at), end.map_or(to, |e| at(e + 1)))
+                            }
+                            WindowFrame::Rows => (from, row + 1),
+                            WindowFrame::Range => {
+                                (from, (row + 1..to).find(|&i| peers[i]).unwrap_or(to))
+                            }
+                            _ => (from, to),
+                        };
+                        let rows = last.saturating_sub(first);
+                        let mut acc = window_accumulator(func).unwrap();
+                        acc.update_batch(&values.slice(first.min(last), rows))
+                            .unwrap();
+                        expected.push(acc.evaluate().unwrap());
+                    }
+                }
+                let expected = typed_values(func, &expected, column.data_type()).unwrap();
+                assert_eq!(column, &expected, "{} {frame}", func.name);
+            }
+        }
+    }
+
+    /// An array for each row of a partition is more than the pool has.
+    #[tokio::test]
+    async fn the_state_of_a_growing_aggregate_is_reserved() {
+        let input = sorted_rows(4_000, 1);
+        for frame in [WindowFrame::Range, WindowFrame::Partition] {
+            let mut function = func("ARRAY_AGG", vec![col(2)], true, true, false);
+            function.frame = frame;
+            let pool = Arc::new(GreedyMemoryPool::new(4 << 20));
+            let error = run(&[function], split(&input, &[1_000]), pool.clone())
+                .await
+                .unwrap_err();
+            assert!(
+                arneb_common::error::is_resource_exhausted(&error),
+                "{error}"
+            );
+            assert_eq!(pool.reserved(), 0);
         }
     }
 
@@ -2467,7 +2619,7 @@ mod tests {
                 },
                 ..func("SUM", vec![col(2)], true, true, false)
             },
-            frame_specs(true, true)[0][8].clone(),
+            frame_specs(true, true)[0][10].clone(),
             by_row,
         ] {
             let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
@@ -2552,7 +2704,10 @@ mod tests {
         let ids = partition_ids(&functions[0].partition_by, input).unwrap();
         let mut columns = input.columns().to_vec();
         for (func, field) in functions.iter().zip(&schema.fields()[NAMES.len()..]) {
-            columns.push(compute_window_function(func, input, &ids, field.data_type()).unwrap());
+            columns.push(
+                compute_window_function(func, input, &ids, field.data_type(), &mut |_| Ok(()))
+                    .unwrap(),
+            );
         }
         RecordBatch::try_new(schema, columns).unwrap()
     }

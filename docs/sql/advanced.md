@@ -192,9 +192,9 @@ SELECT
 FROM monthly_revenue;
 ```
 
-As in Trino, both need an `ORDER BY` and take no frame clause, `offset` must
-be at least 0 and not NULL. Unlike in Trino, `offset` must be a constant, not a
-column.
+As in Trino, both need an `ORDER BY` and take no frame clause, and `offset` must
+be at least 0 and not NULL. If `offset` is a column, a partition has to fit in
+memory.
 
 #### FIRST_VALUE and LAST_VALUE
 
@@ -260,6 +260,26 @@ SELECT
     MAX(salary) OVER (PARTITION BY department) AS dept_max
 FROM employees;
 ```
+
+So can the other aggregates, with `DISTINCT` and with the `ORDER BY` of
+`ARRAY_AGG` and `LISTAGG`, but not `PERCENTILE_CONT` and `PERCENTILE_DISC`:
+
+```sql
+SELECT
+    order_date,
+    COUNT(DISTINCT customer_id) OVER (ORDER BY order_date) AS customers_so_far,
+    STDDEV(amount) OVER (ORDER BY order_date ROWS 29 PRECEDING) AS spread,
+    MAX_BY(order_id, amount) OVER (PARTITION BY customer_id) AS largest_order,
+    LISTAGG(status, ',') WITHIN GROUP (ORDER BY order_id)
+        OVER (PARTITION BY customer_id) AS statuses
+FROM orders;
+```
+
+`DISTINCT` aggregates, `ARRAY_AGG`, `LISTAGG`, `APPROX_DISTINCT` and
+`APPROX_PERCENTILE` read each frame again unless it contains the one before
+it, so a long frame whose start moves takes long. `ARRAY_AGG` and `LISTAGG`
+make one array for each row. A query with one of these fails if a partition
+does not fit in memory.
 
 ### Window with ORDER BY
 

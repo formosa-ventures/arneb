@@ -5412,6 +5412,8 @@ mod tests {
                 order_by: Vec::new(),
                 frame: arneb_sql_parser::ast::WindowFrame::Range,
                 ignore_nulls: false,
+                distinct: false,
+                arg_order: vec![],
                 output_name: "__cte_max".into(),
             }],
         };
@@ -5482,6 +5484,8 @@ mod tests {
                 }],
                 frame: arneb_sql_parser::ast::WindowFrame::Range,
                 ignore_nulls: false,
+                distinct: false,
+                arg_order: vec![],
                 output_name: "r".into(),
             }],
         };

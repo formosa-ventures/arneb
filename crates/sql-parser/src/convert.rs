@@ -1930,6 +1930,10 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         }
         _ => func.name.to_string(),
     };
+    // The standard's name.
+    if name.eq_ignore_ascii_case("EVERY") {
+        name = "BOOL_AND".to_string();
+    }
     let name_upper = name.to_uppercase();
     clauses::check_function(&name, &func)?;
 
@@ -2175,59 +2179,69 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         args = filtered_aggregate_args(&name, args, convert_expr(*condition)?, span)?;
     }
 
-    // Check for window function (OVER clause)
-    if let Some(over) = func.over {
-        if !agg_order_by.is_empty() {
-            return Err(ParseError::UnsupportedFeature(format!(
-                "ORDER BY inside {name}(...) in a window function"
-            )));
-        }
-        let spec = match over {
-            sp::WindowType::WindowSpec(spec) => resolve_window_spec(spec)?,
-            sp::WindowType::NamedWindow(name) => named_window(&name)?,
-        };
-        let frame = spec
-            .window_frame
-            .map(|frame| convert_window_frame(frame, !spec.order_by.is_empty()))
-            .transpose()?;
-        if is_distinct {
-            return Err(ParseError::UnsupportedFeature(
-                "DISTINCT in window function arguments".to_string(),
-            ));
-        }
-        let partition_by = spec
-            .partition_by
-            .into_iter()
-            .map(convert_expr)
-            .collect::<Result<Vec<_>, _>>()?;
-        let order_by = spec
-            .order_by
-            .into_iter()
-            .map(convert_order_by_expr)
-            .collect::<Result<Vec<_>, _>>()?;
-        let plain_args = args
-            .into_iter()
-            .filter_map(|a| match a {
-                ast::FunctionArg::Unnamed(e) => Some(e),
-                ast::FunctionArg::Wildcard => None,
-            })
-            .collect();
-        return Ok(ast::Expr::WindowFunction {
-            name,
-            args: plain_args,
-            partition_by,
-            order_by,
-            ignore_nulls,
-            frame,
-            span,
-        });
-    }
-
-    Ok(ast::Expr::Function {
+    let call = ast::Expr::Function {
         name,
         args,
         distinct: is_distinct,
         order_by: agg_order_by,
+        span,
+    };
+    match func.over {
+        Some(over) => window_call(call, over, ignore_nulls),
+        None => Ok(call),
+    }
+}
+
+/// The function call `call` with its `OVER` clause.
+fn window_call(
+    call: ast::Expr,
+    over: sp::WindowType,
+    ignore_nulls: bool,
+) -> Result<ast::Expr, ParseError> {
+    let ast::Expr::Function {
+        name,
+        args,
+        distinct,
+        order_by: arg_order,
+        span,
+    } = call
+    else {
+        unreachable!("OVER follows a function call");
+    };
+    let spec = match over {
+        sp::WindowType::WindowSpec(spec) => resolve_window_spec(spec)?,
+        sp::WindowType::NamedWindow(name) => named_window(&name)?,
+    };
+    let frame = spec
+        .window_frame
+        .map(|frame| convert_window_frame(frame, !spec.order_by.is_empty()))
+        .transpose()?;
+    let partition_by = spec
+        .partition_by
+        .into_iter()
+        .map(convert_expr)
+        .collect::<Result<Vec<_>, _>>()?;
+    let order_by = spec
+        .order_by
+        .into_iter()
+        .map(convert_order_by_expr)
+        .collect::<Result<Vec<_>, _>>()?;
+    let args = args
+        .into_iter()
+        .filter_map(|a| match a {
+            ast::FunctionArg::Unnamed(e) => Some(e),
+            ast::FunctionArg::Wildcard => None,
+        })
+        .collect();
+    Ok(ast::Expr::WindowFunction {
+        name,
+        args,
+        distinct,
+        arg_order: arg_order.into_boxed_slice(),
+        partition_by,
+        order_by,
+        ignore_nulls,
+        frame,
         span,
     })
 }
@@ -2599,11 +2613,6 @@ fn convert_listagg(
     filter: Option<Box<sp::Expr>>,
     span: Span,
 ) -> Result<ast::Expr, ParseError> {
-    if func.over.is_some() {
-        return Err(ParseError::UnsupportedFeature(
-            "listagg(...) as a window function".to_string(),
-        ));
-    }
     if within_group.is_empty() {
         return Err(ParseError::InvalidSyntax(
             "listagg requires WITHIN GROUP (ORDER BY ...)".to_string(),
@@ -2673,7 +2682,7 @@ fn convert_listagg(
         .into_iter()
         .map(convert_order_by_expr)
         .collect::<Result<Vec<_>, _>>()?;
-    let values = ast::Expr::Function {
+    let mut values = ast::Expr::Function {
         name: "ARRAY_AGG".to_string(),
         args: filtered_aggregate_args(
             "ARRAY_AGG",
@@ -2685,6 +2694,9 @@ fn convert_listagg(
         order_by,
         span,
     };
+    if let Some(over) = func.over {
+        values = window_call(values, over, false)?;
+    }
     Ok(ast::Expr::Function {
         name: "ARRAY_JOIN".to_string(),
         args: vec![

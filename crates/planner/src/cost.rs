@@ -996,7 +996,15 @@ fn key_source(group_by: &[PlanExpr], index: Option<usize>) -> Option<usize> {
     }
 }
 
-pub(crate) fn visit_columns<F>(expr: &PlanExpr, callback: &mut F)
+/// Calls `callback` with the name and index of every column `expr` reads.
+pub fn visit_columns<F>(expr: &PlanExpr, callback: &mut F)
+where
+    F: FnMut(&str, usize),
+{
+    arneb_common::stack::with_room(|| visit_node_columns(expr, callback))
+}
+
+fn visit_node_columns<F>(expr: &PlanExpr, callback: &mut F)
 where
     F: FnMut(&str, usize),
 {

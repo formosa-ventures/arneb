@@ -245,14 +245,9 @@ pub(crate) fn check_columns_read(
         None => (0..columns).collect(),
     };
     // A filter can drop every row before the column itself is read.
-    let filtered = std::cell::RefCell::new(Vec::new());
     for filter in &ctx.filters {
-        let _ = crate::scan_adapter::remap_filter(filter, &|i| {
-            filtered.borrow_mut().push(i);
-            Some(i)
-        });
+        arneb_planner::cost::visit_columns(filter, &mut |_, i| read.push(i));
     }
-    read.append(&mut filtered.into_inner());
     read.extend(ctx.dynamic_filter_domains.iter().map(|d| d.column_index));
     for field in read
         .into_iter()
@@ -908,6 +903,42 @@ mod tests {
         assert_eq!(splits_per_file(4, 14), 4);
         assert_eq!(splits_per_file(16, 14), 1);
         assert_eq!(splits_per_file(0, 0), 1);
+    }
+
+    /// Whatever the filter does with the column, and with its other columns
+    /// in front of it.
+    #[test]
+    fn a_filter_on_a_column_that_cannot_be_read_is_refused() {
+        let column = |index: usize| PlanExpr::Column {
+            index,
+            name: format!("c{index}"),
+            span: None,
+        };
+        let is_null = |index| PlanExpr::IsNull {
+            expr: Box::new(column(index)),
+            span: None,
+        };
+        let schema = Schema::new(vec![
+            Field::new("c0", DataType::Int64, true),
+            Field::new(
+                "c1",
+                DataType::Duration(arrow::datatypes::TimeUnit::Second),
+                true,
+            ),
+        ]);
+        let both = PlanExpr::BinaryOp {
+            left: Box::new(is_null(0)),
+            op: arneb_sql_parser::ast::BinaryOp::And,
+            right: Box::new(is_null(1)),
+            span: None,
+        };
+        for (filter, refused) in [(is_null(0), false), (is_null(1), true), (both, true)] {
+            let ctx = arneb_execution::ScanContext::default()
+                .with_projection(vec![0])
+                .with_filters(vec![filter.clone()]);
+            let result = check_columns_read(&schema, &"f", &ctx, 2, &Some);
+            assert_eq!(result.is_err(), refused, "{filter}");
+        }
     }
 
     #[test]

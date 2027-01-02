@@ -25,7 +25,7 @@ pub(super) fn is_binary(arg: &ArrayRef) -> bool {
     matches!(arg.data_type(), ArrowDataType::Binary)
 }
 
-fn binary(arg: &ArrayRef, name: &str) -> Result<BinaryArray, ExecutionError> {
+pub(super) fn binary(arg: &ArrayRef, name: &str) -> Result<BinaryArray, ExecutionError> {
     Ok(cast_to(arg, &ArrowDataType::Binary, name)?
         .as_binary::<i32>()
         .clone())

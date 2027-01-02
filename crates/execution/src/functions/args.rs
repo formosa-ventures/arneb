@@ -19,6 +19,14 @@ pub(crate) fn invalid(msg: impl Into<String>) -> ExecutionError {
     ExecutionError::InvalidOperation(msg.into())
 }
 
+/// An error for a value outside a function's domain.
+pub(crate) fn out_of_domain(name: &str, message: impl std::fmt::Display) -> ExecutionError {
+    ExecutionError::Data {
+        kind: DataErrorKind::InvalidFunctionArgument,
+        message: format!("{}: {message}", name.to_lowercase()),
+    }
+}
+
 /// Check that `args.len()` lies in `min..=max`.
 pub(crate) fn check_arity(
     name: &str,

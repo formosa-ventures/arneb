@@ -942,12 +942,7 @@ fn coerce_expr(
                 return type_name(args, schema, span);
             }
 
-            if name.eq_ignore_ascii_case("to_hex")
-                || name.eq_ignore_ascii_case("to_base64")
-                || name.eq_ignore_ascii_case("from_utf8")
-            {
-                args = varbinary_arg(&name, args, schema, span, ctx)?;
-            }
+            args = super::scalar_signatures::check_arguments(&name, args, schema, span, ctx)?;
 
             if name.eq_ignore_ascii_case("round")
                 && args.get(1).and_then(untyped_parameter_index).is_some()
@@ -2167,7 +2162,7 @@ fn bridge_supertype(
 // Parameter type inference
 // ---------------------------------------------------------------------------
 
-fn untyped_parameter_index(expr: &PlanExpr) -> Option<usize> {
+pub(super) fn untyped_parameter_index(expr: &PlanExpr) -> Option<usize> {
     match expr {
         PlanExpr::Parameter {
             index,
@@ -2258,39 +2253,10 @@ fn type_name(
     })
 }
 
-/// Checks the arguments of a function that takes one `VARBINARY`. Text is
-/// refused, as in Trino, and a parameter is a `VARBINARY`.
-fn varbinary_arg(
-    name: &str,
-    mut args: Vec<PlanExpr>,
-    schema: &[ColumnInfo],
-    span: Option<arneb_sql_parser::Span>,
-    ctx: &mut CoercionContext<'_>,
-) -> Result<Vec<PlanExpr>, PlanError> {
-    let location = span.map(|s| s.start);
-    let Some(first) = args.first_mut() else {
-        return Ok(args);
-    };
-    if untyped_parameter_index(first).is_some() {
-        *first = record_and_annotate_parameter(first.clone(), &DataType::Binary, location, ctx)?;
-    }
-    match plan_expr_type(first, schema) {
-        None | Some(DataType::Null | DataType::Binary) => Ok(args),
-        Some(other) => Err(PlanError::UnsupportedExpression {
-            message: format!(
-                "{} takes a varbinary, not {}: use to_utf8 for the bytes of a text",
-                name.to_lowercase(),
-                other.sql_name()
-            ),
-            location,
-        }),
-    }
-}
-
 /// Record an inference in `ctx.param_types`, detecting conflicts
 /// against any previously-inferred type for the same index.
 /// Returns the Parameter node updated with `type_hint: Some(t)`.
-fn record_and_annotate_parameter(
+pub(super) fn record_and_annotate_parameter(
     expr: PlanExpr,
     t: &DataType,
     location: Option<arneb_common::error::Location>,

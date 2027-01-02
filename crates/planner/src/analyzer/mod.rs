@@ -47,6 +47,7 @@ pub mod outer_to_inner_join;
 pub mod predicate_pushdown;
 pub mod pullup_semi_anti;
 pub mod remote_join_pushdown;
+mod scalar_signatures;
 pub mod semi_join_build_one_side;
 pub mod semi_join_dedup;
 pub mod semi_join_reduction;
@@ -658,7 +659,31 @@ pub(crate) fn function_return_type(
         | "LEVENSHTEIN_DISTANCE"
         | "HAMMING_DISTANCE" => Some(DataType::Int64),
         "TO_HEX" | "TO_BASE64" | "FROM_UTF8" | "TYPEOF" => Some(DataType::Utf8),
-        "FROM_HEX" | "FROM_BASE64" | "TO_UTF8" => Some(DataType::Binary),
+        "FROM_HEX" | "FROM_BASE64" | "TO_UTF8" | "MD5" | "SHA1" | "SHA256" | "SHA512"
+        | "XXHASH64" | "HMAC_MD5" | "HMAC_SHA1" | "HMAC_SHA256" | "HMAC_SHA512" => {
+            Some(DataType::Binary)
+        }
+        "URL_EXTRACT_PROTOCOL"
+        | "URL_EXTRACT_HOST"
+        | "URL_EXTRACT_PATH"
+        | "URL_EXTRACT_QUERY"
+        | "URL_EXTRACT_FRAGMENT"
+        | "URL_EXTRACT_PARAMETER"
+        | "URL_ENCODE"
+        | "URL_DECODE"
+        | "TO_BASE"
+        | "TO_ISO8601" => Some(DataType::Utf8),
+        "CRC32" | "BITWISE_AND" | "BITWISE_OR" | "BITWISE_XOR" | "BITWISE_NOT" | "BIT_COUNT"
+        | "FROM_BASE" | "WIDTH_BUCKET" | "URL_EXTRACT_PORT" => Some(DataType::Int64),
+        // A shift keeps the type of its value.
+        "BITWISE_LEFT_SHIFT" | "BITWISE_RIGHT_SHIFT" | "BITWISE_RIGHT_SHIFT_ARITHMETIC" => {
+            match args.first().and_then(|a| plan_expr_type(a, schema)) {
+                Some(t @ (DataType::Int8 | DataType::Int16 | DataType::Int32)) => Some(t),
+                _ => Some(DataType::Int64),
+            }
+        }
+        "SPLIT" => Some(DataType::List(Box::new(DataType::Utf8))),
+        "FROM_ISO8601_DATE" => Some(DataType::Date32),
         "CODEPOINT" => Some(DataType::Int32),
         "STARTS_WITH" | "REGEXP_LIKE" => Some(DataType::Boolean),
         // PostgreSQL catalog functions (pg-catalog-tables).

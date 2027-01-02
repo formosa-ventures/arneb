@@ -53,7 +53,7 @@ pub enum TablePrivilege {
     Insert,
     /// Delete rows.
     Delete,
-    /// Update rows (accepted in rules files; Arneb has no `UPDATE`).
+    /// Update rows.
     Update,
     /// Own the table: implies every other privilege.
     Ownership,

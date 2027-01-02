@@ -15,7 +15,9 @@ Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
      with default values of columns (format v3);
   7. Arneb and Trino write tables of a Hive Metastore at the same time, with
      and without its locks, also when its answers get lost;
-  8. Arneb reads the deletion vectors Spark and Trino write (format v3).
+  8. Arneb reads the deletion vectors Spark and Trino write (format v3);
+  9. Arneb deletes, updates and merges the rows that Trino does in a copy of the table, also
+     on a cluster, in turn with Trino and Spark and at the same time.
 
 Needs psql, and these services:
 
@@ -573,6 +575,24 @@ def on_workers(arneb):
     check("a limit stays one", trino("SELECT count(*) FROM copied"), ["1000005"])
     check("Spark reads them", spark("SELECT count(*) FROM copied"), ["1000005"])
 
+    arneb.sql("DELETE FROM lake.smoke.twice WHERE n IN (SELECT n FROM lake.smoke.copied_parts WHERE part < 3)")
+    check("workers delete", trino(facts + "twice"), ['1250000","625000","625001250000'])
+    check("read by the workers", arneb.sql(facts + "lake.smoke.twice"), "1250000|625000|625001250000")
+    arneb.sql("UPDATE lake.smoke.twice SET n = -n, s = 'neg' WHERE part = 3")
+    check("workers update", trino("SELECT count(*), count_if(n < 0 OR s = 'neg'), sum(abs(n)) FROM twice"),
+          ['1250000","250000","625001250000'])
+
+    # Rows of one data file are on both workers, and so is a row matched twice.
+    arneb.sql("MERGE INTO lake.smoke.copied_parts AS t USING (SELECT n + 500000 AS n FROM lake.smoke.facts) AS s "
+              "ON t.n = s.n WHEN MATCHED AND t.part = 1 THEN DELETE WHEN MATCHED THEN UPDATE SET s = 'merged' "
+              "WHEN NOT MATCHED THEN INSERT VALUES (s.n, 9, 'new')")
+    merged = ("SELECT count(*), count(DISTINCT n), count_if(s = 'merged'), count_if(s = 'new'), "
+              "count_if(part = 1) FROM copied_parts")
+    check("workers merge", trino(merged), ['1437500","1437500","437500","500000","62500'])
+    arneb.refuses("MERGE INTO lake.smoke.copied_parts AS t USING (SELECT n FROM lake.smoke.facts UNION ALL "
+                  "SELECT 999999) AS s ON t.n = s.n WHEN MATCHED THEN UPDATE SET s = 'twice'", "several rows")
+    check("a row matched twice on workers", trino(merged), ['1437500","1437500","437500","500000","62500'])
+
     arneb.refuses("INSERT INTO lake.smoke.strict SELECT nullif(n, 999999) FROM lake.smoke.facts", "not-null")
     arneb.refuses("INSERT INTO lake.smoke.strict SELECT 1 / (n - 5) FROM lake.smoke.facts", "zero")
     check("a failure on a worker writes nothing", trino("SELECT count(*) FROM strict"), ["0"])
@@ -727,9 +747,188 @@ def deletion_vectors(arneb):
             check(f"{table} where {condition}", ours.split("|"), trino(rows.format(""))[0].split('","'))
 
 
+# Rows of each statement; `t` stands for the table.
+DELETES = [
+    "n % 10 = 3", "day = DATE '1995-03-04' OR price > 300000.00", "status = 'F' AND n < 4000",
+    "n IN (SELECT n FROM {0}picked WHERE n % 4 = 0)",
+    "NOT EXISTS (SELECT 1 FROM {0}picked p WHERE p.n = {1}.n) AND n > 50000",
+    "price = (SELECT max(price) FROM {0}{1})", "note IS NULL", "n < 0",
+]
+
+
+# What an UPDATE sets, and where.
+UPDATES = [
+    ("note = 'x' || coalesce(note, '-'), price = price * 2", "n % 10 = 5"),
+    ("status = 'X'", "day < DATE '1993-01-01'"),
+    ("price = (SELECT avg(n) FROM {0}picked), day = NULL", "n IN (SELECT n FROM {0}picked WHERE n % 3 = 0)"),
+    ("n = n + 1000000, status = upper(substr(note, 1, 1))", "note LIKE 'x%'"),
+    ("note = NULL", "true"),
+]
+
+
+def updating(arneb):
+    make = ("DROP TABLE IF EXISTS {0}; CREATE TABLE {0} WITH (partitioning = ARRAY['status']) AS "
+            "SELECT orderkey AS n, orderstatus AS status, orderdate AS day, CAST(totalprice AS "
+            "decimal(12,2)) AS price, substr(comment, 1, 9) AS note FROM tpch.tiny.orders;")
+    trino(make.format("changed") + make.format("changed_twin") + "DROP TABLE IF EXISTS picked_too;"
+          "CREATE TABLE picked_too AS SELECT DISTINCT orderkey AS n FROM tpch.tiny.lineitem WHERE partkey < 900")
+    rows = "SELECT status, n, count(*) c, max(day) d, max(price) p, max(note) t FROM {} GROUP BY 1, 2"
+    ours, theirs = rows.format("changed"), rows.format("changed_twin")
+    different = (f"SELECT count(*), (SELECT count(*) FROM changed) - (SELECT count(*) FROM changed_twin) "
+                 f"FROM (({ours} EXCEPT {theirs}) UNION ALL ({theirs} EXCEPT {ours}))")
+
+    def update(prefix, table, what):
+        columns, where = (part.format(prefix).replace("picked", "picked_too") for part in what)
+        return f"UPDATE {prefix}{table} SET {columns} WHERE {where}"
+
+    for n, what in enumerate(UPDATES):
+        arneb.sql(update("lake.smoke.", "changed", what))
+        trino(update("", "changed_twin", what))
+        check(f"rows updated by Arneb and Trino, {n + 1}", trino(different), ['0","0'])
+        count = "SELECT count(*), sum(n), sum(price), count(note), min(day) FROM {}changed"
+        check("read by Arneb", arneb.sql(count.format("lake.smoke.")).split("|"),
+              trino(count.format(""))[0].split('","'))
+    check("Spark reads them", spark(NO_VECTORS, "SELECT count(*), sum(n) FROM changed")[-1:],
+          ["\t".join(trino("SELECT count(*), sum(n) FROM changed_twin")[0].split('","'))])
+    spark(NO_VECTORS, "ALTER TABLE changed SET TBLPROPERTIES ('write.update.mode'='merge-on-read')",
+          "UPDATE changed SET price = 1 WHERE n % 4 = 0")
+    arneb.sql("UPDATE lake.smoke.changed SET price = price + 1 WHERE n % 4 < 2")
+    trino("UPDATE changed SET price = price + 1 WHERE n % 4 = 0; "
+          "UPDATE changed_twin SET price = if(n % 4 = 0, 3, price + 1) WHERE n % 4 < 2")
+    check("three engines update", trino(different), ['0","0'])
+    arneb.refuses("UPDATE lake.smoke.changed SET price = 99999999999", "")
+    check("a value that does not fit changes nothing", trino(different), ['0","0'])
+    # Every type goes through an UPDATE unharmed.
+    trino("DROP TABLE IF EXISTS src_too; DROP TABLE IF EXISTS kept;" + TYPES.replace("src", "src_too")
+          .replace("dst", "kept") + "; INSERT INTO kept SELECT * FROM src_too")
+    arneb.sql("UPDATE lake.smoke.kept SET id = id")
+    check("the other columns keep their values", trino(
+        "SELECT count(*) FROM ((SELECT * FROM src_too EXCEPT SELECT * FROM kept) "
+        "UNION ALL (SELECT * FROM kept EXCEPT SELECT * FROM src_too))"), ["0"])
+    trino("DROP TABLE IF EXISTS filled; CREATE TABLE filled (id bigint NOT NULL); INSERT INTO filled VALUES 1, 2")
+    arneb.refuses("UPDATE lake.smoke.filled SET id = NULL WHERE id = 2", "null value")
+    check("no NULL in a NOT NULL column", trino("SELECT sum(id) FROM filled"), ["3"])
+
+
+# The source of a MERGE and what follows. {0} is the catalog's prefix, {1} the
+# table. Trino wants a parenthesis or a name after ON, and no alias in SET.
+MERGES = [
+    # An upsert.
+    ("(SELECT n + 3 AS n, max(part) AS part FROM {0}merged_from GROUP BY n) s ON t.n = s.n "
+     "WHEN MATCHED THEN UPDATE SET price = t.price + s.part, note = 'merged' "
+     "WHEN NOT MATCHED THEN INSERT (n, status, note) VALUES (s.n, 'N', 'new')"),
+    # All three, with conditions, and rows that no clause is for.
+    ("(SELECT DISTINCT n, n % 7 AS k FROM {0}merged_from) s ON t.n = s.n AND t.status <> 'F' "
+     "WHEN MATCHED AND s.k = 0 THEN DELETE "
+     "WHEN MATCHED AND s.k < 4 THEN UPDATE SET status = 'M', n = -t.n, price = NULL "
+     "WHEN NOT MATCHED AND s.k = 5 THEN INSERT VALUES (s.n + 5000000, 'Z', DATE '2020-02-02', 1.5, NULL)"),
+    # A MERGE of the table into itself.
+    ("(SELECT status, max(n) AS top FROM {0}{1} GROUP BY status) s ON t.n = s.top AND t.status = s.status "
+     "WHEN MATCHED THEN UPDATE SET note = s.status, day = NULL"),
+    # Without a join on equal keys.
+    ("(VALUES (100, 200), (300, 350)) AS s(low, high) ON t.n BETWEEN s.low AND s.high "
+     "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT (n) VALUES (s.low)"),
+]
+
+
+def merging(arneb):
+    make = ("DROP TABLE IF EXISTS {0}; CREATE TABLE {0} WITH (partitioning = ARRAY['status']) AS "
+            "SELECT orderkey AS n, orderstatus AS status, orderdate AS day, CAST(totalprice AS "
+            "decimal(12,2)) AS price, substr(comment, 1, 9) AS note FROM tpch.tiny.orders;")
+    trino(make.format("merged") + make.format("merged_twin") + "DROP TABLE IF EXISTS merged_from;"
+          "CREATE TABLE merged_from AS SELECT orderkey AS n, partkey AS part FROM tpch.tiny.lineitem "
+          "WHERE partkey < 900")
+    rows = "SELECT status, n, count(*) c, max(day) d, max(price) p, max(note) t FROM {} GROUP BY 1, 2"
+    ours, theirs = rows.format("merged"), rows.format("merged_twin")
+    different = (f"SELECT count(*), (SELECT count(*) FROM merged) - (SELECT count(*) FROM merged_twin) "
+                 f"FROM (({ours} EXCEPT {theirs}) UNION ALL ({theirs} EXCEPT {ours}))")
+    for n, what in enumerate(MERGES):
+        prefix = "lake.smoke."
+        arneb.sql(f"MERGE INTO {prefix}merged AS t USING " + what.format(prefix, "merged"))
+        trino("MERGE INTO merged_twin AS t USING " + what.format("", "merged_twin"))
+        check(f"rows merged by Arneb and Trino, {n + 1}", trino(different), ['0","0'])
+        count = "SELECT count(*), sum(n), sum(price), count(note), min(day) FROM {}merged"
+        check("read by Arneb", arneb.sql(count.format(prefix)).split("|"), trino(count.format(""))[0].split('","'))
+    check("Spark reads them", spark(NO_VECTORS, "SELECT count(*), sum(n) FROM merged")[-1:],
+          ["\t".join(trino("SELECT count(*), sum(n) FROM merged_twin")[0].split('","'))])
+    arneb.refuses(
+        "MERGE INTO lake.smoke.merged AS t USING (SELECT max(n) AS n FROM "
+        "lake.smoke.merged CROSS JOIN (VALUES 1, 2) AS twice(x) GROUP BY x) AS s ON t.n = s.n "
+        "WHEN MATCHED THEN UPDATE SET note = 'twice'", "several rows of the source")
+    check("a row matched twice changes nothing", trino(different), ['0","0'])
+    trino("DROP TABLE IF EXISTS filled_too; CREATE TABLE filled_too (id bigint NOT NULL); "
+          "INSERT INTO filled_too VALUES 1, 2")
+    merge = "MERGE INTO lake.smoke.filled_too AS t USING (VALUES 1, 3) AS s(id) ON t.id = s.id "
+    arneb.refuses(merge + "WHEN NOT MATCHED THEN INSERT VALUES (NULL)", "null value")
+    arneb.sql(merge + "WHEN MATCHED THEN DELETE WHEN NOT MATCHED THEN INSERT VALUES (s.id)")
+    check("NOT NULL columns", trino("SELECT count(*), sum(id) FROM filled_too"), ['2","5'])
+
+
+def deleting(arneb):
+    make = ("DROP TABLE IF EXISTS {0}; CREATE TABLE {0} WITH (partitioning = ARRAY['status']) AS "
+            "SELECT orderkey AS n, orderstatus AS status, orderdate AS day, "
+            "CAST(totalprice AS decimal(12,2)) AS price, nullif(substr(comment, 1, 9), 'furiously') "
+            "AS note FROM tpch.tiny.orders;")
+    trino(make.format("doomed") + make.format("twin") + "DROP TABLE IF EXISTS picked;"
+          "CREATE TABLE picked AS SELECT orderkey AS n FROM tpch.tiny.lineitem WHERE partkey < 900")
+    different = ("SELECT count(*) FROM ((SELECT * FROM doomed EXCEPT SELECT * FROM twin) "
+                 "UNION ALL (SELECT * FROM twin EXCEPT SELECT * FROM doomed))")
+    counts = "SELECT (SELECT count(*) FROM {0}doomed), (SELECT count(*) FROM {0}twin)"
+
+    def compare(what):
+        check(what, trino(different), ["0"])
+        ours = arneb.sql(counts.format("lake.smoke.")).split("|")
+        check(f"{what}: counts", [ours], [r.split('","') for r in trino(counts.format(""))])
+        assert ours[0] == ours[1], ours
+
+    for n, where in enumerate(DELETES):
+        arneb.sql("DELETE FROM lake.smoke.doomed WHERE " + where.format("lake.smoke.", "doomed"))
+        trino("DELETE FROM twin WHERE " + where.format("", "twin"))
+        # Files that come later, with rows that an earlier statement deleted.
+        if n % 3 == 1:
+            trino(";".join(f"INSERT INTO {t} SELECT n + {n}, 'P', DATE '1999-01-01', 1, 'new' FROM picked WHERE n < 99"
+                           for t in ("doomed", "twin")))
+    compare("rows deleted by Arneb and Trino")
+    kinds = 'SELECT content, file_format, count(*) > 1 FROM "doomed$files" GROUP BY 1, 2 ORDER BY 1'
+    check("deletes are position delete files", trino(kinds), ['0","PARQUET","true', '1","PARQUET","true'])
+    rows = "SELECT count(*), sum(n) FROM doomed"
+    check("Spark reads them", spark(NO_VECTORS, rows)[-1:], ["\t".join(trino(rows)[0].split('","'))])
+
+    # Every engine deletes next to the deletes of the others, also from a file
+    # with an older partitioning.
+    trino("".join(f"ALTER TABLE {t} SET PROPERTIES partitioning = ARRAY['bucket(n, 3)'];"
+                  f"INSERT INTO {t} SELECT n, 'N', DATE '2000-01-01', 2, 'newer' FROM picked WHERE n % 8 = 1;"
+                  for t in ("doomed", "twin")))
+    turns = ["n % 7 = 1", "n % 7 = 2", "n % 7 = 3", "n % 7 = 1 OR n % 7 = 4"]
+    arneb.sql(f"DELETE FROM lake.smoke.doomed WHERE {turns[0]}")
+    spark(NO_VECTORS, "ALTER TABLE doomed SET TBLPROPERTIES ('write.delete.mode'='merge-on-read')",
+          f"DELETE FROM doomed WHERE {turns[1]}")
+    trino(f"DELETE FROM doomed WHERE {turns[2]}")
+    arneb.sql(f"DELETE FROM lake.smoke.doomed WHERE {turns[3]}")
+    trino("; ".join(f"DELETE FROM twin WHERE {t}" for t in turns))
+    compare("three engines delete")
+    trino("ALTER TABLE doomed EXECUTE optimize")
+    compare("the deletes are compacted")
+    spark(NO_VECTORS, "ALTER TABLE doomed SET TBLPROPERTIES ('write.delete.mode'='copy-on-write')",
+          "DELETE FROM doomed WHERE n % 5 = 0")
+    arneb.sql("DELETE FROM lake.smoke.doomed WHERE n % 5 = 1")
+    trino("DELETE FROM twin WHERE n % 5 < 2")
+    compare("files are rewritten in between")
+    arneb.sql("DELETE FROM lake.smoke.doomed")
+    check("all rows are deleted", trino("SELECT count(*) FROM doomed"), ["0"])
+    arneb.sql("DELETE FROM lake.smoke.doomed")
+
+    trino("DROP TABLE IF EXISTS deep; CREATE TABLE deep (n bigint, r row(a bigint), at time(6), u uuid);"
+          "INSERT INTO deep VALUES (1, row(1), TIME '01:02:03', uuid()), (2, row(2), NULL, uuid());"
+          "DROP TABLE IF EXISTS third; CREATE TABLE third WITH (format_version = 3) AS SELECT 1 AS n")
+    arneb.sql("DELETE FROM lake.smoke.deep WHERE n = 1 AND u IS NOT NULL")
+    check("from a table with columns Arneb does not write", trino("SELECT r.a FROM deep"), ["2"])
+    arneb.refuses("DELETE FROM lake.smoke.third", "format version is 3")
+
+
 def refusals(arneb):
     arneb.refuses("INSERT INTO readonly.smoke.turns VALUES ('x', 1)", "read-only")
-    arneb.refuses("DELETE FROM lake.smoke.turns", "takes only INSERT")
+    arneb.refuses("DELETE FROM readonly.smoke.turns", "read-only")
     trino(
         "DROP TABLE IF EXISTS nested; CREATE TABLE nested (n bigint, r row(a bigint));"
         "DROP TABLE IF EXISTS parted; CREATE TABLE parted (u uuid) "
@@ -768,6 +967,23 @@ def faults(arneb, proxy):
     arneb.sql(insert(2))
     expected[2] = rows
     table_is("a commit whose answer got lost is not")
+
+    trino("DROP TABLE IF EXISTS undone; CREATE TABLE undone AS SELECT n FROM numbers")
+    for n, fault in enumerate(("lose", "drop answer")):
+        proxy.inject(fault)
+        arneb.sql(f"DELETE FROM lake.smoke.undone WHERE n % 10 = {n}")
+        proxy.inject(fault)
+        arneb.sql(f"UPDATE lake.smoke.undone SET n = n + 1000000 WHERE n % 10 = {n + 2} AND n < 1000000")
+    deletes = "SELECT count(*), (SELECT sum(record_count) FROM \"undone$files\" WHERE content = 1) FROM undone"
+    check("a DELETE and an UPDATE are applied once", trino(deletes), ['8000","4000'])
+    check("with their values", trino("SELECT count_if(n >= 1000000), max(n) < 2000000 FROM undone"), ['2000","true'])
+
+    for n, fault in enumerate(("lose", "drop answer")):
+        proxy.inject(fault)
+        arneb.sql("MERGE INTO lake.smoke.undone t USING (SELECT n + 5000 AS n FROM lake.smoke.numbers) s "
+                  f"ON t.n = s.n WHEN MATCHED AND t.n % 10 = {n + 4} THEN DELETE "
+                  f"WHEN NOT MATCHED AND s.n % 10 = {n} THEN INSERT VALUES (s.n)")
+    check("so is a MERGE", trino("SELECT count(*), count(DISTINCT n) FROM undone"), ['9000","9000'])
 
     proxy.inject("hold before")
     client = arneb.begin(insert(3))
@@ -926,9 +1142,69 @@ def on_hive(arneb, metastore):
                 f"SELECT count(*) FROM {name} WHERE n > 100", f"DROP TABLE {name}")
     check("Hive: Spark reads the metadata", got[-1:], ["2"])
 
+    # Two that delete, one that deletes and adds, and one that rewrites.
+    theirs("DROP TABLE IF EXISTS raced; CREATE TABLE raced AS SELECT a * 100 + b AS n, a, b FROM "
+           "UNNEST(sequence(0, 9)) x(a), UNNEST(sequence(0, 99)) y(b)")
+
+    def delete(b):
+        for a in range(10):
+            while (done := arneb.psql(f"DELETE FROM lake.smoke.raced WHERE b = {b} AND a = {a}")).returncode:
+                assert "write conflict" in done.stderr, done
+
+    def raise_by_one():
+        for _ in range(5):
+            while (done := arneb.psql("UPDATE lake.smoke.raced SET a = a + 1 WHERE b = 50")).returncode:
+                assert "write conflict" in done.stderr, done
+
+    raised = 10
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        ours = [pool.submit(delete, b) for b in (1, 2)]
+        for a in range(4):
+            theirs(f"DELETE FROM raced WHERE b = 3 AND a = {a}; INSERT INTO raced VALUES ({1000 + a}, 99, 99)")
+        theirs("ALTER TABLE raced EXECUTE optimize")
+        # Counts lost updates, if there are any.
+        ours += [pool.submit(raise_by_one) for _ in range(2)]
+        for _ in range(3):
+            try:
+                theirs("UPDATE raced SET a = a + 1 WHERE b = 50")
+                raised += 1
+            except AssertionError as error:
+                assert "conflict" in str(error).lower() or "commit" in str(error).lower(), error
+        for each in ours:
+            each.result()
+    left = "SELECT count(*), count(DISTINCT n), count_if(b IN (1, 2)), count_if(b = 3) FROM raced"
+    check("Hive: deletes at the same time as Trino", theirs(left), ['980","980","0","6'])
+    check("Hive: updates at the same time as Trino", theirs("SELECT sum(a) FROM raced WHERE b = 50"),
+          [str(45 + 10 * raised)])
+
+    # Each key is there once, whoever finds that it is missing.
+    theirs("DROP TABLE IF EXISTS upserted; CREATE TABLE upserted (k bigint, n bigint)")
+    upsert = ("MERGE INTO {}upserted AS t USING (SELECT * FROM (VALUES {}, {}) AS v(k)) AS s ON t.k = s.k "
+              "WHEN MATCHED THEN UPDATE SET n = t.n + 1 WHEN NOT MATCHED THEN INSERT VALUES (s.k, 1)")
+
+    def upserting():
+        for k in range(5):
+            while (done := arneb.psql(upsert.format("lake.smoke.", k, k + 1))).returncode:
+                assert "write conflict" in done.stderr, done
+
+    merges = 2 * 5
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        ours = [pool.submit(upserting) for _ in range(2)]
+        for k in range(3):
+            try:
+                theirs(upsert.format("", k, k + 1))
+                merges += 1
+            except AssertionError as error:
+                assert "conflict" in str(error).lower() or "commit" in str(error).lower(), error
+        for each in ours:
+            each.result()
+    check("Hive: merges at the same time as Trino",
+          theirs("SELECT count(*), count(DISTINCT k), sum(n) FROM upserted"), [f'6","6","{2 * merges}'])
+
     run([*TRINO, "--execute", "DROP TABLE IF EXISTS hive.smoke.plain; "
          "CREATE TABLE hive.smoke.plain (n bigint)"])
     arneb.refuses("INSERT INTO lake.smoke.plain VALUES (1)", "only Iceberg tables")
+    arneb.refuses("DELETE FROM lake.smoke.plain", "UPDATE and MERGE of Iceberg tables")
     arneb.refuses("CREATE TABLE lake.smoke.new AS SELECT 1 AS n", "takes only INSERT")
     arneb.refuses("DROP TABLE lake.smoke.locked", "takes only INSERT")
 
@@ -960,6 +1236,8 @@ def main():
         groups = [
             pool.submit(on_server, REST, same_values, creating, bare, partitioning, column_defaults),
             pool.submit(on_server, REST, taking_turns, time_travel, deletion_vectors, refusals),
+            pool.submit(on_server, REST, deleting, updating),
+            pool.submit(on_server, REST, merging),
             pool.submit(on_server, REST, on_workers, server=Cluster),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
             pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),

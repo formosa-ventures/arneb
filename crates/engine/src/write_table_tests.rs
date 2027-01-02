@@ -680,7 +680,10 @@ async fn other_statements_are_refused() {
         "CREATE VIEW lake.s.v AS SELECT 1 AS n",
     ] {
         let e = run(&lake, sql, None).await.unwrap_err();
-        assert!(e.contains("takes only INSERT, and unless"), "{sql}: {e}");
+        assert!(
+            e.contains("takes only INSERT, DELETE, UPDATE and"),
+            "{sql}: {e}"
+        );
     }
     assert_eq!(lake.log(), [""; 0]);
 }

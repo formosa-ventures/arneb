@@ -13,15 +13,18 @@ Arneb supports a broad subset of ANSI SQL. This section documents all supported 
 | `CREATE TABLE AS SELECT` | Create a table from a query result |
 | `INSERT INTO` | Insert rows: `VALUES (...), (...)` or a query, with an optional column list |
 | `DELETE FROM` | Delete rows, all of them or those a `WHERE` selects |
+| `UPDATE ... SET` | Change rows of [Iceberg tables](/connectors/iceberg#updating-rows) |
+| `MERGE INTO` | Add, change and delete rows of [Iceberg tables](/connectors/iceberg#merging-rows) by what they match |
 | `COPY ... TO` | Write a query's rows to a Parquet, CSV or JSON file; see [Writing files](/sql/files#writing-files) |
 
 ## Writing Tables
 
 `CREATE TABLE`, CTAS, `INSERT`, `DELETE` and `DROP TABLE` write the
 `memory` catalog: in-memory tables that live until the server stops.
-All of them but `DELETE` also write an Iceberg REST catalog with
+All of them also write an Iceberg REST catalog with
 [`writes_enabled`](/connectors/iceberg#writing), and a Hive catalog with it takes
-`INSERT` into Iceberg tables. Other catalogs (PostgreSQL, files) are read-only, and writing them is an error naming the
+`INSERT` into and `DELETE` from Iceberg tables. Both take `UPDATE` and `MERGE` of Iceberg
+tables, too, which the `memory` catalog does not. Other catalogs (PostgreSQL, files) are read-only, and writing them is an error naming the
 catalog.
 
 ```sql
@@ -59,16 +62,18 @@ CREATE TABLE memory.default.kinds AS SELECT kind, count(*) AS n FROM memory.defa
   and DML returns a `rows` column.
 - Access rules apply: `INSERT` needs `INSERT` on the table (not `SELECT`),
   `DELETE` needs `DELETE` (and `SELECT` when it has a condition, which reads
-  the table), and creating or dropping a table needs `OWNERSHIP`
+  the table), `UPDATE` needs `UPDATE` and `SELECT`, `MERGE` needs `SELECT` and the privilege of
+  each of its clauses, and creating or dropping a table needs `OWNERSHIP`
   (see [Access Control](/guide/access-control)).
 - Statements are not transactional. `BEGIN`, `COMMIT` and `ROLLBACK` are
   accepted, for drivers that open a transaction by default (psycopg2,
   SQLAlchemy), but do nothing: a write is kept as soon as its statement
   succeeds, and `ROLLBACK` does not undo it. A failed `INSERT` writes
   nothing.
-- A `DELETE` with a condition reads the rows to keep, empties the table and
-  writes them back. A row another session inserts in between is lost,
-  without an error, so don't run it alongside other writers to the table.
+- In the `memory` catalog, a `DELETE` with a condition reads the rows to keep,
+  empties the table and writes them back. A row another session inserts in between is lost,
+  without an error, so don't run it alongside other writers to the table. In Iceberg tables it
+  [does not touch other rows](/connectors/iceberg#deleting-rows).
 
 ### Views
 
@@ -96,7 +101,7 @@ SELECT count(*) FROM memory.default.big_orders;
   access to a table its reader may not read (`SECURITY INVOKER` in Trino and
   PostgreSQL, where the owner's rights are the default).
 - Dropping a table leaves the views that read it, which then fail.
-- `INSERT` and `DELETE` do not write through a view. Materialized and
+- `INSERT`, `DELETE`, `UPDATE` and `MERGE` do not write through a view. Materialized and
   temporary views, `IF NOT EXISTS` and view options are refused.
 - `information_schema.tables` and `views`, `pg_class`, `pg_views` and Trino's
   `system.jdbc.tables` list views.

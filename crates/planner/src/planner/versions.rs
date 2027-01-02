@@ -121,13 +121,16 @@ impl QueryPlanner<'_> {
         let (clause, expr) = match version {
             ast::TableVersion::Version(e) => ("FOR VERSION AS OF", e),
             ast::TableVersion::Timestamp(e) => ("FOR TIMESTAMP AS OF", e),
+            ast::TableVersion::WithRowIds => {
+                return Err(PlanError::TableVersion("not a past version".to_string()))
+            }
         };
         let expr = self.constant(clause, expr).await?;
         if let (true, Some(index)) = (self.describing, parameter_index(&expr)) {
             if let Ok(mut params) = self.literal_params.lock() {
                 params.entry(index).or_insert(match version {
                     ast::TableVersion::Version(_) => DataType::Int64,
-                    ast::TableVersion::Timestamp(_) => DataType::Timestamp {
+                    _ => DataType::Timestamp {
                         unit: TimeUnit::Microsecond,
                         timezone: None,
                     },
@@ -169,7 +172,7 @@ impl QueryPlanner<'_> {
                     ))
                 }
             },
-            ast::TableVersion::Timestamp(_) => {
+            _ => {
                 let micros = micros(&value).ok_or_else(|| {
                     bad_type(
                         &value,

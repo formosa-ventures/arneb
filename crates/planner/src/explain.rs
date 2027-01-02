@@ -12,7 +12,7 @@
 use arneb_common::stack::with_planning_stack;
 
 use crate::cost::{estimated_cardinality, CatalogStats};
-use crate::plan::LogicalPlan;
+use crate::plan::{LogicalPlan, RowChange};
 
 /// Indentation step (in spaces) for each level of the plan tree.
 const INDENT: usize = 2;
@@ -122,7 +122,12 @@ fn summarize_node(plan: &LogicalPlan) -> String {
         L::CreateTable { name, .. } => format!("CreateTable({})", name),
         L::DropTable { name, .. } => format!("DropTable({})", name),
         L::CreateTableAsSelect { name, .. } => format!("CreateTableAsSelect({})", name),
-        L::InsertInto { table, .. } => format!("InsertInto({})", table),
+        L::InsertInto { table, planned, .. } => match planned.change {
+            RowChange::Insert => format!("InsertInto({})", table),
+            RowChange::Delete => format!("DeleteFrom({})", table),
+            RowChange::Update => format!("Update({})", table),
+            RowChange::Merge(_) => format!("MergeInto({})", table),
+        },
         L::DeleteFrom { table, .. } => format!("DeleteFrom({})", table),
         L::CreateView { name, .. } => format!("CreateView({})", name),
         L::DropView { name, .. } => format!("DropView({})", name),

@@ -202,6 +202,19 @@ pub struct DataFile {
     pub content_size_in_bytes: Option<i64>,
 }
 
+impl DataFile {
+    /// The one data file a position delete file is about, as far as the
+    /// manifest tells.
+    pub(crate) fn only_data_file(&self) -> Option<String> {
+        self.referenced_data_file.clone().or_else(|| {
+            // Equal bounds are the whole path: one cut short is rounded up.
+            let (lower, upper) = &self.delete_path_bounds;
+            let path = lower.clone().filter(|_| lower == upper)?;
+            String::from_utf8(path).ok()
+        })
+    }
+}
+
 /// One manifest entry.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ManifestEntry {

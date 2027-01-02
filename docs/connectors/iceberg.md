@@ -68,7 +68,7 @@ SELECT count(*) FROM lake.sales.orders;
 | `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
 | `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
 | `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
-| `writes_enabled` | no | Allow [`INSERT`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
+| `writes_enabled` | no | Allow [`INSERT`, `DELETE`, `UPDATE`, `MERGE`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
 [PostgreSQL](/connectors/postgresql) connector.
@@ -98,8 +98,8 @@ SELECT count(*) FROM lake.sales.orders;
 ## Writing
 
 In a REST catalog that has `writes_enabled = true`, `INSERT INTO` appends to a
-table, `CREATE TABLE` makes a new one, empty or from a query (CTAS), and `DROP
-TABLE` removes one:
+table, [`DELETE FROM`](#deleting-rows) removes rows, [`UPDATE`](#updating-rows)
+changes them, [`MERGE`](#merging-rows) does all three, `CREATE TABLE` makes a new table, empty or from a query (CTAS), and `DROP TABLE` removes one:
 
 ```toml
 [[catalogs]]
@@ -114,18 +114,23 @@ INSERT INTO lake.sales.orders SELECT * FROM postgresql.public.new_orders;
 INSERT INTO lake.sales.orders (id, note) VALUES (7, 'by hand');
 CREATE TABLE lake.sales.big_orders AS SELECT * FROM lake.sales.orders WHERE total > 1000;
 CREATE TABLE IF NOT EXISTS lake.sales.notes (id BIGINT NOT NULL, note VARCHAR);
+DELETE FROM lake.sales.orders WHERE id IN (SELECT id FROM postgresql.public.cancelled);
+UPDATE lake.sales.orders SET note = upper(note), total = total * 2 WHERE id = 7;
+MERGE INTO lake.sales.orders AS t USING postgresql.public.new_orders AS s ON t.id = s.id
+  WHEN MATCHED THEN UPDATE SET total = s.total
+  WHEN NOT MATCHED THEN INSERT (id, total) VALUES (s.id, s.total);
 DROP TABLE IF EXISTS lake.sales.big_orders;
 ```
 
 The storage credentials need to create, list and delete objects under the
 table's location, and the catalog's credential needs to be allowed to change
 the table. [Access rules](/guide/configuration) and read-only API tokens apply
-as for any other write. `DELETE` and views are refused.
+as for any other write. Views are refused.
 
 ### Tables in a Hive Metastore
 
-A `hive` catalog takes `writes_enabled = true`, too, and then `INSERT INTO` its
-Iceberg tables works as described here. Plain Hive tables stay read-only, and
+A `hive` catalog takes `writes_enabled = true`, too, and then `INSERT INTO`,
+`DELETE FROM`, `UPDATE` and `MERGE` of its Iceberg tables work as described here. Plain Hive tables stay read-only, and
 `CREATE TABLE` and `DROP TABLE` are refused.
 
 A Hive Metastore only knows where a table's metadata file is, so writers have to
@@ -206,6 +211,89 @@ can [stay behind](#files-left-behind).
 
   For CTAS, look whether the table is there. The error names the table UUID
   that tells it from a table somebody else has made.
+
+### Deleting rows
+
+`DELETE FROM t [WHERE ...]` takes any condition a query takes, also with
+subqueries on other catalogs. Like Trino, Arneb deletes by
+**merge-on-read**: the data files stay as they are, and small Parquet files with
+the positions of the deleted rows go next to them, one or more for each data
+file that loses rows. This is so whatever the table's `write.delete.mode` says.
+
+- **The rows are still in the files**, also after a `DELETE` without a
+  condition, and earlier snapshots show them. To remove them for good, compact
+  the table, expire its snapshots and remove the orphan files with Trino or
+  Spark.
+- **Many deletes make reads slower.** Compact the table from time to time, see
+  [Row-level deletes](#row-level-deletes).
+- **Other writers.** Deletes of different statements add up. But if another
+  writer adds rows while the statement runs, or compacts the files it deletes
+  from, it fails with SQLSTATE `40001` and has changed nothing: run it again. To
+  let it ignore rows that were added meanwhile, set the table property
+  `write.delete.isolation-level` to `snapshot` (the default is `serializable`).
+  Trino looks only at new rows that the condition might select, while Arneb
+  looks at any.
+- The table needs format version 2. Its `write.delete.format.default`, or else
+  `write.format.default`, has to be `parquet`. Columns of types Arneb does not
+  write are no obstacle, and neither are partitions.
+- The positions are kept in memory until the end, as bitmaps of at most one bit
+  for each row of the data files, and written early if memory gets short.
+- A condition reads the table, so [access rules](/guide/access-control) have to
+  allow `SELECT` as well as `DELETE`.
+
+### Updating rows
+
+`UPDATE t [AS a] SET column = value, ... [WHERE ...]` deletes the rows the
+condition selects as described [above](#deleting-rows), and writes them with
+their new values to new data files, in one snapshot. All that is said there
+applies, and:
+
+- Values and condition see the row as it was, and can have subqueries on other
+  catalogs. A value is converted like one of an `INSERT`: one that does not fit
+  fails the statement, which then changes nothing. So does a `NULL` for a `NOT
+  NULL` column.
+- A row can move to another partition.
+- Arneb has to be able to write all of the table's columns, also those it does
+  not set: a table with a `time` column, for instance, is refused.
+- **Other writers.** The table property is `write.update.isolation-level`. Also
+  with `snapshot`, an `UPDATE` fails with `40001` when another writer has
+  deleted or updated rows of the same data files meanwhile. Otherwise a
+  row that is gone could come back, or exist twice.
+- `UPDATE ... FROM`, `SET (a, b) = ...`, `ORDER BY`, `LIMIT` and `RETURNING` are
+  refused. Use a subquery in place of `FROM`.
+- It needs the `UPDATE` and the `SELECT` privilege.
+
+### Merging rows
+
+`MERGE` adds, updates and deletes rows in one snapshot, according to what the
+rows of another table or query match:
+
+```sql
+MERGE INTO t [AS a] USING source [AS s] ON condition
+  WHEN MATCHED [AND condition] THEN UPDATE SET column = value, ...
+  WHEN MATCHED [AND condition] THEN DELETE
+  WHEN NOT MATCHED [AND condition] THEN INSERT [(column, ...)] VALUES (value, ...);
+```
+
+The first clause that applies to a source row, and the row of `t` it matches,
+says what happens; if none does, nothing happens. What is said about
+[`DELETE`](#deleting-rows) and [`UPDATE`](#updating-rows) applies, and:
+
+- **A row is changed once.** If several source rows update or delete the same
+  row of `t`, the statement fails with SQLSTATE `21000` and has changed
+  nothing. Aggregate the source first. Trino can be less strict when the source
+  rows fall under different clauses.
+- **Other writers.** The table property is `write.merge.isolation-level`. By
+  default two statements that run at the same time cannot both add a row for
+  the same key: the second one fails with `40001`. With `snapshot` they can.
+- Columns that `INSERT` does not name get `NULL`. Its values and its condition
+  can only refer to the source.
+- A condition after `WHEN` and a value can have a scalar subquery, but not `IN
+  (SELECT ...)` or `EXISTS`. Do that in the source.
+- `WHEN NOT MATCHED BY SOURCE`, `DO NOTHING`, `UPDATE SET *`, `INSERT *` and
+  `RETURNING` are refused.
+- It needs the `SELECT` privilege, and `INSERT`, `UPDATE` and `DELETE` according
+  to its clauses.
 
 ### Creating tables
 
@@ -424,7 +512,9 @@ filters on a field do not skip files. See
 | `INSERT`, `CREATE TABLE` and `DROP TABLE` in a REST catalog | ✅ Off by default, see [Writing](#writing) |
 | `INSERT` into tables in a Hive Metastore | ✅ Off by default, see [Tables in a Hive Metastore](#tables-in-a-hive-metastore) |
 | `CREATE TABLE` and `DROP TABLE` in a Hive Metastore | ❌ Not supported |
-| `DELETE`, `UPDATE`, `MERGE` | ❌ Not supported |
+| `DELETE` | ✅ Off by default, format v2; see [Deleting rows](#deleting-rows) |
+| `UPDATE` | ✅ Off by default, format v2; see [Updating rows](#updating-rows) |
+| `MERGE` | ✅ Off by default, format v2; see [Merging rows](#merging-rows) |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ✅ See [Time Travel](#time-travel) |
 | Metadata tables `$snapshots`, `$history`, `$refs` | ✅ See [Metadata Tables](#metadata-tables) |
 | Other metadata tables (`$files`, `$partitions`, ...) | ❌ Planned follow-up |

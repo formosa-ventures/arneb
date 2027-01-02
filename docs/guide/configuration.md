@@ -686,8 +686,9 @@ allow_http = true
 An Iceberg REST catalog takes `uri` (required), `warehouse`,
 `oauth2_server_uri` and `oauth2_scope`, with the OAuth2 client ID and secret
 (or a bearer token) in `user` and `password`, and a `storage` override like a
-Hive catalog. `writes_enabled` (default `false`) allows `INSERT`, `CREATE TABLE`
-and `DROP TABLE` there. In a Hive catalog it allows `INSERT` into Iceberg tables;
+Hive catalog. `writes_enabled` (default `false`) allows `INSERT`, `DELETE`,
+`UPDATE`, `MERGE`, `CREATE TABLE` and `DROP TABLE` there. In a Hive catalog it allows `INSERT` into,
+`DELETE` from, and `UPDATE` and `MERGE` of Iceberg tables;
 other catalogs refuse it. See [REST Catalog](/connectors/iceberg#rest-catalog) and
 [Writing](/connectors/iceberg#writing).
 

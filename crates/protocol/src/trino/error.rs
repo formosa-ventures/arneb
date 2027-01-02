@@ -151,7 +151,8 @@ impl TrinoError {
             ),
             // A bad value, at plan time or at run time.
             ArnebError::Plan(PlanError::Data { kind, .. })
-            | ArnebError::Execution(ExecutionError::Data { kind, .. }) => {
+            | ArnebError::Execution(ExecutionError::Data { kind, .. })
+            | ArnebError::Connector(ConnectorError::Data { kind, .. }) => {
                 let (code, name) = data_error_code(*kind);
                 (code, name, USER_ERROR)
             }
@@ -255,6 +256,7 @@ fn data_error_code(kind: DataErrorKind) -> (i64, &'static str) {
         | DataErrorKind::NanToInteger => (9, "INVALID_CAST_ARGUMENT"),
         DataErrorKind::DivisionByZero => (8, "DIVISION_BY_ZERO"),
         DataErrorKind::NotNullViolation => (16, "CONSTRAINT_VIOLATION"),
+        DataErrorKind::MultipleMatches => (103, "MERGE_TARGET_ROW_MULTIPLE_MATCHES"),
         DataErrorKind::InvalidFunctionArgument => (7, "INVALID_FUNCTION_ARGUMENT"),
         DataErrorKind::RecursionLimit => (13, "NOT_SUPPORTED"),
         _ => (0, "GENERIC_USER_ERROR"),

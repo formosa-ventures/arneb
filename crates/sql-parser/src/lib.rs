@@ -1322,13 +1322,56 @@ mod tests {
     }
 
     #[test]
-    fn parse_unsupported_update() {
-        let result = parse("UPDATE t SET a = 1");
-        assert!(result.is_err());
+    fn parse_update() {
+        let sql = "UPDATE s.t AS x SET a = a + 1, \"B\" = 'y' WHERE x.id = 1";
+        let Statement::Update {
+            table,
+            alias,
+            assignments,
+            predicate,
+            ..
+        } = parse(sql).unwrap()
+        else {
+            panic!("no UPDATE");
+        };
+        assert_eq!(table.to_string(), "s.t");
+        assert_eq!(alias.as_deref(), Some("x"));
+        let columns: Vec<_> = assignments.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(columns, ["a", "B"]);
+        assert!(predicate.is_some());
+        assert!(parse("UPDATE t FOR VERSION AS OF 5 SET a = 1").is_err());
+    }
+
+    #[test]
+    fn parse_merge() {
+        let sql = "MERGE INTO s.t AS x USING (SELECT 1 AS id) AS y ON x.id = y.id \
+                   WHEN MATCHED AND x.n < 0 THEN DELETE \
+                   WHEN MATCHED THEN UPDATE SET n = x.n + 1 \
+                   WHEN NOT MATCHED THEN INSERT (id, n) VALUES (y.id, 0)";
+        let Statement::Merge { merge, .. } = parse(sql).unwrap() else {
+            panic!("no MERGE");
+        };
+        assert_eq!(merge.table.to_string(), "s.t");
+        assert_eq!(merge.alias.as_deref(), Some("x"));
+        let [delete, update, insert] = &merge.clauses[..] else {
+            panic!("{:?}", merge.clauses);
+        };
+        assert!(delete.matched && delete.condition.is_some());
+        assert_eq!(delete.action, ast::MergeAction::Delete);
+        assert!(matches!(&update.action, ast::MergeAction::Update(set) if set[0].0 == "n"));
+        assert!(!insert.matched);
         assert!(matches!(
-            result.unwrap_err(),
-            ParseError::UnsupportedFeature(_)
+            &insert.action,
+            ast::MergeAction::Insert { columns, values } if columns.len() == 2 && values.len() == 2
         ));
+        for clause in [
+            "WHEN MATCHED THEN INSERT VALUES (1)",
+            "WHEN NOT MATCHED THEN DELETE",
+            "WHEN NOT MATCHED THEN INSERT VALUES (1), (2)",
+        ] {
+            let sql = format!("MERGE INTO t USING u ON t.x = u.x {clause}");
+            assert!(parse(&sql).is_err(), "{clause}");
+        }
     }
 
     // -- Literal conversion tests --

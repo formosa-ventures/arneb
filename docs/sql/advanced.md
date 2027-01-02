@@ -574,6 +574,8 @@ skipped, and a group with none left is NULL); `ARRAY_AGG` (see
 | Function | Result |
 |----------|--------|
 | `MAX_BY(x, y)`, `MIN_BY(x, y)` | The `x` of the row with the greatest or least `y` |
+| `MAX(x, n)`, `MIN(x, n)` | An array of the `n` greatest or least values, the best first |
+| `MAX_BY(x, y, n)`, `MIN_BY(x, y, n)` | An array of the `x` of the `n` rows with the greatest or least `y` |
 | `ARBITRARY(x)`, `ANY_VALUE(x)` | Some value of `x` that is not NULL |
 | `COUNT_IF(b)` | The number of rows for which `b` is true |
 | `LISTAGG(x [, 'sep']) WITHIN GROUP (ORDER BY ...)` | The values joined into one string |
@@ -590,7 +592,12 @@ skipped, and a group with none left is NULL); `ARRAY_AGG` (see
   With `DISTINCT` it must be ordered by `x`. `ON OVERFLOW` is refused, and there
   is no limit on the length of the result.
 - `COUNT_IF` also works with `OVER (...)`; the others in this table do not.
-- `MAX_BY(x, y, n)`, which returns an array in Trino, is refused.
+- The forms with `n` return fewer values when the group has fewer rows, and NULL
+  when it has none. They skip rows whose `x` (`y` for the `_BY` forms) is NULL,
+  and put NaN last. `n` is an integer literal from 1 to 10,000, where Trino also
+  takes an expression. Equal `y` come in any order. `OVER` and
+  `MAX_BY(DISTINCT x, y, n)` are refused. They need memory for about
+  `2n` values of each group, however many rows it has.
 - In a cluster, `ARBITRARY` and `COUNT_IF` run partly on the workers. The others
   send the rows of a group to one node first.
 

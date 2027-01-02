@@ -22,6 +22,36 @@ async fn max_by_returns_the_value_of_the_best_row() {
 }
 
 #[tokio::test]
+async fn the_best_n_values_are_an_array() {
+    assert_eq!(
+        rows(
+            "SELECT a, max(v, 2), min(v, 1), max_by(b, v, 2), min_by(v, b, 5), \
+             max(v, 3) FILTER (WHERE v < 7), cardinality(max(DISTINCT v > 0, 3)) \
+             FROM s GROUP BY a ORDER BY a"
+        )
+        .await,
+        table(&[
+            &["1", "[7, 5]", "[5]", "[20, 10]", "[5, 7]", "[5]", "1"],
+            &["2", "[4, 3]", "[3]", "[, 10]", "[3]", "[4, 3]", "1"],
+            &["NULL", "[1]", "[1]", "[30]", "[1]", "[1]", "1"],
+        ])
+    );
+    assert_eq!(
+        rows(
+            "SELECT max(v, 2), min(v, 2)[2], max_by(a, v, 2), max(CAST(v AS VARCHAR), 1), \
+             (SELECT max(v, 2) FROM s WHERE v > 100) FROM s"
+        )
+        .await,
+        table(&[&["[7, 5]", "3", "[1, 1]", "[7]", "NULL"]])
+    );
+    // NaN is last in both.
+    assert_eq!(
+        rows("SELECT max(x, 3), min(x, 3) FROM (VALUES 1e0, nan(), 3e0, NULL) v (x)").await,
+        table(&[&["[3.0, 1.0, NaN]", "[1.0, 3.0, NaN]"]])
+    );
+}
+
+#[tokio::test]
 async fn arbitrary_and_count_if() {
     assert_eq!(
         rows(
@@ -118,7 +148,13 @@ async fn distinct_lists_and_booleans() {
 #[tokio::test]
 async fn calls_that_cannot_run_are_refused() {
     for (sql, needle) in [
-        ("max_by(a, b, 2)", "takes two arguments"),
+        ("max_by(a, b, 2, 3)", "takes two arguments"),
+        ("max_by(a, b, 0)", "between 1 and 10000"),
+        ("max_by(DISTINCT a, b, 2)", "DISTINCT"),
+        ("min(a, 10001)", "between 1 and 10000"),
+        ("min(a, b)", "integer literal"),
+        ("max(ARRAY[a], 2)", "cannot compare"),
+        ("max(a, 2) OVER ()", "window function"),
         ("max_by(a)", "takes two arguments"),
         ("max_by(a, ARRAY[b])", "cannot compare"),
         ("arbitrary(a, b)", "takes one argument"),

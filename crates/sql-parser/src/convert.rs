@@ -2171,6 +2171,20 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         })];
         name = "COUNT".to_string();
     }
+    // `max(x, n)`: an array of the n greatest values.
+    if let ("MAX" | "MIN", 2) | ("MAX_BY" | "MIN_BY", 3) = (name_upper.as_str(), args.len()) {
+        if func.over.is_some() {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "{name} with a number of values as a window function"
+            )));
+        }
+        if is_distinct && args.len() == 3 {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "DISTINCT in {name} with a number of values"
+            )));
+        }
+        name = format!("{name_upper}_N");
+    }
     if let Some(condition) = filter {
         args = filtered_aggregate_args(&name, args, convert_expr(*condition)?, span)?;
     }
@@ -2289,7 +2303,7 @@ fn filtered_aggregate_args(
             vec![value, keep]
         }
         (Some(ast::FunctionArg::Unnamed(value)), error)
-            if ["APPROX_DISTINCT", "APPROX_PERCENTILE"]
+            if ["APPROX_DISTINCT", "APPROX_PERCENTILE", "MAX_N", "MIN_N"]
                 .iter()
                 .any(|f| name.eq_ignore_ascii_case(f)) =>
         {
@@ -2301,7 +2315,9 @@ fn filtered_aggregate_args(
         }
         // A row with a NULL key is skipped.
         (Some(value), Some(ast::FunctionArg::Unnamed(key)))
-            if name.eq_ignore_ascii_case("MAX_BY") || name.eq_ignore_ascii_case("MIN_BY") =>
+            if ["MAX_BY", "MIN_BY", "MAX_BY_N", "MIN_BY_N"]
+                .iter()
+                .any(|f| name.eq_ignore_ascii_case(f)) =>
         {
             let mut filtered = vec![value, case(key, None)];
             filtered.extend(args);

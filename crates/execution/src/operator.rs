@@ -2600,6 +2600,16 @@ impl AggrInfo {
         }
         let value = expression::evaluate(&self.args[0], batch, None)?;
         match (self.name.to_uppercase().as_str(), self.args.get(1)) {
+            (name @ ("MAX_N" | "MIN_N" | "MAX_BY_N" | "MIN_BY_N"), Some(_)) => {
+                let key = match &self.args[1..self.args.len() - 1] {
+                    [] => value.clone(),
+                    [key, ..] => expression::evaluate(key, batch, None)?,
+                };
+                let n = self.args.last().and_then(constant_count).ok_or_else(|| {
+                    ExecutionError::InvalidOperation(format!("{name}: n must be a constant"))
+                })?;
+                return aggregate::pack_best_n_input(value, key, n, name.starts_with("MAX"));
+            }
             ("MAX_BY" | "MIN_BY", Some(key)) => {
                 let key = expression::evaluate(key, batch, None)?;
                 return max_by::pack_input(value, key);
@@ -2620,6 +2630,19 @@ impl AggrInfo {
             }
             _ => Ok(value),
         }
+    }
+}
+
+/// The `n` of `max(x, n)`, which the planner has checked.
+fn constant_count(n: &PlanExpr) -> Option<usize> {
+    match n {
+        PlanExpr::Literal { value, .. } => match value {
+            ScalarValue::Int32(n) => usize::try_from(*n).ok(),
+            ScalarValue::Int64(n) => usize::try_from(*n).ok(),
+            _ => None,
+        },
+        PlanExpr::Cast { expr, .. } => constant_count(expr),
+        _ => None,
     }
 }
 

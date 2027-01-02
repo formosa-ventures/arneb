@@ -317,9 +317,10 @@ fn check_function_arguments(name: &str, list: &sp::FunctionArgumentList) -> Resu
             "{name}(DISTINCT *)"
         )));
     }
-    // The aggregate reads its first argument only. Trino's `max(x, n)` and
-    // `min(x, n)` return the n best values, another function altogether.
-    if args.len() > 1
+    // The aggregate reads its first argument only. `max(x, n)` and `min(x, n)`
+    // return the n best values, another function altogether.
+    let arguments = if is(&["MIN", "MAX"]) { 2 } else { 1 };
+    if args.len() > arguments
         && is(&[
             "COUNT",
             "SUM",
@@ -580,7 +581,7 @@ mod tests {
         }
         for sql in [
             "SELECT x FROM t LIMIT 1 FETCH FIRST 1 ROW ONLY",
-            "SELECT max(x, 2) FROM t",
+            "SELECT max(x, 2, 3) FROM t",
             "SELECT count(x, y) FROM t",
         ] {
             assert!(

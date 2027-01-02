@@ -81,7 +81,9 @@ projection. Hidden files and directories (names starting with `.` or `_`, e.g.
 - **Types**: `boolean`, `tinyint`, `smallint`, `int`, `bigint`, `float`, `double`,
   `decimal`, `string`/`varchar`/`char`, `binary`, `date`, `timestamp`.
 - **Timestamps** are the wall-clock values in the writer time zone recorded in each
-  stripe, which is what Hive and Trino return for `timestamp` columns.
+  stripe, which is what Hive and Trino return for `timestamp` columns. Trino stores
+  times before 1970 with a fraction under a millisecond differently from other
+  writers; Arneb reads both kinds right.
 - **Compression**: ZLIB, Snappy, LZO, LZ4, Zstd.
 - Filters are evaluated above the scan; ORC row-index (min/max) pruning is not
   used yet.

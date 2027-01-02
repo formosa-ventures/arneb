@@ -1,9 +1,9 @@
 //! Iceberg data source.
 //!
-//! The live Parquet data files of the pinned snapshot come from its manifest
-//! list and manifests ([`crate::planning`]). Each file is read through the
-//! shared split-based Parquet scan ([`arneb_connectors::parquet_scan`], also
-//! used by the Hive connector), with one Iceberg-specific layer on top:
+//! The live data files of the pinned snapshot come from its manifest list and
+//! manifests ([`crate::planning`]). Each file is read through the split-based
+//! scan of its format ([`crate::open_file`]), which the Hive connector uses
+//! too for Parquet and ORC, with one Iceberg-specific layer on top:
 //! columns are matched to the file **by field ID**, not by name or position,
 //! so renamed, reordered, added, and type-promoted columns read correctly.
 //! Rows that delete files name are left out ([`crate::deletes`]).
@@ -16,6 +16,7 @@ use std::sync::Arc;
 use arrow::datatypes::{DataType as ArrowDataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::StreamExt;
 use object_store::path::Path as ObjectPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::parquet_to_arrow_schema;
@@ -25,6 +26,7 @@ use tracing::debug;
 use arneb_common::error::{ConnectorError, ExecutionError};
 use arneb_common::stream::{stream_from_batches, SendableRecordBatchStream};
 use arneb_common::types::{ColumnInfo, TableReference};
+use arneb_connectors::file_stream::FileBatchStream;
 use arneb_connectors::parquet_scan::{self, FileSplits, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{
     adapt_batch, literal_types_match, remap_filter, ColumnSource, ValueSource,
@@ -39,6 +41,7 @@ use crate::deletes::{drop_deleted, DeleteReader};
 use crate::manifest::ManifestFile;
 use crate::metadata::{field_id, with_field_id, IcebergField, MappedField, TableMetadata};
 use crate::metadata_tables::{MetadataTable, METADATA_TABLE_PROP};
+use crate::open_file::OpenFile;
 use crate::planning::SnapshotFiles;
 use crate::prune::manifest_ruled_out;
 
@@ -286,11 +289,17 @@ impl FileColumnMap {
         // some writers put in the file, which need not have any.
         let schema = parquet_to_arrow_schema(schema, None)
             .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
-        let has_ids = schema.fields().iter().any(|f| field_id(f).is_some());
+        Ok(Self::new(schema.fields(), name_mapping))
+    }
+
+    /// For a file with the columns `fields`, which have its field IDs if it
+    /// has any.
+    pub(crate) fn new(fields: &Fields, name_mapping: &[MappedField]) -> Self {
+        let has_ids = fields.iter().any(|f| field_id(f).is_some());
         let fields = if has_ids {
-            schema.fields().clone()
+            fields.clone()
         } else {
-            fields_by_name(schema.fields(), name_mapping)
+            fields_by_name(fields, name_mapping)
         };
         let mut root_by_field = HashMap::new();
         for (idx, f) in fields.iter().enumerate() {
@@ -298,10 +307,10 @@ impl FileColumnMap {
                 root_by_field.entry(id).or_insert(idx);
             }
         }
-        Ok(Self {
+        Self {
             fields,
             root_by_field,
-        })
+        }
     }
 
     /// How to read the column at `root` as `column` of the table, whose type
@@ -408,14 +417,13 @@ impl DataSource for IcebergDataSource {
             name_mapping: &self.name_mapping,
             pool: &ctx.memory_pool,
         };
-        let (deleted_rows, deleted_memory) = planned.deletes().positions(reader, file).await?;
+        let deleted = planned.deletes().positions(reader, file).await?;
         let mut equality = planned.deletes().equality(reader, file).await?;
-        let (store, path) = resolve(&self.storage, uri)
-            .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
-        let builder = parquet_scan::open_parquet_builder(&store, &path).await?;
-
-        let fmap = FileColumnMap::build(builder.parquet_schema(), &self.name_mapping)?;
-        let file_arrow = builder.schema().clone();
+        let types = output_schema.fields().iter();
+        let types = types.chain(equality.iter().flat_map(|f| f.schema.fields()));
+        let types = types.map(|f| f.data_type());
+        let opened = OpenFile::open(&self.storage, uri, file.format, types).await?;
+        let fmap = opened.columns(&self.name_mapping)?;
 
         // Which file roots to read, and how to assemble output columns.
         let file_root_of = |table_idx: usize| -> Option<usize> {
@@ -471,6 +479,29 @@ impl DataSource for IcebergDataSource {
                 .collect::<Result<_, _>>()?;
         }
 
+        let (schema, file_path) = (output_schema.clone(), uri.clone());
+        let adapt = move |batch| {
+            let batch = if equality.is_empty() {
+                batch
+            } else {
+                drop_deleted(&equality, &file_path, batch)?
+            };
+            adapt_batch(&schema, &sources, &file_path, batch)
+        };
+
+        let builder = match opened {
+            OpenFile::Parquet(builder) => builder,
+            OpenFile::Other(file) => {
+                let split = (split_idx, at.splits);
+                let (batches, bytes) =
+                    file.read_split(&roots, ctx.batch_size, split, Some(deleted));
+                let batches = batches.map(move |batch| batch.and_then(&adapt));
+                let stream = FileBatchStream::new(output_schema, batches);
+                return Ok(Box::pin(stream.with_scan_memory(ctx, bytes)));
+            }
+        };
+        let file_arrow = builder.schema().clone();
+
         // Filter pushdown: only for columns whose physical type equals the
         // table type, so literal comparisons in the Parquet predicates and
         // row-group statistics are exact.
@@ -509,22 +540,12 @@ impl DataSource for IcebergDataSource {
             ctx.batch_size,
             split_idx,
             at.splits,
-            &deleted_rows,
+            &deleted.positions,
         )?;
         // The stream has its own selection of the rows to read.
-        drop((deleted_rows, deleted_memory));
-        let schema = output_schema.clone();
-        let file_path = uri.clone();
-        let stream = ParquetBatchStream::new(output_schema, stream, uri.clone()).with_adapter(
-            Box::new(move |batch| {
-                let batch = if equality.is_empty() {
-                    batch
-                } else {
-                    drop_deleted(&equality, &file_path, batch)?
-                };
-                adapt_batch(&schema, &sources, &file_path, batch)
-            }),
-        );
+        drop(deleted);
+        let stream = ParquetBatchStream::new(output_schema, stream, uri.clone())
+            .with_adapter(Box::new(adapt));
         Ok(Box::pin(stream.with_scan_memory(ctx, buffer_bytes)))
     }
 }

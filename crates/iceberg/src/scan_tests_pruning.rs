@@ -201,15 +201,15 @@ async fn few_manifests_are_read_at_once() {
 
 #[tokio::test]
 async fn a_file_that_cannot_be_read_is_no_error_when_ruled_out() {
-    let orc = File {
-        format: Some("ORC"),
+    let lance = File {
+        format: Some("LANCE"),
         ..closed(data("a", 1, &ABC).in_region(2))
     };
-    let orc = File {
+    let lance = File {
         summary: true,
-        ..orc
+        ..lance
     };
-    let files = [orc, data("b", 1, &ABC).in_region(1)];
+    let files = [lance, data("b", 1, &ABC).in_region(1)];
     assert_eq!(ids(&files, region_one()).await, ["1", "2", "3"]);
 }
 

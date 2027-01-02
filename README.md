@@ -228,11 +228,12 @@ database in one statement*.
 - **A read-only Elasticsearch and OpenSearch connector** that reads indices in
   parallel slices, with filter, aggregate and TopN pushdown.
 - **The lakehouse.** Hive Metastore 4.x catalogs with Parquet, ORC and
-  partitioned tables, and Apache Iceberg tables in the same metastore through
-  table redirection or in an Iceberg REST catalog. Both take `INSERT` when turned
-  on, and a REST catalog also `CREATE TABLE` and `DROP TABLE`; earlier snapshots with
-  `FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`; read-only Delta Lake and copy-on-write Hudi
-  tables; S3, GCS and Azure through one storage layer.
+  partitioned tables, and Apache Iceberg tables (Parquet, ORC and Avro files) in
+  the same metastore through table redirection or in an Iceberg REST catalog.
+  Both take `INSERT` when turned on, and a REST catalog also `CREATE TABLE` and
+  `DROP TABLE`; earlier snapshots with `FOR VERSION AS OF` / `FOR TIMESTAMP AS
+  OF`; read-only Delta Lake and copy-on-write Hudi tables; S3, GCS and Azure
+  through one storage layer.
 
 ### M3 — Survives failure, observable, deployable
 

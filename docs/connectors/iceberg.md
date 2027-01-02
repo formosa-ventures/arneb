@@ -374,7 +374,7 @@ by name or position. So evolved tables read correctly:
 | Reorder columns | The physical order in each file doesn't matter |
 | Widen a type (`int`→`long`, `float`→`double`, decimal precision) | Old values are cast to the current type |
 
-If a data file has no Parquet field IDs (for example, a table migrated from
+If a data file has no field IDs (for example, a table migrated from
 Hive), Arneb uses the table's `schema.name-mapping.default` property. If that
 property isn't set, it matches columns by their current names.
 
@@ -411,16 +411,14 @@ filters on a field do not skip files. See
 | Format v1 and v2 metadata | ✅ |
 | Format v3 tables, read-only | ✅ See [below](#format-v3) |
 | Current-snapshot reads, pinned per query (consistent across workers) | ✅ |
-| Parquet data files | ✅ |
+| Data files in Parquet, ORC and Avro, also mixed in one table | ✅ See [below](#file-formats) |
 | Schema evolution resolved by field ID | ✅ |
 | Default values of columns (format v3, `initial-default`) | ✅ Rows written before the column was added have the default. Not for `list` and `map` columns, where the query fails with an error |
-| Row-group pruning and predicate pushdown inside files | ✅ (same Parquet scan as Hive tables) |
+| Row-group pruning and predicate pushdown inside files | ✅ for Parquet files (same scan as Hive tables) |
 | Table statistics for the planner (`total-records`, `total-files-size`) | ✅ |
 | File pruning from manifest column bounds / partition values, and manifest pruning from partition summaries | ✅ See [below](#file-pruning) |
-| Row-level deletes, format v2 (position and equality delete files, in Parquet) | ✅ See [below](#row-level-deletes) |
+| Row-level deletes, format v2 (position and equality delete files, in Parquet, ORC and Avro) | ✅ See [below](#row-level-deletes) |
 | Deletion vectors (format v3) | ✅ See [below](#row-level-deletes) |
-| ORC or Avro delete files | ❌ The query fails with an error |
-| ORC and Avro data files | ❌ The query fails with an error |
 | `INSERT`, `CREATE TABLE` and `DROP TABLE` in a REST catalog | ✅ Off by default, see [Writing](#writing) |
 | `INSERT` into tables in a Hive Metastore | ✅ Off by default, see [Tables in a Hive Metastore](#tables-in-a-hive-metastore) |
 | `CREATE TABLE` and `DROP TABLE` in a Hive Metastore | ❌ Not supported |
@@ -429,6 +427,31 @@ filters on a field do not skip files. See
 | Metadata tables `$snapshots`, `$history`, `$refs` | ✅ See [Metadata Tables](#metadata-tables) |
 | Other metadata tables (`$files`, `$partitions`, ...) | ❌ Planned follow-up |
 | Glue and JDBC catalogs | ❌ Planned follow-up |
+
+### File formats
+
+Arneb reads data and delete files in Parquet, ORC and Avro, whatever the
+table's `write.format.default` is now, and matches their columns by field ID. A
+file without field IDs, of a table that was migrated to Iceberg, is read by the
+names in the table's name mapping, or else by the current column names. An ORC
+file that old Hive versions wrote, whose columns are called `_col0`, `_col1`
+and so on, fails with an error.
+
+Parquet is the format Arneb can skip the most data in. The other two:
+
+- **ORC**: only the columns a query uses are read, and several tasks can read
+  one file. Filters run after the rows are decoded, so they skip whole files
+  (see [File pruning](#file-pruning)) but not parts of one.
+- **Avro**: stores rows, so a file is read whole for any query. Several tasks
+  can read one file, except when position deletes or a deletion vector apply to
+  it. Writers record no column bounds for Avro files, so only filters on
+  partition columns skip them.
+
+ORC cannot store the times in the last second before 1970 exactly: a fraction
+of a millisecond or more there is read as the same fraction after midnight, as
+in Trino and Spark.
+
+Arneb itself writes Parquet files only.
 
 ### File pruning
 
@@ -494,10 +517,8 @@ Trino's `ALTER TABLE t EXECUTE optimize` or Spark's `rewrite_data_files`.
 The row count the planner estimates with comes from the snapshot's
 `total-records`, which still counts deleted rows.
 
-A table with a live delete file Arneb cannot read (an ORC or Avro delete file)
-fails with an error rather than return deleted rows. Compacting it makes it
-readable. A deletion vector that is damaged, or that does not match its
-manifest entry, is an error too.
+A delete file that is damaged, or a deletion vector that does not match its
+manifest entry, fails the query rather than return deleted rows.
 
 ### Format v3
 

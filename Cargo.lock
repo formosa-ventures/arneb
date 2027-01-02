@@ -312,7 +312,9 @@ dependencies = [
  "bytes",
  "futures",
  "object_store",
+ "orc-rust",
  "parquet",
+ "prost 0.13.5",
  "serde",
  "serde_json",
  "tempfile",
@@ -484,6 +486,7 @@ dependencies = [
  "arneb-planner",
  "arneb-sql-parser",
  "arrow",
+ "arrow-avro",
  "arrow-json",
  "async-trait",
  "axum",
@@ -491,7 +494,9 @@ dependencies = [
  "flate2",
  "futures",
  "object_store",
+ "orc-rust",
  "parquet",
+ "prost 0.13.5",
  "reqwest",
  "roaring",
  "serde",
@@ -974,6 +979,28 @@ dependencies = [
  "num-complex",
  "num-integer",
  "num-traits",
+]
+
+[[package]]
+name = "arrow-avro"
+version = "60.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ee843c3d6581309f43323ddb6a6e4a3a5e03b7318874128e3ab6eb6fda631ea3"
+dependencies = [
+ "arrow-array",
+ "arrow-buffer",
+ "arrow-schema",
+ "bytes",
+ "crc",
+ "flate2",
+ "indexmap",
+ "rand 0.10.5",
+ "serde",
+ "serde_json",
+ "snap",
+ "strum_macros",
+ "uuid",
+ "zstd",
 ]
 
 [[package]]

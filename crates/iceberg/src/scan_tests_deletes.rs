@@ -29,8 +29,9 @@ use crate::deletion_vector::encode;
 use crate::manifest::fixtures::{avro_file, MANIFEST_LIST_SCHEMA};
 use crate::manifest::{DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID};
 use crate::scan_tests::{eq, field, scan_rows};
+use crate::scan_tests_formats::rewritten;
 
-const BASE: &str = "s3://warehouse/db/t";
+pub(crate) const BASE: &str = "s3://warehouse/db/t";
 
 const MANIFEST_SCHEMA: &str = r#"{
   "type": "record", "name": "manifest_entry", "fields": [
@@ -178,6 +179,15 @@ fn equality(name: &'static str, sequence_number: i64, columns: Vec<(&str, i32, A
 }
 
 impl File {
+    /// The same rows in a file of another format, unless it has one already.
+    pub(crate) fn in_format(mut self, format: &'static str) -> Self {
+        if let (None, Some(bytes)) = (self.format, &self.bytes) {
+            self.bytes = Some(rewritten(bytes, format));
+            self.format = Some(format);
+        }
+        self
+    }
+
     pub(crate) fn in_region(mut self, region: i64) -> Self {
         self.region = Some(region);
         self
@@ -370,14 +380,32 @@ impl Table {
     }
 }
 
-/// The rows of `id`, `name` in a table of `files`, whatever the splits.
+/// The rows of `id`, `name` in a table of `files`, whatever the splits and
+/// the files' format.
 async fn rows(files: &[File]) -> Vec<String> {
-    let table = Table::new(files).await;
     let scan = || ScanContext::default().with_projection(vec![0, 1]);
-    let one = scan_rows(&table.source(1).await.unwrap(), scan()).await;
-    let many = scan_rows(&table.source(16).await.unwrap(), scan()).await;
-    assert_eq!(one, many);
-    one
+    let table = Table::new(files).await;
+    let expected = scan_rows(&table.source(1).await.unwrap(), scan()).await;
+    for (data, deletes) in [
+        ("PARQUET", "PARQUET"),
+        ("ORC", "ORC"),
+        ("AVRO", "AVRO"),
+        ("ORC", "AVRO"),
+        ("AVRO", "PARQUET"),
+    ] {
+        let files = files.iter().cloned();
+        let files = files.map(|f| {
+            let format = if f.content == 0 { data } else { deletes };
+            f.in_format(format)
+        });
+        let table = Table::new(&files.collect::<Vec<_>>()).await;
+        for parallelism in [1, 16] {
+            let source = table.source(parallelism).await.unwrap();
+            let rows = scan_rows(&source, scan()).await;
+            assert_eq!(rows, expected, "{data}, {deletes}, {parallelism}");
+        }
+    }
+    expected
 }
 
 pub(crate) const ABC: [(i64, Option<&str>); 3] = [(1, Some("a")), (2, Some("b")), (3, Some("c"))];
@@ -808,10 +836,6 @@ async fn a_deletion_vector_is_read_once_and_counted() {
 #[tokio::test]
 async fn deletes_that_cannot_be_applied_are_an_error() {
     let good = || vector("v", 2, "a", &[0]);
-    let orc = File {
-        format: Some("ORC"),
-        ..positions("p", 2, &[("a", 0)])
-    };
     let equality_puffin = File {
         content: 2,
         ..good()
@@ -834,8 +858,10 @@ async fn deletes_that_cannot_be_applied_are_an_error() {
     };
     let nested = equality("e", 2, vec![("x", 77, longs([1]))]);
     for (files, says) in [
-        (vec![orc], "delete files in ORC format"),
-        (vec![equality_puffin], "delete files in PUFFIN format"),
+        (
+            vec![equality_puffin],
+            "the format PUFFIN of the delete file",
+        ),
         (vec![nowhere], "content_offset"),
         (vec![of_no_file], "referenced_data_file"),
         (vec![miscounted], "the manifest says 2"),

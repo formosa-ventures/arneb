@@ -209,6 +209,8 @@ crates/
 │                  # catalog (rest.rs, rest_catalog.rs). Metadata JSON (v1/v2),
 │                  # manifest list/manifests (Avro via apache-avro), field-ID
 │                  # column resolution over the shared connectors::parquet_scan.
+│                  # ORC (connectors::orc_scan, shared with hive) and Avro (`arrow-avro`; avro.rs
+│                  # finds a split's blocks) files too, all opened in open_file.rs.
 │                  # Delete files and v3 deletion vectors applied in the scan (deletes.rs).
 │                  # See docs/connectors/iceberg.md.
 ├── delta/         # Read-only Delta Lake tables, by path (`[[tables]] format = "delta"`) and

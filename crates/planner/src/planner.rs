@@ -1403,6 +1403,10 @@ impl<'a> QueryPlanner<'a> {
                 nulls_first: o.nulls_first.unwrap_or(false),
             });
         }
+        if let Some(frame @ ast::WindowFrame::RangeBetween { start, end }) = *frame {
+            let schema: Vec<ColumnInfo> = ctx.columns.iter().map(|(_, c)| c.clone()).collect();
+            check_range_frame(frame, [start, end], &fn_order, &schema)?;
+        }
         Ok(WindowFunctionDef {
             name: upper,
             args: fn_args,
@@ -5083,6 +5087,51 @@ fn check_navigation_args(
             message: format!("{what} of window function {name} must be a constant, not a column"),
             location: None,
         });
+    }
+    Ok(())
+}
+
+/// Checks the ORDER BY of a `RANGE` frame with the ends `bounds`, of which
+/// one has an offset: one key, of a type that the offset can be added to.
+fn check_range_frame(
+    frame: ast::WindowFrame,
+    bounds: [ast::RangeBound; 2],
+    order_by: &[SortExpr],
+    schema: &[ColumnInfo],
+) -> Result<(), PlanError> {
+    use ast::{IntervalUnit as Unit, RangeOffset};
+    let [key] = order_by else {
+        return Err(PlanError::invalid_expression(format!(
+            "window frame {frame} needs exactly one ORDER BY key, got {}",
+            order_by.len()
+        )));
+    };
+    let Some(key_type) = plan_expr_type(&key.expr, schema) else {
+        return Ok(());
+    };
+    for bound in bounds {
+        let ast::RangeBound::Offset(offset) = bound else {
+            continue;
+        };
+        let fits = match (&key_type, offset) {
+            (DataType::Date32, RangeOffset::Interval { unit, .. }) => {
+                !matches!(unit, Unit::Hour | Unit::Minute | Unit::Second)
+            }
+            // Months are as long as the calendar of the time zone says.
+            (DataType::Timestamp { timezone, .. }, RangeOffset::Interval { unit, .. }) => {
+                timezone.is_none() || !matches!(unit, Unit::Year | Unit::Quarter | Unit::Month)
+            }
+            (other, RangeOffset::Number { .. }) => {
+                crate::analyzer::is_numeric_type(other) || matches!(other, DataType::Null)
+            }
+            (other, RangeOffset::Interval { .. }) => matches!(other, DataType::Null),
+        };
+        if !fits {
+            return Err(PlanError::UnsupportedExpression {
+                message: format!("window frame {frame} over an ORDER BY key of type {key_type}"),
+                location: None,
+            });
+        }
     }
     Ok(())
 }

@@ -102,5 +102,6 @@ mod trino_tls;
 mod union_branch_pruning;
 mod variance_aggregates;
 mod window_navigation;
+mod window_range_frame;
 mod window_rows_frame;
 mod window_types;

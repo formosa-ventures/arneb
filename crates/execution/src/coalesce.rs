@@ -25,11 +25,11 @@ use arneb_common::types::ColumnInfo;
 use arrow::array::RecordBatch;
 use async_trait::async_trait;
 use futures::Stream;
-use futures::StreamExt;
 
 use crate::channel_memory::{ChannelBytes, ChannelMemory, ChannelReservation};
 use crate::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use crate::operator::ExecutionPlan;
+use crate::panics;
 use crate::partitioning::Partitioning;
 use crate::task_guard::TaskGroup;
 
@@ -122,9 +122,9 @@ impl ExecutionPlan for CoalescePartitionsExec {
             let input = Arc::clone(&self.input);
             let (memory, channel) = (memory.clone(), Arc::clone(&channel));
             tasks.spawn(async move {
-                match input.execute(p).await {
+                match panics::execute(input.as_ref(), p).await {
                     Ok(mut stream) => {
-                        while let Some(item) = stream.next().await {
+                        while let Some(item) = panics::next(&mut stream).await {
                             let item = match item {
                                 Ok(batch) => {
                                     let reservation = memory
@@ -136,8 +136,10 @@ impl ExecutionPlan for CoalescePartitionsExec {
                                 }
                                 Err(e) => Err(e),
                             };
-                            if tx.send(item).await.is_err() {
-                                // Receiver dropped — graceful shutdown.
+                            let failed = item.is_err();
+                            if tx.send(item).await.is_err() || failed {
+                                // Receiver dropped — graceful shutdown — or
+                                // an input that must not be read any more.
                                 break;
                             }
                         }
@@ -188,6 +190,7 @@ impl RecordBatchStream for CoalesceStream {
 mod tests {
     use super::*;
     use crate::task_guard::tests::{dropped_soon, StalledExec};
+    use futures::StreamExt;
 
     #[tokio::test]
     async fn dropping_the_stream_drops_an_input_that_never_produced() {

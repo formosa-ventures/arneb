@@ -32,7 +32,7 @@ use arneb_common::types::ColumnInfo;
 use arneb_planner::PlanExpr;
 use arrow::array::{ArrayRef, RecordBatch};
 use async_trait::async_trait;
-use futures::{Stream, StreamExt};
+use futures::Stream;
 use tokio::sync::mpsc::{Receiver, Sender};
 use tokio::sync::Semaphore;
 
@@ -322,7 +322,7 @@ async fn route_one_input_partition(
         Partitioning::RoundRobinBatch(_) => "rr",
         Partitioning::UnknownPartitioning(_) => "unknown",
     };
-    let mut stream = match input.execute(input_partition).await {
+    let mut stream = match crate::panics::execute(input.as_ref(), input_partition).await {
         Ok(s) => s,
         Err(e) => {
             // Failed to even open the input; broadcast the error to
@@ -332,7 +332,7 @@ async fn route_one_input_partition(
         }
     };
 
-    while let Some(item) = stream.next().await {
+    while let Some(item) = crate::panics::next(&mut stream).await {
         let batch = match item {
             Ok(b) => b,
             Err(e) => {
@@ -363,13 +363,17 @@ async fn route_one_input_partition(
             }
             Partitioning::Hash(exprs, _) => {
                 let n = senders.len();
-                let sub_batches = match split_by_hash(&batch, exprs, n) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = senders[0].send(Err(ArnebError::Execution(e))).await;
-                        return;
-                    }
-                };
+                let sub_batches =
+                    match crate::panics::caught(async { split_by_hash(&batch, exprs, n) })
+                        .await
+                        .and_then(|split| split)
+                    {
+                        Ok(v) => v,
+                        Err(e) => {
+                            let _ = senders[0].send(Err(ArnebError::Execution(e))).await;
+                            return;
+                        }
+                    };
                 for (out_partition, sub) in sub_batches.into_iter().enumerate() {
                     if sub.num_rows() == 0 {
                         continue;
@@ -684,6 +688,7 @@ mod tests {
     use arneb_common::types::DataType;
     use arrow::array::Int32Array;
     use arrow::datatypes::{DataType as ArrowDataType, Field, Schema};
+    use futures::StreamExt;
     use std::sync::Arc;
 
     #[test]

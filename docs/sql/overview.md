@@ -204,6 +204,6 @@ Arneb does. A quoted integer next to a number is read by the planner, so
 ## Further Reading
 
 - [Expressions](/sql/expressions) — operators, CASE, CAST, LIKE, and more
-- [Functions](/sql/functions) — all 115 built-in scalar functions (Trino-compatible)
+- [Functions](/sql/functions) — all 148 built-in scalar functions (Trino-compatible)
 - [Advanced](/sql/advanced) — CTEs, window functions, set operations
 - [Reading Files](/sql/files) — `read_parquet`, `read_csv` and `FROM 'path'`

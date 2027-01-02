@@ -1,6 +1,6 @@
 # Functions
 
-Arneb provides 115 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
+Arneb provides 148 built-in scalar functions (plus 11 alternate spellings), organized by category. Names, argument order, NULL handling and return types follow [Trino](https://trino.io/docs/current/functions.html) unless a difference is called out under [Differences from Trino](#differences-from-trino).
 
 Unless stated otherwise, a function returns `NULL` when any argument is `NULL`. Function names are case-insensitive.
 
@@ -9,13 +9,14 @@ Text given where a function needs a number or a date is read as `CAST` reads it,
 | Category | Functions |
 |---|---|
 | [Conditional](#conditional-functions) | `IF`, `TRY`, `TYPEOF`, `GREATEST`, `LEAST` (plus `CASE`, `COALESCE`, `NULLIF` — see [Expressions](/sql/expressions)) |
-| [String](#string-functions) | `UPPER`, `LOWER`, `SUBSTRING`/`SUBSTR`, `TRIM`, `LTRIM`, `RTRIM`, `CONCAT`, `\|\|`, `CONCAT_WS`, `LENGTH`, `REPLACE`, `POSITION`, `STRPOS`, `SPLIT_PART`, `STARTS_WITH`, `REVERSE`, `LPAD`, `RPAD`, `CHR`, `CODEPOINT`, `TRANSLATE`, `LEVENSHTEIN_DISTANCE`, `HAMMING_DISTANCE` |
-| [Binary](#binary-functions) | `TO_HEX`, `FROM_HEX`, `TO_BASE64`, `FROM_BASE64`, `TO_UTF8`, `FROM_UTF8` |
+| [String](#string-functions) | `UPPER`, `LOWER`, `SUBSTRING`/`SUBSTR`, `TRIM`, `LTRIM`, `RTRIM`, `CONCAT`, `\|\|`, `CONCAT_WS`, `LENGTH`, `REPLACE`, `POSITION`, `STRPOS`, `SPLIT`, `SPLIT_PART`, `STARTS_WITH`, `REVERSE`, `LPAD`, `RPAD`, `CHR`, `CODEPOINT`, `TRANSLATE`, `LEVENSHTEIN_DISTANCE`, `HAMMING_DISTANCE` |
+| [Binary](#binary-functions) | `TO_HEX`, `FROM_HEX`, `TO_BASE64`, `FROM_BASE64`, `TO_UTF8`, `FROM_UTF8`, `MD5`, `SHA1`, `SHA256`, `SHA512`, `XXHASH64`, `CRC32`, `HMAC_MD5`, `HMAC_SHA1`, `HMAC_SHA256`, `HMAC_SHA512` |
+| [URL](#url-functions) | `URL_EXTRACT_PROTOCOL`, `URL_EXTRACT_HOST`, `URL_EXTRACT_PORT`, `URL_EXTRACT_PATH`, `URL_EXTRACT_QUERY`, `URL_EXTRACT_FRAGMENT`, `URL_EXTRACT_PARAMETER`, `URL_ENCODE`, `URL_DECODE` |
 | [Regular expression](#regular-expression-functions) | `REGEXP_LIKE`, `REGEXP_EXTRACT`, `REGEXP_REPLACE`, `REGEXP_COUNT` |
-| [Math](#math-functions) | `ABS`, `ROUND`, `CEIL`/`CEILING`, `FLOOR`, `TRUNCATE`, `MOD`, `POWER`/`POW`, `SQRT`, `CBRT`, `EXP`, `LN`, `LOG2`, `LOG10`, `LOG`, `SIGN`, `PI`, `E`, `RANDOM`/`RAND`, `DEGREES`, `RADIANS`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `SINH`, `COSH`, `TANH`, `NAN`, `INFINITY`, `IS_NAN`, `IS_FINITE`, `IS_INFINITE` |
+| [Math](#math-functions) | `ABS`, `ROUND`, `CEIL`/`CEILING`, `FLOOR`, `TRUNCATE`, `MOD`, `POWER`/`POW`, `SQRT`, `CBRT`, `EXP`, `LN`, `LOG2`, `LOG10`, `LOG`, `SIGN`, `PI`, `E`, `RANDOM`/`RAND`, `DEGREES`, `RADIANS`, `SIN`, `COS`, `TAN`, `ASIN`, `ACOS`, `ATAN`, `ATAN2`, `SINH`, `COSH`, `TANH`, `NAN`, `INFINITY`, `IS_NAN`, `IS_FINITE`, `IS_INFINITE`, `TO_BASE`, `FROM_BASE`, `WIDTH_BUCKET`, `BITWISE_AND`, `BITWISE_OR`, `BITWISE_XOR`, `BITWISE_NOT`, `BITWISE_LEFT_SHIFT`, `BITWISE_RIGHT_SHIFT`, `BITWISE_RIGHT_SHIFT_ARITHMETIC`, `BIT_COUNT` |
 | [Array and JSON](#array-and-json-functions) | `ARRAY_AGG`, `ARRAY_JOIN`, `MAP_KEYS`, `MAP_VALUES`, `MAP_ENTRIES`, `CARDINALITY`, `ELEMENT_AT`, `CONTAINS`, `ARRAY_POSITION`, `ARRAY_DISTINCT`, `ARRAY_SORT`, `ARRAY_MAX`, `ARRAY_MIN`, `SLICE`, `SEQUENCE`, `BOOL_AND`, `UNNEST`, `GENERATE_SUBSCRIPTS`, `JSON_EXTRACT`, `JSON_EXTRACT_SCALAR`, `JSON_PARSE`, `JSON_FORMAT`, `JSON_BUILD_OBJECT` (plus `ARRAY[...]` and `= ANY` — see [Expressions](/sql/expressions)) |
 | [Ordered-set aggregates](#ordered-set-aggregates) | `PERCENTILE_CONT`, `PERCENTILE_DISC` (`WITHIN GROUP`) |
-| [Date and time](#date-and-time-functions) | `CURRENT_DATE`, `NOW`/`CURRENT_TIMESTAMP`/`LOCALTIMESTAMP`, `EXTRACT`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`/`WEEK_OF_YEAR`, `DAY`/`DAY_OF_MONTH`, `DAY_OF_WEEK`/`DOW`, `DAY_OF_YEAR`/`DOY`, `YEAR_OF_WEEK`/`YOW`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `DATE_TRUNC`, `DATE_ADD`, `DATE_DIFF`, `LAST_DAY_OF_MONTH`, `DATE`, `FROM_UNIXTIME`, `TO_UNIXTIME`, `DATE_FORMAT`, `DATE_PARSE`, `FORMAT_DATETIME` |
+| [Date and time](#date-and-time-functions) | `CURRENT_DATE`, `NOW`/`CURRENT_TIMESTAMP`/`LOCALTIMESTAMP`, `EXTRACT`, `YEAR`, `QUARTER`, `MONTH`, `WEEK`/`WEEK_OF_YEAR`, `DAY`/`DAY_OF_MONTH`, `DAY_OF_WEEK`/`DOW`, `DAY_OF_YEAR`/`DOY`, `YEAR_OF_WEEK`/`YOW`, `HOUR`, `MINUTE`, `SECOND`, `MILLISECOND`, `DATE_TRUNC`, `DATE_ADD`, `DATE_DIFF`, `LAST_DAY_OF_MONTH`, `DATE`, `FROM_UNIXTIME`, `TO_UNIXTIME`, `DATE_FORMAT`, `DATE_PARSE`, `FORMAT_DATETIME`, `TO_ISO8601`, `FROM_ISO8601_DATE` |
 
 ## Conditional Functions
 
@@ -216,6 +217,19 @@ SELECT STRPOS('high', 'ig');                -- 2
 SELECT STRPOS('abcabc', 'bc', 2);           -- 5
 ```
 
+### SPLIT
+
+Splits a string into an array. With a `limit`, the last of at most that many elements holds the rest of the string. The delimiter must not be empty.
+
+```sql
+SPLIT(string, delimiter [, limit]) → ARRAY(VARCHAR)
+```
+
+```sql
+SELECT SPLIT('a,b,c', ',');     -- {a,b,c}
+SELECT SPLIT('a,b,c', ',', 2);  -- {a,"b,c"}
+```
+
 ### SPLIT_PART
 
 Splits `string` on `delimiter` and returns field `index` (1-based). Returns `NULL` when `index` exceeds the number of fields; `index` must be positive.
@@ -351,6 +365,59 @@ FROM_UTF8(binary) → VARCHAR
 ```sql
 SELECT TO_HEX(TO_UTF8('é'));   -- 'C3A9'
 SELECT FROM_UTF8(X'c3a9');     -- 'é'
+```
+
+### MD5, SHA1, SHA256, SHA512, XXHASH64, CRC32
+
+Hashes of bytes. They take a `VARBINARY` only: use `TO_UTF8` for a text. `MD5` differs from PostgreSQL's, which takes a text and gives the hexadecimal digits.
+
+```sql
+MD5(binary) → VARBINARY      SHA1(binary) → VARBINARY
+SHA256(binary) → VARBINARY   SHA512(binary) → VARBINARY
+XXHASH64(binary) → VARBINARY
+CRC32(binary) → BIGINT
+```
+
+```sql
+SELECT LOWER(TO_HEX(MD5(TO_UTF8('a'))));  -- '0cc175b9c0f1b6a831c399e269772661'
+```
+
+### HMAC_MD5, HMAC_SHA1, HMAC_SHA256, HMAC_SHA512
+
+The HMAC of bytes under a key, which must not be empty.
+
+```sql
+HMAC_SHA256(binary, key) → VARBINARY
+```
+
+## URL Functions
+
+### URL_EXTRACT_*
+
+The parts of a URL, without their `%` escapes. A part that the URL does not have is an empty string, or `NULL` for the port. All give `NULL` for a text that is not a URL, for example one with a space. As in Trino, a host with an underscore or with letters outside ASCII is read as no host.
+
+```sql
+URL_EXTRACT_PROTOCOL(url) → VARCHAR
+URL_EXTRACT_HOST(url) → VARCHAR
+URL_EXTRACT_PORT(url) → BIGINT
+URL_EXTRACT_PATH(url) → VARCHAR
+URL_EXTRACT_QUERY(url) → VARCHAR
+URL_EXTRACT_FRAGMENT(url) → VARCHAR
+URL_EXTRACT_PARAMETER(url, name) → VARCHAR   -- the first of that name, or NULL
+```
+
+```sql
+SELECT URL_EXTRACT_HOST('https://arneb.io:8443/docs?q=a%20b');            -- 'arneb.io'
+SELECT URL_EXTRACT_PARAMETER('https://arneb.io:8443/docs?q=a%20b', 'q');  -- 'a b'
+```
+
+### URL_ENCODE / URL_DECODE
+
+Escapes a text for use in a query, with `+` for a space, and the reverse.
+
+```sql
+SELECT URL_ENCODE('a b/c');    -- 'a+b%2Fc'
+SELECT URL_DECODE('a+b%2Fc');  -- 'a b/c'
 ```
 
 ## Regular Expression Functions
@@ -552,6 +619,50 @@ All take and return `DOUBLE`, in radians.
 ```sql
 SIN(x)  COS(x)  TAN(x)  ASIN(x)  ACOS(x)  ATAN(x)  ATAN2(y, x)
 SINH(x) COSH(x) TANH(x)  DEGREES(x)  RADIANS(x)
+```
+
+### TO_BASE / FROM_BASE
+
+An integer in the digits of another base, from 2 to 36, and the reverse.
+
+```sql
+TO_BASE(x, radix) → VARCHAR
+FROM_BASE(string, radix) → BIGINT
+```
+
+```sql
+SELECT TO_BASE(255, 16);      -- 'ff'
+SELECT FROM_BASE('ff', 16);   -- 255
+```
+
+### WIDTH_BUCKET
+
+Which of `n` buckets of the same width between two bounds holds `x`, counted from 1. A value before the first is in bucket 0, one past the last in `n + 1`. The form with an array of bounds is not available.
+
+```sql
+WIDTH_BUCKET(x, bound1, bound2, n) → BIGINT
+```
+
+```sql
+SELECT WIDTH_BUCKET(5.35, 0.024, 10.06, 5);  -- 3
+```
+
+### Bitwise functions
+
+On integers in two's complement. A shift keeps the type of `x` and drops the bits that do not fit; `BITWISE_RIGHT_SHIFT` fills with zeros and `BITWISE_RIGHT_SHIFT_ARITHMETIC` with the sign.
+
+```sql
+BITWISE_AND(x, y)  BITWISE_OR(x, y)  BITWISE_XOR(x, y)  BITWISE_NOT(x) → BIGINT
+BITWISE_LEFT_SHIFT(x, shift)                  → type of x
+BITWISE_RIGHT_SHIFT(x, shift)                 → type of x
+BITWISE_RIGHT_SHIFT_ARITHMETIC(x, shift)      → type of x
+BIT_COUNT(x, bits) → BIGINT   -- set bits of x as a number of 2 to 64 bits
+```
+
+```sql
+SELECT BITWISE_AND(19, 25);          -- 17
+SELECT BITWISE_LEFT_SHIFT(1, 2);     -- 4
+SELECT BIT_COUNT(-7, 8);             -- 6
 ```
 
 ## Array and JSON Functions
@@ -866,6 +977,33 @@ SELECT FORMAT_DATETIME(TIMESTAMP '2024-03-01 15:04:05', 'yyyy-MM-dd''T''HH:mm:ss
 SELECT FORMAT_DATETIME(TIMESTAMP '2024-03-01 15:04:05', 'EEE, d MMM yyyy');          -- 'Fri, 1 Mar 2024'
 ```
 
+### TO_ISO8601
+
+A date or timestamp in ISO 8601 format. A timestamp has all digits of its type, six for most; one with a time zone is written in UTC, with `Z`.
+
+```sql
+TO_ISO8601(date_or_timestamp) → VARCHAR
+```
+
+```sql
+SELECT TO_ISO8601(DATE '2024-03-01');                -- '2024-03-01'
+SELECT TO_ISO8601(TIMESTAMP '2024-03-01 15:04:05');  -- '2024-03-01T15:04:05.000000'
+```
+
+### FROM_ISO8601_DATE
+
+Reads a calendar date, a week date or an ordinal date. What is left out is 1.
+
+```sql
+FROM_ISO8601_DATE(string) → DATE
+```
+
+```sql
+SELECT FROM_ISO8601_DATE('2020-05-11');  -- 2020-05-11
+SELECT FROM_ISO8601_DATE('2020-W10');    -- 2020-03-02
+SELECT FROM_ISO8601_DATE('2020-123');    -- 2020-05-02
+```
+
 ## PostgreSQL Catalog Functions
 
 PostgreSQL clients call these while reading `pg_catalog` over pgwire (see
@@ -909,10 +1047,10 @@ such as `atttypid::regtype`, gives the type's name, as `FORMAT_TYPE` does.
 
 - **Time zones**: there is no session time zone. `NOW()`/`CURRENT_TIMESTAMP` and `FROM_UNIXTIME` return a zone-less `TIMESTAMP` holding UTC time, where Trino returns `TIMESTAMP WITH TIME ZONE` in the session zone. `NOW()` is read once per batch rather than once per query.
 - **Regular expressions** use the Rust `regex` engine: no look-around or back-references, and matching is always linear-time.
-- **`TYPEOF`** gives the type Arneb uses, which for a literal can differ from Trino: `1` is `bigint` (Trino: `integer`), `'abc'` is `varchar` without its length, and a timestamp literal is `timestamp(6)`.
+- **`TYPEOF`** gives the type Arneb uses, which for a literal can differ from Trino: `1` is `bigint` (Trino: `integer`), `'abc'` is `varchar` without its length, and a timestamp literal is `timestamp(6)`. Functions whose result depends on the type follow it: `BITWISE_LEFT_SHIFT(1, 40)` is 1099511627776 (Trino: 0), and `TO_ISO8601` of a timestamp literal has six digits after the seconds.
 - **Decimal results**: `SIGN`, `TRUNCATE` and the transcendental functions return `DOUBLE` for `DECIMAL` input (Trino returns `DECIMAL` for `SIGN`/`TRUNCATE`). `RANDOM(n)` always returns `BIGINT`.
 - **Time fields of a DATE** (`HOUR(date)`, ...) return 0 instead of failing analysis.
 - **`TRY`** turns every evaluation error into `NULL`; Trino only catches a fixed set of error codes (in practice the same ones scalar evaluation raises).
 - **`GREATEST`/`LEAST` with `NaN`** use IEEE total order (`NaN` is the largest value).
 - **`FORMAT_DATETIME`** fraction widths other than 3, 6 or 9 `S` letters round up to the next of those widths.
-- Not yet available: `LEFT`/`RIGHT` (not Trino functions either), the replacement argument of `FROM_UTF8`, `MD5`, `SHA256` and other `VARBINARY` functions, `SPLIT` / `REGEXP_EXTRACT_ALL` and other array functions beyond those above, `AT TIME ZONE`, an `INTERVAL` type (intervals work only in date and timestamp arithmetic, see [Expressions](/sql/expressions#dates-timestamps-and-intervals)), other JSON functions (`JSON_ARRAY_LENGTH`, `JSON_VALUE`, ...) and URL functions.
+- Not yet available: `LEFT`/`RIGHT` (not Trino functions either), the replacement argument of `FROM_UTF8`, `MURMUR3` and `SPOOKY_HASH_V2_*`, `FROM_ISO8601_TIMESTAMP`, `REGEXP_EXTRACT_ALL` and other array functions beyond those above, `AT TIME ZONE`, an `INTERVAL` type (intervals work only in date and timestamp arithmetic, see [Expressions](/sql/expressions#dates-timestamps-and-intervals)), other JSON functions (`JSON_ARRAY_LENGTH`, `JSON_VALUE`, ...).

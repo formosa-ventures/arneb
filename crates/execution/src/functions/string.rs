@@ -6,10 +6,10 @@ use arneb_common::error::ExecutionError;
 use arneb_common::types::DataType;
 use arneb_planner::analyzer::text_or_binary;
 use arrow::array::{
-    Array, ArrayRef, Int32Array, Int64Array, Int64Builder, StringArray, StringBuilder,
+    Array, ArrayRef, Int32Array, Int64Array, Int64Builder, ListBuilder, StringArray, StringBuilder,
 };
 
-use super::args::{check_arity, int64, invalid, utf8};
+use super::args::{check_arity, int64, invalid, out_of_domain, utf8};
 use super::registry::ScalarFunction;
 use super::varbinary::{self, is_binary};
 
@@ -27,6 +27,7 @@ pub(crate) fn all_string_functions() -> Vec<Arc<dyn ScalarFunction>> {
         Arc::new(ReplaceFunction),
         Arc::new(PositionFunction),
         // Trino batch 1 (trino-functions-batch1)
+        Arc::new(SplitFunction),
         Arc::new(SplitPartFunction),
         Arc::new(StartsWithFunction),
         Arc::new(StrposFunction),
@@ -423,6 +424,51 @@ impl ScalarFunction for PositionFunction {
 /// 1-based character index of the byte offset `byte_pos` in `s`.
 fn char_pos(s: &str, byte_pos: usize) -> i64 {
     s[..byte_pos].chars().count() as i64 + 1
+}
+
+// -- SPLIT --
+
+/// `split(string, delimiter [, limit]) -> array(varchar)`. With a limit the
+/// last of at most `limit` elements holds the rest of the string.
+#[derive(Debug)]
+struct SplitFunction;
+
+impl ScalarFunction for SplitFunction {
+    fn name(&self) -> &str {
+        "SPLIT"
+    }
+    fn return_type(&self, _arg_types: &[DataType]) -> Result<DataType, ExecutionError> {
+        Ok(DataType::List(Box::new(DataType::Utf8)))
+    }
+    fn evaluate(&self, args: &[ArrayRef]) -> Result<ArrayRef, ExecutionError> {
+        check_arity("SPLIT", args, 2, 3)?;
+        let s = utf8(&args[0], "SPLIT")?;
+        let delimiter = utf8(&args[1], "SPLIT")?;
+        let limit = args.get(2).map(|arg| int64(arg, "SPLIT")).transpose()?;
+        let mut out = ListBuilder::new(StringBuilder::new());
+        for row in 0..s.len() {
+            if s.is_null(row)
+                || delimiter.is_null(row)
+                || limit.as_ref().is_some_and(|l| l.is_null(row))
+            {
+                out.append_null();
+                continue;
+            }
+            let limit = limit.as_ref().map_or(i64::MAX, |l| l.value(row));
+            if limit <= 0 {
+                return Err(out_of_domain("SPLIT", "the limit must be positive"));
+            }
+            if delimiter.value(row).is_empty() {
+                return Err(out_of_domain("SPLIT", "the delimiter must not be empty"));
+            }
+            let limit = usize::try_from(limit).unwrap_or(usize::MAX);
+            for part in s.value(row).splitn(limit, delimiter.value(row)) {
+                out.values().append_value(part);
+            }
+            out.append(true);
+        }
+        Ok(Arc::new(out.finish()))
+    }
 }
 
 // -- SPLIT_PART --

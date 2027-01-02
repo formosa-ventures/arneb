@@ -96,6 +96,25 @@ pub fn default_registry() -> FunctionRegistry {
         reg.register(f);
     }
 
+    for f in super::iso8601::iso8601_functions() {
+        reg.register(f);
+    }
+
+    // Integers as bits and in other bases.
+    for f in super::bitwise::all_bitwise_functions() {
+        reg.register(f);
+    }
+
+    // Hashes of bytes.
+    for f in super::hash::all_hash_functions() {
+        reg.register(f);
+    }
+
+    // Parts of a URL.
+    for f in super::url::all_url_functions() {
+        reg.register(f);
+    }
+
     // Conditional functions (GREATEST / LEAST). IF is desugared to CASE
     // in the parser and TRY is handled by the expression evaluator.
     for f in super::conditional::all_conditional_functions() {
@@ -358,6 +377,45 @@ mod tests {
             ("from_base64", vec![s.clone()]),
             ("to_utf8", vec![s.clone()]),
             ("from_utf8", vec![b.clone()]),
+            ("md5", vec![b.clone()]),
+            ("sha1", vec![b.clone()]),
+            ("sha256", vec![b.clone()]),
+            ("sha512", vec![b.clone()]),
+            ("xxhash64", vec![b.clone()]),
+            ("crc32", vec![b.clone()]),
+            ("hmac_md5", vec![b.clone(), b.clone()]),
+            ("hmac_sha1", vec![b.clone(), b.clone()]),
+            ("hmac_sha256", vec![b.clone(), b.clone()]),
+            ("hmac_sha512", vec![b.clone(), b.clone()]),
+            ("bitwise_and", vec![i32t.clone(), i.clone()]),
+            ("bitwise_or", vec![i.clone(), i.clone()]),
+            ("bitwise_xor", vec![i.clone(), i.clone()]),
+            ("bitwise_not", vec![i32t.clone()]),
+            ("bitwise_left_shift", vec![DataType::Int8, i.clone()]),
+            ("bitwise_right_shift", vec![i32t.clone(), i.clone()]),
+            ("bitwise_right_shift_arithmetic", vec![i.clone(), i.clone()]),
+            ("bitwise_left_shift", vec![DataType::Null, i.clone()]),
+            ("bit_count", vec![i.clone(), i.clone()]),
+            ("to_base", vec![i.clone(), i.clone()]),
+            ("from_base", vec![s.clone(), i.clone()]),
+            (
+                "width_bucket",
+                vec![f.clone(), f.clone(), f.clone(), i.clone()],
+            ),
+            ("split", vec![s.clone(), s.clone()]),
+            ("split", vec![s.clone(), s.clone(), i.clone()]),
+            ("url_extract_protocol", vec![s.clone()]),
+            ("url_extract_host", vec![s.clone()]),
+            ("url_extract_port", vec![s.clone()]),
+            ("url_extract_path", vec![s.clone()]),
+            ("url_extract_query", vec![s.clone()]),
+            ("url_extract_fragment", vec![s.clone()]),
+            ("url_extract_parameter", vec![s.clone(), s.clone()]),
+            ("url_encode", vec![s.clone()]),
+            ("url_decode", vec![s.clone()]),
+            ("to_iso8601", vec![d.clone()]),
+            ("to_iso8601", vec![ts.clone()]),
+            ("from_iso8601_date", vec![s.clone()]),
             ("lpad", vec![s.clone(), i.clone(), s.clone()]),
             ("rpad", vec![s.clone(), i.clone(), s.clone()]),
             ("chr", vec![i.clone()]),

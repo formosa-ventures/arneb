@@ -22,7 +22,7 @@ features:
     link: /story/phase-1
     linkText: How it started
   - title: "Phase 2 — Many nodes, faster than Trino"
-    details: Coordinator and workers over Arrow Flight, the full SQL surface and 115 Trino functions. TPC-H 22/22 cell-identical to Trino; 2.3× faster at SF10 at a seventh of the memory, 4.6× faster at SF30.
+    details: Coordinator and workers over Arrow Flight, the full SQL surface and 148 Trino functions. TPC-H 22/22 cell-identical to Trino; 2.3× faster at SF10 at a seventh of the memory, 4.6× faster at SF30.
     link: /story/phase-2
     linkText: How it scaled
   - title: "Phase 3 — Safe to share, federated, everywhere"

@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.3.12](https://github.com/formosa-ventures/arneb/compare/v0.3.11...v0.3.12) (2027-01-02)
+
+
+### Features
+
+* **protocol:** take arrays of bytes as parameters ([#818](https://github.com/formosa-ventures/arneb/issues/818)) ([a842951](https://github.com/formosa-ventures/arneb/commit/a84295176b7d608b69b3623e685b34dc5eeab60d))
+
+
+### Bug Fixes
+
+* **cli:** refuse a file whose name the database keeps for another one ([#817](https://github.com/formosa-ventures/arneb/issues/817)) ([e2267fd](https://github.com/formosa-ventures/arneb/commit/e2267fd22b77ea5b6199d4af7f15223f02849b36)), refs [#371](https://github.com/formosa-ventures/arneb/issues/371)
+* **connectors:** limit the reads that run at the same time ([#801](https://github.com/formosa-ventures/arneb/issues/801)) ([cd484ab](https://github.com/formosa-ventures/arneb/commit/cd484ab3194b0c5bdd54457abfce121166e71a55))
+* **execution:** a panic in a task of a query is an error ([#833](https://github.com/formosa-ventures/arneb/issues/833)) ([6edafd1](https://github.com/formosa-ventures/arneb/commit/6edafd197eac7f3a1c66b1cb12416a7fb5cc4fba))
+* **pgwire:** refuse a NUL byte in a text parameter ([#825](https://github.com/formosa-ventures/arneb/issues/825)) ([f4b8db9](https://github.com/formosa-ventures/arneb/commit/f4b8db9336a53f9963fda42120b823a286f204d5))
+* **sql-parser:** read 1_000, 0x1F, 0o17 and 0b11 as numbers ([#824](https://github.com/formosa-ventures/arneb/issues/824)) ([8ae2bc6](https://github.com/formosa-ventures/arneb/commit/8ae2bc673088d946325b30c7334bb4b30cce1cf9))
+* **sql:** read session functions in FROM ([#826](https://github.com/formosa-ventures/arneb/issues/826)) ([b865ace](https://github.com/formosa-ventures/arneb/commit/b865ace216f421f7515fd83e07b783d3dc101009))
+
+
+### Performance Improvements
+
+* **connectors:** cut large files into more scan partitions than small ones ([#804](https://github.com/formosa-ventures/arneb/issues/804)) ([3ac84df](https://github.com/formosa-ventures/arneb/commit/3ac84dfb64da7baf4d049d1facf838aba6ab612c))
+* **execution:** dynamic filters for DECIMAL join keys ([#811](https://github.com/formosa-ventures/arneb/issues/811)) ([95eda46](https://github.com/formosa-ventures/arneb/commit/95eda4693baf7ddc749b2bce7e3d76a994b2ca45))
+* **rpc:** reuse connections between nodes ([#812](https://github.com/formosa-ventures/arneb/issues/812)) ([df2ada4](https://github.com/formosa-ventures/arneb/commit/df2ada4a0746a37a01aea3b27729e5355bd1a840))
+
 ## [0.3.11](https://github.com/formosa-ventures/arneb/compare/v0.3.10...v0.3.11) (2027-01-01)
 
 

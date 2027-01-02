@@ -10,8 +10,11 @@
 
 mod copy;
 pub mod file;
+pub mod file_stream;
 pub mod files;
 pub mod memory;
+#[cfg(feature = "orc")]
+pub mod orc_scan;
 pub mod parquet_pushdown;
 pub mod parquet_scan;
 mod read_limit;

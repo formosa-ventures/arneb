@@ -235,9 +235,8 @@ impl SnapshotFiles {
     /// its manifest.
     ///
     /// Fails with [`ConnectorError::UnsupportedOperation`] when a manifest
-    /// read for it has files Arneb cannot read (data and delete files that
-    /// are not Parquet): leaving them out would silently return wrong
-    /// results.
+    /// read for it has files in a format Arneb cannot read: leaving them out
+    /// would silently return wrong results.
     pub(crate) async fn file(
         &self,
         number: usize,
@@ -337,13 +336,6 @@ impl SnapshotFiles {
                     return Err(ConnectorError::ReadError(format!(
                         "Iceberg table {}: manifest '{}' mixes data and delete files",
                         self.table, manifest.manifest_path
-                    )));
-                }
-                if is_data && file.file_format != "PARQUET" {
-                    return Err(ConnectorError::UnsupportedOperation(format!(
-                        "Iceberg table {}: data file format {} is not supported (only \
-                         PARQUET): '{}'",
-                        self.table, file.file_format, file.file_path
                     )));
                 }
                 if sequence_number.is_none() && (has_deletes || !is_data) {

@@ -7,11 +7,13 @@ license.workspace = true
 [dependencies]
 arneb-common = { path = "../common" }
 arneb-catalog = { path = "../catalog" }
-arneb-connectors = { path = "../connectors" }
+arneb-connectors = { path = "../connectors", features = ["orc"] }
 arneb-execution = { path = "../execution" }
 arneb-planner = { path = "../planner" }
 arneb-sql-parser = { path = "../sql-parser" }
 arrow.workspace = true
+arrow-avro.workspace = true
+orc-rust.workspace = true
 parquet.workspace = true
 object_store.workspace = true
 async-trait.workspace = true
@@ -34,6 +36,7 @@ flate2 = "1"
 roaring = "0.11"
 
 [dev-dependencies]
+prost = "0.13"
 arrow-json.workspace = true
 axum = { workspace = true }
 tokio = { workspace = true, features = ["rt", "macros", "net"] }

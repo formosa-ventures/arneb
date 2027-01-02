@@ -73,6 +73,17 @@ pub enum DataFileContent {
     EqualityDeletes,
 }
 
+/// A format of data and delete files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFormat {
+    /// Apache Parquet.
+    Parquet,
+    /// Apache ORC.
+    Orc,
+    /// Apache Avro.
+    Avro,
+}
+
 /// Manifest entry status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EntryStatus {
@@ -200,6 +211,18 @@ pub struct DataFile {
     pub content_offset: Option<i64>,
     /// Length of the deletion vector.
     pub content_size_in_bytes: Option<i64>,
+}
+
+impl DataFile {
+    /// The file's format, if it is one that rows are written in.
+    pub fn format(&self) -> Option<FileFormat> {
+        match self.file_format.as_str() {
+            "PARQUET" => Some(FileFormat::Parquet),
+            "ORC" => Some(FileFormat::Orc),
+            "AVRO" => Some(FileFormat::Avro),
+            _ => None,
+        }
+    }
 }
 
 /// One manifest entry.

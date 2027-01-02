@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 arneb-common = { path = "../common" }
 arneb-catalog = { path = "../catalog" }
-arneb-connectors = { path = "../connectors" }
+arneb-connectors = { path = "../connectors", features = ["orc"] }
 arneb-delta = { path = "../delta" }
 arneb-execution = { path = "../execution" }
 arneb-hudi = { path = "../hudi" }

@@ -27,7 +27,11 @@ arrow-csv = { version = "60", default-features = false }
 arrow-json = { version = "60", default-features = false }
 parquet = { version = "60", default-features = false, features = ["arrow", "snap", "object_store", "zstd", "lz4", "brotli", "flate2", "flate2-zlib-rs"] }
 
-# ORC reader for Hive tables. TEMPORARY git pin: orc-rust 0.9 is on arrow 59;
+# Avro files of Iceberg tables. The codecs are those Avro's own writers have;
+# bzip2 and xz are left out, as Iceberg does not write them.
+arrow-avro = { version = "60", default-features = false, features = ["deflate", "snappy", "zstd"] }
+
+# ORC reader for Hive and Iceberg tables. TEMPORARY git pin: orc-rust 0.9 is on arrow 59;
 # the arrow 60 bump is upstream PR datafusion-contrib/orc-rust#91. Switch to the
 # crates.io release once it is published (and drop the deny.toml allow-git entry);
 # tracked in #116. The pinned commit (fork branch arrow-60-zstd-0.14) also bumps

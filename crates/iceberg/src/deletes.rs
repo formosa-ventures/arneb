@@ -33,16 +33,18 @@ use futures::{StreamExt, TryStreamExt};
 
 use arneb_common::error::{ArnebError, ConnectorError, ExecutionError};
 use arneb_common::memory_pool::{MemoryConsumer, MemoryPool, MemoryReservation};
+use arneb_common::stream::SendableRecordBatchStream;
+use arneb_connectors::file_stream::FileBatchStream;
 use arneb_connectors::parquet_scan::{self, ParquetBatchStream};
 use arneb_connectors::scan_adapter::{adapt_batch, ColumnSource};
 use arneb_connectors::storage::StorageRegistry;
 
-use crate::datasource::{resolve, FileColumnMap};
 use crate::deletion_vector::DeletionVector;
 use crate::manifest::{
-    DataFile, DataFileContent, PartitionValue, DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID,
+    DataFile, DataFileContent, FileFormat, PartitionValue, DELETE_FILE_PATH_ID, DELETE_FILE_POS_ID,
 };
 use crate::metadata::{MappedField, TableMetadata};
+use crate::open_file::{DeletedRows, OpenFile};
 use crate::prune::FileContents;
 
 /// Delete files read at the same time for one data file.
@@ -62,6 +64,7 @@ pub(crate) struct LiveFile {
 #[derive(Debug)]
 pub(crate) struct ScanFile {
     pub uri: String,
+    pub format: FileFormat,
     /// What its rows can hold.
     pub contents: FileContents,
     sequence_number: i64,
@@ -94,6 +97,7 @@ pub(crate) struct Deletes {
 #[derive(Debug)]
 struct PositionDeletes {
     uri: String,
+    format: FileFormat,
     loaded: Mutex<Option<Arc<Positions>>>,
 }
 
@@ -109,9 +113,15 @@ struct Positions {
 struct EqualityDeletes {
     /// Field ID and target type of the columns compared.
     columns: Vec<(i32, Field)>,
-    /// Sequence number and URI of the files.
-    files: Vec<(i64, String)>,
+    files: Vec<EqualityFile>,
     loaded: Mutex<Option<Arc<EqualityKeys>>>,
+}
+
+#[derive(Debug)]
+struct EqualityFile {
+    sequence_number: i64,
+    uri: String,
+    format: FileFormat,
 }
 
 /// The rows of a group of equality delete files.
@@ -158,19 +168,12 @@ impl ScanPlan {
                 of_file.push((sequence_number, Arc::new(vector)));
                 continue;
             }
-            if file.file_format != "PARQUET" {
-                return Err(ConnectorError::UnsupportedOperation(format!(
-                    "Iceberg table {table} has delete files in {} format, which are not \
-                     supported (only Parquet delete files and deletion vectors are), e.g. '{}'. \
-                     Compact the table (e.g. Trino `ALTER TABLE ... EXECUTE optimize`) to make \
-                     it readable",
-                    file.file_format, file.file_path
-                )));
-            }
+            let format = format_of(table, &file)?;
             if file.content != DataFileContent::EqualityDeletes {
                 position.add(plan.position.len(), spec_id, sequence_number, &file);
                 plan.position.push(PositionDeletes {
                     uri: file.file_path,
+                    format,
                     loaded: Mutex::new(None),
                 });
                 continue;
@@ -200,15 +203,18 @@ impl ScanPlan {
                     group
                 }
             };
-            plan.equality[group]
-                .files
-                .push((sequence_number, file.file_path));
+            plan.equality[group].files.push(EqualityFile {
+                sequence_number,
+                uri: file.file_path,
+                format,
+            });
         }
 
         // The oldest data file each equality group concerns.
         let mut oldest = vec![i64::MAX; plan.equality.len()];
         let mut files = Vec::with_capacity(data.len());
         for d in data {
+            let format = format_of(table, &d.file)?;
             let partition = (d.spec_id, d.file.partition);
             let of_file = vectors.get(&d.file.file_path).into_iter().flatten();
             let mut of_file: Vec<_> = of_file.filter(|(n, _)| *n >= d.sequence_number).collect();
@@ -232,7 +238,7 @@ impl ScanPlan {
             let mut equality = Vec::new();
             for scope in [None, Some(partition.clone())] {
                 for &group in by_scope.get(&scope).into_iter().flatten() {
-                    let newer = |(n, _): &(i64, String)| *n > d.sequence_number;
+                    let newer = |f: &EqualityFile| f.sequence_number > d.sequence_number;
                     if plan.equality[group].files.iter().any(newer) {
                         oldest[group] = oldest[group].min(d.sequence_number);
                         equality.push(group);
@@ -240,6 +246,7 @@ impl ScanPlan {
                 }
             }
             files.push(ScanFile {
+                format,
                 uri: d.file.file_path,
                 contents: FileContents::new(partition, d.file.column_stats),
                 sequence_number: d.sequence_number,
@@ -250,13 +257,27 @@ impl ScanPlan {
         }
         // A delete file no data file is older than has nothing to delete.
         for (group, oldest) in plan.equality.iter_mut().zip(oldest) {
-            group.files.retain(|(n, _)| *n > oldest);
+            group.files.retain(|f| f.sequence_number > oldest);
         }
         Ok(Self {
             files,
             deletes: plan,
         })
     }
+}
+
+fn format_of(table: &str, file: &DataFile) -> Result<FileFormat, ConnectorError> {
+    file.format().ok_or_else(|| {
+        let content = match file.content {
+            DataFileContent::Data => "data",
+            _ => "delete",
+        };
+        ConnectorError::UnsupportedOperation(format!(
+            "Iceberg table {table}: the format {} of the {content} file '{}' is not supported \
+             (only PARQUET, ORC and AVRO are)",
+            file.file_format, file.file_path
+        ))
+    })
 }
 
 fn equality_columns(
@@ -382,13 +403,13 @@ impl DeleteReader<'_> {
     async fn open(
         &self,
         uri: &str,
+        format: FileFormat,
         wanted: &[(i32, Field)],
         name_mapping: &[MappedField],
-    ) -> Result<ParquetBatchStream, ExecutionError> {
-        let (store, path) = resolve(self.storage, uri)
-            .map_err(|e| ExecutionError::InvalidOperation(e.to_string()))?;
-        let builder = parquet_scan::open_parquet_builder(&store, &path).await?;
-        let columns = FileColumnMap::build(builder.parquet_schema(), name_mapping)?;
+    ) -> Result<SendableRecordBatchStream, ExecutionError> {
+        let types = wanted.iter().map(|(_, field)| field.data_type());
+        let file = OpenFile::open(self.storage, uri, format, types).await?;
+        let columns = file.columns(name_mapping)?;
         let roots = wanted
             .iter()
             .map(|(id, field)| {
@@ -400,19 +421,45 @@ impl DeleteReader<'_> {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let buffer = parquet_scan::row_group_buffer_bytes(builder.metadata(), Some(&roots));
-        let stream =
-            parquet_scan::build_split_stream(builder, &uri, &[], &[], Some(&roots), None, 0, 1)?;
         let schema: SchemaRef = Arc::new(Schema::new(
             wanted.iter().map(|(_, f)| f.clone()).collect::<Vec<_>>(),
         ));
-        let sources: Vec<ColumnSource> = (0..wanted.len()).map(ColumnSource::File).collect();
+        // A file's batches have its columns in the file's order.
+        let mut in_order = roots.clone();
+        in_order.sort_unstable();
+        in_order.dedup();
+        let sources: Vec<ColumnSource> = roots
+            .iter()
+            .map(|root| ColumnSource::File(in_order.binary_search(root).unwrap_or_default()))
+            .collect();
         let (out, name) = (schema.clone(), uri.to_string());
-        Ok(ParquetBatchStream::new(schema, stream, uri.to_string())
-            .with_adapter(Box::new(move |batch| {
-                adapt_batch(&out, &sources, &name, batch)
-            }))
-            .with_memory_pool(self.pool, buffer))
+        let adapt = move |batch| adapt_batch(&out, &sources, &name, batch);
+        Ok(match file {
+            OpenFile::Parquet(builder) => {
+                let buffer =
+                    parquet_scan::row_group_buffer_bytes(builder.metadata(), Some(&in_order));
+                let stream = parquet_scan::build_split_stream(
+                    builder,
+                    &uri,
+                    &[],
+                    &[],
+                    Some(&in_order),
+                    None,
+                    0,
+                    1,
+                )?;
+                Box::pin(
+                    ParquetBatchStream::new(schema, stream, uri.to_string())
+                        .with_adapter(Box::new(adapt))
+                        .with_memory_pool(self.pool, buffer),
+                )
+            }
+            OpenFile::Other(file) => {
+                let (batches, buffer) = file.read_split(&in_order, None, (0, 1), None);
+                let batches = batches.map(move |batch| batch.and_then(&adapt));
+                Box::pin(FileBatchStream::new(schema, batches).with_memory_pool(self.pool, buffer))
+            }
+        })
     }
 }
 
@@ -448,7 +495,7 @@ impl PositionDeletes {
             names: vec![f.name().clone()],
             fields: vec![],
         });
-        let mut stream = reader.open(&self.uri, &wanted, &names).await?;
+        let mut stream = reader.open(&self.uri, self.format, &wanted, &names).await?;
         while let Some(batch) = stream.next().await {
             let batch = batch.map_err(read_error)?;
             let paths = batch.column(0).as_any().downcast_ref::<StringArray>();
@@ -532,10 +579,12 @@ impl EqualityDeletes {
         let mut key_bytes = 0;
         let converter = row_converter(self.columns.iter().map(|(_, f)| f))?;
         let mut opening = Vec::with_capacity(self.files.len());
-        for (number, uri) in &self.files {
+        for file in &self.files {
             opening.push(async move {
-                let stream = reader.open(uri, &self.columns, reader.name_mapping).await?;
-                Ok::<_, ExecutionError>((*number, stream))
+                let stream = reader
+                    .open(&file.uri, file.format, &self.columns, reader.name_mapping)
+                    .await?;
+                Ok::<_, ExecutionError>((file.sequence_number, stream))
             });
         }
         let mut files = futures::stream::iter(opening).buffer_unordered(DELETE_FETCH_CONCURRENCY);
@@ -574,9 +623,10 @@ impl Deletes {
         &self,
         reader: DeleteReader<'_>,
         file: &ScanFile,
-    ) -> Result<(Vec<u64>, MemoryReservation), ExecutionError> {
+    ) -> Result<DeletedRows, ExecutionError> {
         if let Some(vector) = &file.vector {
-            return vector.positions(reader).await;
+            let (positions, memory) = vector.positions(reader).await?;
+            return Ok(DeletedRows { positions, memory });
         }
         let mut loading = Vec::with_capacity(file.position.len());
         for &i in &file.position {
@@ -595,7 +645,10 @@ impl Deletes {
             all.extend_from_slice(positions);
         }
         sort_positions(&mut all);
-        Ok((all, memory))
+        Ok(DeletedRows {
+            positions: all,
+            memory,
+        })
     }
 
     /// The equality deletes to check rows of `file` against.
@@ -637,7 +690,8 @@ pub(crate) struct EqualityFilter {
     /// Where each of them is in the batches given to [`drop_deleted`]. One
     /// the data file does not have is its default value.
     pub sources: Vec<ColumnSource>,
-    schema: SchemaRef,
+    /// Of the columns compared.
+    pub schema: SchemaRef,
     converter: RowConverter,
     keys: Arc<EqualityKeys>,
     /// Of the data file: only newer deletes count.

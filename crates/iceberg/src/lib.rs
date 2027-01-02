@@ -4,18 +4,16 @@
 //! `metadata_location=...`); the Hive catalog redirects them here, the
 //! way Trino's Hive connector redirects to its Iceberg connector. Scans
 //! are planned from the pinned snapshot's manifest list and manifests,
-//! and the live Parquet data files are read through the shared Parquet
-//! scan with field-ID-based column resolution.
+//! and the live data files (Parquet, ORC or Avro) are read with
+//! field-ID-based column resolution.
 //!
 //! An Iceberg REST catalog is served as a catalog of its own
 //! ([`IcebergRestCatalog`]); its tables go through the same reader.
 //!
-//! Out of scope (fails clearly rather than returning wrong results):
-//! data and delete files that are not Parquet.
-//!
 //! Tables of a REST catalog can be appended to
 //! ([`IcebergWriteProvider`](write_provider::IcebergWriteProvider)).
 
+mod avro;
 pub mod catalog;
 pub mod commit;
 pub mod data_writer;
@@ -29,6 +27,7 @@ pub mod manifest_writer;
 pub mod metadata;
 pub mod metadata_file;
 pub mod metadata_tables;
+pub(crate) mod open_file;
 pub(crate) mod partition;
 pub(crate) mod planning;
 pub(crate) mod prune;
@@ -52,6 +51,8 @@ mod rest_tests;
 mod scan_tests;
 #[cfg(test)]
 mod scan_tests_deletes;
+#[cfg(test)]
+mod scan_tests_formats;
 #[cfg(test)]
 mod scan_tests_pruning;
 #[cfg(test)]

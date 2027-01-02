@@ -36,6 +36,9 @@ use parquet::errors::ParquetError;
 #[allow(deprecated)]
 pub(crate) type ParquetObjectReader = parquet::arrow::async_reader::ParquetObjectReader;
 
+/// An open Parquet file, before what to read of it is set.
+pub type ParquetBuilder = ParquetRecordBatchStreamBuilder<ParquetObjectReader>;
+
 use arneb_common::error::{ArnebError, ExecutionError};
 use arneb_common::memory_pool::MemoryPool;
 use arneb_common::stream::RecordBatchStream;
@@ -229,7 +232,7 @@ impl FileSplits {
 pub async fn open_parquet_builder(
     store: &Arc<dyn ObjectStore>,
     file_path: &ObjectPath,
-) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, ExecutionError> {
+) -> Result<ParquetBuilder, ExecutionError> {
     open_named_parquet_builder(store, file_path, file_path.as_ref()).await
 }
 
@@ -238,7 +241,7 @@ pub async fn open_named_parquet_builder(
     store: &Arc<dyn ObjectStore>,
     file_path: &ObjectPath,
     name: &str,
-) -> Result<ParquetRecordBatchStreamBuilder<ParquetObjectReader>, ExecutionError> {
+) -> Result<ParquetBuilder, ExecutionError> {
     let meta = store.head(file_path).await.map_err(|e| {
         ExecutionError::InvalidOperation(format!("failed to stat Parquet file '{name}': {e}"))
     })?;

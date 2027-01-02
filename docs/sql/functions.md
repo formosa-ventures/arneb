@@ -624,6 +624,7 @@ SELECT CAST(json_extract(payload, '$.items[0].price') AS DOUBLE) FROM events;
 
 - `JSON_EXTRACT_SCALAR` returns a string without its quotes, and a number or
   boolean as text. It gives `NULL` for an object, an array or JSON `null`.
+- `JSON '{"a": 1}'` is `JSON_PARSE('{"a": 1}')`.
 - `JSON_PARSE` fails on text that is not JSON; wrap it in [`TRY`](#try) to get
   `NULL`. `JSON_FORMAT` is its counterpart, without spaces.
 - A path is `$` followed by `.name`, `["name"]` or `[index]` steps, counted
@@ -690,7 +691,7 @@ DATE values are days since 1970-01-01. TIMESTAMP values returned by these functi
 
 ### CURRENT_DATE / NOW
 
-`CURRENT_DATE` returns today's date; `NOW()` (aliases `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`) returns the current timestamp.
+`CURRENT_DATE` returns today's date; `NOW()` (aliases `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`) returns the current timestamp. `CURRENT_TIMESTAMP(p)` and `LOCALTIMESTAMP(p)` cut it to whole seconds (`p` = 0) or milliseconds (3); from 6 on they return all its digits, which are microseconds. Other precisions are refused.
 
 ```sql
 CURRENT_DATE → DATE

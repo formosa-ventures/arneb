@@ -98,6 +98,7 @@ mod timeout;
 mod trino;
 mod trino_auth;
 mod trino_functions;
+mod trino_syntax;
 mod trino_tls;
 mod union_branch_pruning;
 mod variance_aggregates;

@@ -1292,6 +1292,19 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                 }
                 return Ok(ast::Expr::Literal { value, span });
             }
+            if matches!(ts.data_type, sp::DataType::JSON) {
+                let text = ast::Expr::Literal {
+                    value: ScalarValue::Utf8(text),
+                    span,
+                };
+                return Ok(ast::Expr::Function {
+                    name: "JSON_PARSE".to_string(),
+                    args: vec![ast::FunctionArg::Unnamed(text)],
+                    distinct: false,
+                    order_by: vec![],
+                    span,
+                });
+            }
             let length = varchar_length(&ts.data_type);
             let mut dt = match ts.data_type {
                 // As long as its text, unlike `CAST(x AS CHAR)`.
@@ -1781,6 +1794,21 @@ fn interval_parts(iv: &sp::Interval) -> Result<(i64, ast::IntervalUnit), ParseEr
     use sp::DateTimeField;
 
     let unsupported = |what: String| ParseError::UnsupportedFeature(format!("interval {what}"));
+    // The standard's place for the sign: `INTERVAL -'1' DAY`.
+    if let sp::Expr::UnaryOp {
+        op: sp::UnaryOperator::Minus,
+        expr,
+    } = iv.value.as_ref()
+    {
+        let (count, unit) = interval_parts(&sp::Interval {
+            value: expr.clone(),
+            ..iv.clone()
+        })?;
+        return match count.checked_neg() {
+            Some(count) => Ok((count, unit)),
+            None => Err(unsupported(format!("out of range: {iv}"))),
+        };
+    }
     let text = match iv.value.as_ref() {
         sp::Expr::Value(v) => match &v.value {
             sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s) => s.clone(),
@@ -1789,8 +1817,9 @@ fn interval_parts(iv: &sp::Interval) -> Result<(i64, ast::IntervalUnit), ParseEr
         },
         other => return Err(unsupported(format!("value expression: {other}"))),
     };
-    if iv.last_field.is_some() {
-        return Err(unsupported(format!("with a range qualifier: '{text}'")));
+    if let Some(last) = &iv.last_field {
+        return range_interval(&text, iv.leading_field.as_ref(), last)
+            .ok_or_else(|| unsupported(format!("with a range qualifier: {iv}")));
     }
     let (count, unit) = match &iv.leading_field {
         Some(field) => {
@@ -1823,6 +1852,72 @@ fn interval_parts(iv: &sp::Interval) -> Result<(i64, ast::IntervalUnit), ParseEr
         .parse::<i64>()
         .map_err(|_| unsupported(format!("value not an integer: '{text}'")))?;
     Ok((value, unit))
+}
+
+/// The value of `INTERVAL 'text' FIRST TO LAST` in the smallest unit that it
+/// has: `'1-2' YEAR TO MONTH` is 14 months, `'1 02:03:04' DAY TO SECOND` a
+/// number of seconds, and `'1 00:00:00'` one day. Parts from the end can be
+/// left out, as in Trino.
+fn range_interval(
+    text: &str,
+    first: Option<&sp::DateTimeField>,
+    last: &sp::DateTimeField,
+) -> Option<(i64, ast::IntervalUnit)> {
+    use ast::IntervalUnit as Unit;
+    use sp::DateTimeField as Field;
+    let text = text.trim();
+    let (sign, text) = match text.strip_prefix('-') {
+        Some(text) => (-1, text),
+        None => (1, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let number = |text: &str| {
+        let digits = !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit());
+        digits.then(|| text.parse::<i64>().ok()).flatten()
+    };
+    if let (Some(Field::Year), Field::Month) = (first, last) {
+        let (years, months) = text.split_once('-').unwrap_or((text, "0"));
+        let months = number(years)?
+            .checked_mul(12)?
+            .checked_add(number(months)?)?;
+        return Some((sign * months, Unit::Month));
+    }
+    // Each unit, its seconds and what stands between it and the one before.
+    const UNITS: [(Unit, i64, char); 4] = [
+        (Unit::Day, 86_400, ' '),
+        (Unit::Hour, 3_600, ' '),
+        (Unit::Minute, 60, ':'),
+        (Unit::Second, 1, ':'),
+    ];
+    let place = |field: &Field| match field {
+        Field::Day => Some(0),
+        Field::Hour => Some(1),
+        Field::Minute => Some(2),
+        Field::Second => Some(3),
+        _ => None,
+    };
+    let (first, last) = (place(first?)?, place(last)?);
+    if first >= last {
+        return None;
+    }
+    let mut rest = Some(text);
+    let mut seconds = 0i64;
+    for (i, (_, size, _)) in UNITS.iter().enumerate().take(last + 1).skip(first) {
+        let Some(text) = rest else { break };
+        let next = UNITS.get(i + 1).filter(|_| i < last);
+        let (part, after) = match next.and_then(|(.., separator)| text.split_once(*separator)) {
+            Some((part, after)) => (part, Some(after)),
+            None => (text, None),
+        };
+        seconds = number(part)?.checked_mul(*size)?.checked_add(seconds)?;
+        rest = after;
+    }
+    let days = seconds % 86_400 == 0;
+    let (count, unit) = if days {
+        (seconds / 86_400, Unit::Day)
+    } else {
+        (seconds, Unit::Second)
+    };
+    Some((sign * count, unit))
 }
 
 /// Convert an interval literal into [`ast::Expr::Interval`]. The
@@ -2097,6 +2192,16 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         });
     }
 
+    if matches!(name_upper.as_str(), "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP") {
+        if let sp::FunctionArguments::List(list) = &func.args {
+            if let [sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(digits))] =
+                list.args.as_slice()
+            {
+                return timestamp_with_digits(name, digits, span);
+            }
+        }
+    }
+
     let (mut args, is_distinct, agg_order_by) = match func.args {
         sp::FunctionArguments::None => (vec![], false, vec![]),
         sp::FunctionArguments::Subquery(_) => {
@@ -2227,6 +2332,39 @@ fn convert_function(mut func: sp::Function, span: Span) -> Result<ast::Expr, Par
         order_by: agg_order_by,
         span,
     })
+}
+
+/// `current_timestamp(digits)`: the time with this many digits after the
+/// second.
+fn timestamp_with_digits(
+    name: String,
+    digits: &sp::Expr,
+    span: Span,
+) -> Result<ast::Expr, ParseError> {
+    let call = |name: &str, args: Vec<ast::Expr>| ast::Expr::Function {
+        name: name.to_string(),
+        args: args.into_iter().map(ast::FunctionArg::Unnamed).collect(),
+        distinct: false,
+        order_by: vec![],
+        span,
+    };
+    let now = call(&name, vec![]);
+    let digits = digits.to_string();
+    let unit = match digits.parse::<u8>() {
+        Ok(0) => "second",
+        Ok(3) => "millisecond",
+        Ok(6..=12) => return Ok(now),
+        _ => {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "{name}({digits}): the precision must be 0, 3 or from 6 to 12"
+            )))
+        }
+    };
+    let unit = ast::Expr::Literal {
+        value: ScalarValue::Utf8(unit.to_string()),
+        span,
+    };
+    Ok(call("DATE_TRUNC", vec![unit, now]))
 }
 
 /// Whether `FILTER (WHERE ...)` is supported on the function `name_upper`.
@@ -2669,9 +2807,104 @@ fn convert_table_alias_columns(alias: &sp::TableAlias) -> Result<Vec<String>, Pa
         .collect()
 }
 
+/// `t TABLESAMPLE BERNOULLI (p)` as
+/// `(SELECT * FROM t WHERE random() * 100 < p) t`. `SYSTEM` may take any part
+/// of the table that is about as large, so this one.
+#[inline(never)]
+fn convert_table_sample(
+    mut factor: sp::TableFactor,
+    sample: sp::TableSample,
+) -> Result<ast::TableFactor, ParseError> {
+    let percent = sample.quantity.expect("checked").value;
+    let span = percent.span();
+    let value = convert_expr(percent)?;
+    let share = match &value {
+        ast::Expr::Literal { value, .. } => match value {
+            ScalarValue::Int64(v) => Some(*v as f64),
+            ScalarValue::Float64(v) => Some(*v),
+            ScalarValue::Decimal128 { value, scale, .. } => {
+                Some(*value as f64 / 10f64.powi(i32::from(*scale)))
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    let Some(share) = share.filter(|share| (0.0..=100.0).contains(share)) else {
+        return Err(ParseError::InvalidSyntax(format!(
+            "TABLESAMPLE takes a number between 0 and 100, not {value}"
+        )));
+    };
+    let (sp::TableFactor::Table { alias, .. } | sp::TableFactor::Derived { alias, .. }) =
+        &mut factor
+    else {
+        unreachable!("only these have a sample");
+    };
+    let outer = alias.take();
+    let table_name = match &factor {
+        sp::TableFactor::Table { name, .. } => object_name_to_table_reference(name)?.table,
+        _ => "subquery".to_string(),
+    };
+    let column_aliases = outer
+        .as_ref()
+        .map(convert_table_alias_columns)
+        .transpose()?
+        .unwrap_or_default();
+    let random = ast::Expr::Function {
+        name: "RANDOM".to_string(),
+        args: vec![],
+        distinct: false,
+        order_by: vec![],
+        span,
+    };
+    let binary = |left, op, right| ast::Expr::BinaryOp {
+        left: Box::new(left),
+        op,
+        right: Box::new(right),
+        span,
+    };
+    let number = |value| ast::Expr::Literal {
+        value: ScalarValue::Float64(value),
+        span,
+    };
+    let kept = binary(
+        binary(random, ast::BinaryOp::Multiply, number(100.0)),
+        ast::BinaryOp::Lt,
+        number(share),
+    );
+    let body = ast::SelectBody {
+        distinct: false,
+        projection: vec![ast::SelectItem::Wildcard],
+        from: vec![ast::TableWithJoins {
+            relation: convert_table_factor(factor)?,
+            joins: vec![],
+        }],
+        selection: Some(Box::new(kept)),
+        group_by: vec![],
+        having: None,
+    };
+    Ok(ast::TableFactor::Subquery {
+        query: Box::new(ast::Query {
+            ctes: vec![],
+            body: ast::QueryBody::Select(body),
+            order_by: vec![],
+            limit: None,
+            offset: None,
+        }),
+        alias: outer.map_or(table_name, |alias| alias.name.value),
+        column_aliases,
+    })
+}
+
 /// Convert a `sqlparser` [`sp::TableFactor`] into a arneb [`ast::TableFactor`].
-fn convert_table_factor(factor: sp::TableFactor) -> Result<ast::TableFactor, ParseError> {
+fn convert_table_factor(mut factor: sp::TableFactor) -> Result<ast::TableFactor, ParseError> {
     clauses::check_table_factor(&factor)?;
+    if let sp::TableFactor::Table { sample, .. } | sp::TableFactor::Derived { sample, .. } =
+        &mut factor
+    {
+        if let Some(sp::TableSampleKind::AfterTableAlias(sample)) = sample.take() {
+            return convert_table_sample(factor, *sample);
+        }
+    }
     match factor {
         sp::TableFactor::Table {
             name, alias, args, ..
@@ -3082,7 +3315,9 @@ pub(crate) fn convert_value(value: sp::Value) -> Result<ScalarValue, ParseError>
             }
         }
         sp::Value::SingleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
-        sp::Value::DoubleQuotedString(s) => Ok(ScalarValue::Utf8(s)),
+        sp::Value::DoubleQuotedString(s) | sp::Value::UnicodeStringLiteral(s) => {
+            Ok(ScalarValue::Utf8(s))
+        }
         sp::Value::HexStringLiteral(s) => binary_literal(&s),
         sp::Value::Boolean(b) => Ok(ScalarValue::Boolean(b)),
         sp::Value::Null => Ok(ScalarValue::Null),
@@ -3131,7 +3366,8 @@ fn is_bytea_array(dt: &sp::DataType) -> bool {
         dt,
         sp::DataType::Array(
             sp::ArrayElemTypeDef::SquareBracket(element, None)
-            | sp::ArrayElemTypeDef::Qualified(element, None),
+            | sp::ArrayElemTypeDef::Qualified(element, None)
+            | sp::ArrayElemTypeDef::AngleBracket(element),
         ) if matches!(**element, sp::DataType::Bytea)
     )
 }
@@ -3304,7 +3540,8 @@ fn varchar_length(dt: &sp::DataType) -> Option<u32> {
         })) => u32::try_from(*length).ok(),
         sp::DataType::Array(
             sp::ArrayElemTypeDef::SquareBracket(element, None)
-            | sp::ArrayElemTypeDef::Qualified(element, None),
+            | sp::ArrayElemTypeDef::Qualified(element, None)
+            | sp::ArrayElemTypeDef::AngleBracket(element),
         ) => varchar_length(element),
         _ => None,
     }
@@ -3354,8 +3591,11 @@ pub(crate) fn convert_data_type(dt: sp::DataType) -> Result<DataType, ParseError
                 }),
             }
         }
-        sp::DataType::Array(sp::ArrayElemTypeDef::SquareBracket(element, None))
-        | sp::DataType::Array(sp::ArrayElemTypeDef::Qualified(element, None)) => {
+        sp::DataType::Array(
+            sp::ArrayElemTypeDef::SquareBracket(element, None)
+            | sp::ArrayElemTypeDef::Qualified(element, None)
+            | sp::ArrayElemTypeDef::AngleBracket(element),
+        ) => {
             let element = convert_data_type(*element)?;
             if matches!(element, DataType::List(_)) {
                 return Err(ParseError::UnsupportedFeature(

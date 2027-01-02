@@ -486,6 +486,7 @@ work as they do against PostgreSQL.
 | Form | Example | Reference |
 |------|---------|-----------|
 | `ARRAY[...]` literal | `SELECT ARRAY[1, 2.5]` → `{1,2.5}` | [Expressions](/sql/expressions#array-constructor-and-any-all) |
+| Array cast | `SELECT CAST(a AS ARRAY(VARCHAR))`, `SELECT a::varchar[]` | [Expressions](/sql/expressions#array-constructor-and-any-all) |
 | Array text cast | `SELECT '{1,NULL,3}'::int[]` | [Expressions](/sql/expressions#array-constructor-and-any-all) |
 | `= ANY` / `<> ALL` | `WHERE x = ANY (ARRAY[1, 2])`, `WHERE id = ANY ($1)` | [Expressions](/sql/expressions#array-constructor-and-any-all) |
 | `ARRAY_AGG` | `array_agg(name ORDER BY name DESC)` | [Functions](/sql/functions#array-and-json-functions) |

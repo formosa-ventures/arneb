@@ -107,10 +107,17 @@ SELECT DATE '2000-01-01' - o_orderdate FROM orders;   -- days
 ```
 
 - An interval is not a value of its own: it can only be added to or
-  subtracted from a `DATE` or `TIMESTAMP`. `SELECT INTERVAL '1 day'` and
-  `INTERVAL '1 day' * 2` are refused.
-- A string with several parts (`INTERVAL '1 day 2 hours'`) and
-  `INTERVAL '...' DAY TO SECOND` are refused.
+  subtracted from a `DATE` or `TIMESTAMP`. `SELECT INTERVAL '1 day'` is
+  refused.
+- It can be multiplied by one integer, which may be a column:
+  `o_orderdate + 3 * INTERVAL '1' DAY`, `ts - n * INTERVAL '1' HOUR`. A NULL
+  factor gives NULL. Other factors, such as `1.5`, are refused.
+- The standard's ranges work: `INTERVAL '1-2' YEAR TO MONTH`,
+  `INTERVAL '1 02:03:04' DAY TO SECOND`, `INTERVAL '90:10' MINUTE TO SECOND`.
+  A minus stands before or inside the quotes. A `DATE` and a range that is not
+  a number of whole days give a `TIMESTAMP`, where Trino fails.
+- Fractions of a second and PostgreSQL strings with several parts
+  (`INTERVAL '1 day 2 hours'`) are refused.
 - A `DATE` compared with a `TIMESTAMP` (`=`, `<`, `BETWEEN`, `IN`, ...)
   compares as a `TIMESTAMP` at midnight, and a `DATE` widens to `TIMESTAMP`
   where the two meet in `CASE`, `COALESCE` or a `UNION`.

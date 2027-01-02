@@ -117,10 +117,12 @@ Arneb supports the following query features:
 - **Window Functions**: ROW_NUMBER, RANK, DENSE_RANK, PERCENT_RANK, CUME_DIST, NTILE, LAG, LEAD, FIRST_VALUE, LAST_VALUE, NTH_VALUE (with `IGNORE NULLS`), and aggregate window functions with PARTITION BY and ORDER BY, plus `ROWS` frames (`6 PRECEDING`, `CURRENT ROW`, `UNBOUNDED FOLLOWING`, ...) and the `WINDOW` clause — see [Window Functions](/sql/advanced#window-functions)
 - **Time travel**: `FROM orders FOR VERSION AS OF 123` and `FROM orders FOR TIMESTAMP AS OF TIMESTAMP '2026-12-01 09:00:00'` read an earlier state of an Iceberg table — see [Time Travel](/connectors/iceberg#time-travel)
 - **Reading files**: `read_parquet('data/*.parquet')`, `read_csv('x.csv', delim => ';')` and `FROM 'data/x.parquet'` query Parquet and CSV files on local disk or an object store without registering a table — see [Reading Files](/sql/files)
+- **Sampling**: `FROM orders TABLESAMPLE BERNOULLI (10)` keeps each row with a chance of 10%, other rows on each run. `SYSTEM` does the same here, where Trino keeps or skips whole splits, so it reads the whole table too. There is no seed (`REPEATABLE`) and no number of rows
+- **Whole tables**: `TABLE orders` is `SELECT * FROM orders`, also as a subquery
 - **Ordering and Limiting**: ORDER BY (including on aliases and aggregates), LIMIT, OFFSET (any constant integer expression, such as `LIMIT $1::INTEGER` from a driver; not a column), and `FETCH FIRST n ROWS ONLY`, which is `LIMIT n`
 
 A clause of another SQL dialect that Arneb does not run is an error
-(`0A000`), never ignored: `QUALIFY`, `TABLESAMPLE`, `SELECT TOP`,
+(`0A000`), never ignored: `QUALIFY`, `SELECT TOP`,
 `SELECT * EXCEPT` / `EXCLUDE` / `REPLACE`, `LIMIT ... BY`, `LIMIT 5, 10`,
 `FETCH FIRST ... WITH TIES`, `FOR UPDATE`, `SELECT INTO` and others. Hints (`/*+ ... */`) are ignored.
 

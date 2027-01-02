@@ -73,21 +73,8 @@ pub struct QueryPlanner<'a> {
     /// Literal arguments removed during planning leave no parameter node
     /// for the analyzer. Record their input types for Describe.
     literal_params: std::sync::Mutex<std::collections::HashMap<usize, DataType>>,
-    /// Statistics of the file scans planned so far. Files are not tables of
-    /// a registered catalog, so [`Self::collect_catalog_statistics`] cannot
-    /// look them up by reference; the provider the resolver returned is
-    /// asked when the scan is planned.
-    file_stats: Arc<
-        std::sync::Mutex<
-            std::collections::HashMap<
-                arneb_common::types::TableReference,
-                arneb_catalog::TableStatistics,
-            >,
-        >,
-    >,
-    /// Statistics of the past versions of tables planned so far. See
-    /// [`versions`].
-    version_stats: Arc<std::sync::Mutex<versions::VersionStats>>,
+    /// View expansion shares the statement's scan statistics, including past versions.
+    scan_stats: Arc<std::sync::Mutex<versions::VersionStats>>,
     /// See [`Self::with_constant_evaluator`].
     evaluate_constant: Option<ConstantEvaluator>,
     /// The views being planned. See [`views`].
@@ -551,8 +538,7 @@ impl<'a> QueryPlanner<'a> {
             copied_nodes: Arc::new(AtomicUsize::new(0)),
             views: views::Views::default(),
             literal_params: std::sync::Mutex::new(std::collections::HashMap::new()),
-            file_stats: Default::default(),
-            version_stats: Default::default(),
+            scan_stats: Default::default(),
             evaluate_constant: None,
             planning_parallelism: crate::cost::DEFAULT_PLANNING_PARALLELISM,
             dialect: crate::SqlDialect::default(),
@@ -651,6 +637,8 @@ impl<'a> QueryPlanner<'a> {
         stmt: &ast::Statement,
     ) -> Result<(LogicalPlan, AnalyzerContext), PlanError> {
         self.copied_nodes.store(0, Ordering::Relaxed);
+        *self.scan_stats.lock().unwrap() = versions::VersionStats::default();
+
         let plan = self.plan_statement_inner(stmt).await?;
         let mut ctx = AnalyzerContext::new();
         ctx.dialect = self.dialect;
@@ -663,64 +651,27 @@ impl<'a> QueryPlanner<'a> {
             ctx.param_types.insert(index, ty.clone());
         }
 
-        // Populate per-query statistics for cost-based passes. Walks
-        // every `TableScan` in the plan, asks each `TableProvider` for
-        // its statistics, and seeds `AnalyzerContext::catalog_stats`.
-        // Missing stats fall back to defaults inside the cost model;
-        // resolve failures are logged but do not block planning.
-        ctx.catalog_stats = std::sync::Arc::new(self.collect_catalog_statistics(&plan).await);
+        // A second lookup can read a different snapshot and repeat remote I/O.
+        let stats = std::mem::take(&mut *self.scan_stats.lock().unwrap())
+            .into_catalog_stats()
+            .with_parallelism(self.planning_parallelism)
+            .with_distributed_execution(self.distributed)
+            .with_dynamic_filters(self.dynamic_filters);
+
+        ctx.catalog_stats = Arc::new(stats);
+
         let plan = Analyzer::default_pipeline().run(plan, &mut ctx)?;
         Ok((plan, ctx))
     }
 
-    /// Walks `plan` collecting every `TableScan`'s qualified reference,
-    /// resolves the underlying `TableProvider` through `CatalogManager`,
-    /// calls `statistics()`, and assembles a [`crate::CatalogStats`]
-    /// snapshot for the analyzer. Errors during catalog resolution are
-    /// logged at `tracing::warn` and the table is skipped — planning
-    /// degrades gracefully to row-count defaults.
-    async fn collect_catalog_statistics(&self, plan: &LogicalPlan) -> crate::CatalogStats {
-        let mut refs: Vec<arneb_common::types::TableReference> = Vec::new();
-        collect_table_scan_refs(plan, &mut refs);
-        let mut stats = crate::CatalogStats::new()
-            .with_parallelism(self.planning_parallelism)
-            .with_distributed_execution(self.distributed)
-            .with_dynamic_filters(self.dynamic_filters);
-        let file_stats = self
-            .file_stats
-            .lock()
-            .map(|files| files.clone())
-            .unwrap_or_default();
-        let version_stats = self
-            .version_stats
-            .lock()
-            .map(|versions| versions.clone())
-            .unwrap_or_default();
-        for (reference, t_stats) in version_stats.iter() {
-            stats.insert(reference.clone(), t_stats.clone());
+    fn record_scan_stats(
+        &self,
+        table: &arneb_common::types::TableReference,
+        provider: &dyn arneb_catalog::TableProvider,
+    ) {
+        if let Some(stats) = provider.statistics() {
+            self.scan_stats.lock().unwrap().add(table, stats);
         }
-        for reference in refs {
-            if let Some(t_stats) = file_stats.get(&reference) {
-                stats.insert(reference, t_stats.clone());
-                continue;
-            }
-            match self.catalog.resolve_table(&reference).await {
-                Ok(provider) => {
-                    if let Some(t_stats) = provider.statistics() {
-                        let t_stats = version_stats.larger(&reference, t_stats);
-                        stats.insert(reference, t_stats);
-                    }
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        "collect_catalog_statistics: resolve_table({}) failed: {}",
-                        reference,
-                        e
-                    );
-                }
-            }
-        }
-        stats
     }
 
     /// `SELECT * FROM table WHERE CASE WHEN predicate THEN FALSE ELSE TRUE
@@ -2882,8 +2833,11 @@ impl<'a> QueryPlanner<'a> {
                 // per-session view (Trino `X-Trino-Catalog`/`-Schema`) the
                 // reference is fully qualified so connector lookup and
                 // workers resolve the table the session meant.
+                let table = self.catalog.qualify_table_reference(name);
+                self.record_scan_stats(&table, table_provider.as_ref());
+
                 let plan = LogicalPlan::TableScan {
-                    table: self.catalog.qualify_table_reference(name),
+                    table,
                     schema,
                     alias: alias.clone(),
                     properties,
@@ -2930,11 +2884,7 @@ impl<'a> QueryPlanner<'a> {
                             CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
                             other => PlanError::Files(other.to_string()),
                         })?;
-                if let (Some(t_stats), Ok(mut file_stats)) =
-                    (provider.statistics(), self.file_stats.lock())
-                {
-                    file_stats.insert(table.clone(), t_stats);
-                }
+                self.record_scan_stats(&table, provider.as_ref());
                 let qualifier = alias.clone().unwrap_or_else(|| scan.default_qualifier());
                 let plan = LogicalPlan::TableScan {
                     table,
@@ -5212,65 +5162,6 @@ fn walk_columns(expr: &ast::Expr, cb: &mut impl FnMut(&ast::ColumnRef)) {
             }
         }
         _ => {}
-    }
-}
-
-/// Walks `plan` and pushes every `TableScan`'s qualified reference into
-/// `sink`, but for scans of a past version ([`versions::VersionStats`] has
-/// their statistics). Deduplicated by reference so each table only contributes one
-/// `TableStatistics` fetch per query.
-fn collect_table_scan_refs(
-    plan: &LogicalPlan,
-    sink: &mut Vec<arneb_common::types::TableReference>,
-) {
-    use LogicalPlan as L;
-    match plan {
-        L::TableScan {
-            table, properties, ..
-        } => {
-            let past = properties.contains_key(arneb_catalog::TABLE_VERSION_PROPERTY);
-            if !past && !sink.iter().any(|r| r == table) {
-                sink.push(table.clone());
-            }
-        }
-        L::Projection { input, .. }
-        | L::Filter { input, .. }
-        | L::Sort { input, .. }
-        | L::Limit { input, .. }
-        | L::Explain { input, .. }
-        | L::Aggregate { input, .. }
-        | L::RollupAggregate { input, .. }
-        | L::PartialAggregate { input, .. }
-        | L::FinalAggregate { input, .. }
-        | L::Distinct { input }
-        | L::Window { input, .. }
-        | L::ProjectSet { input, .. }
-        | L::AssignUniqueId { input, .. } => collect_table_scan_refs(input, sink),
-        L::Join { left, right, .. }
-        | L::SemiJoin { left, right, .. }
-        | L::AntiJoin { left, right, .. }
-        | L::Intersect { left, right }
-        | L::Except { left, right } => {
-            collect_table_scan_refs(left, sink);
-            collect_table_scan_refs(right, sink);
-        }
-        L::UnionAll { inputs } => {
-            for input in inputs {
-                collect_table_scan_refs(input, sink);
-            }
-        }
-        L::ScalarSubquery { subplan } => collect_table_scan_refs(subplan, sink),
-        L::CreateTableAsSelect { source, .. } | L::InsertInto { source, .. } => {
-            collect_table_scan_refs(source, sink);
-        }
-        L::CreateView { plan, .. } => collect_table_scan_refs(plan, sink),
-        L::ExchangeNode { .. }
-        | L::CreateTable { .. }
-        | L::DropTable { .. }
-        | L::DeleteFrom { .. }
-        | L::DropView { .. }
-        | L::EmptyRelation { .. }
-        | L::OneRow => {}
     }
 }
 

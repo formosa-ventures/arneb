@@ -433,19 +433,23 @@ dependencies = [
  "arrow",
  "arrow-json",
  "async-trait",
+ "base64 0.23.1",
  "bytes",
  "futures",
  "hive-metastore",
+ "http",
  "object_store",
  "orc-rust",
  "parquet",
  "pilota",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "volo-thrift",
+ "zstd",
 ]
 
 [[package]]

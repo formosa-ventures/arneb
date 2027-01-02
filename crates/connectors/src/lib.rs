@@ -23,5 +23,5 @@ mod write;
 pub use storage::{
     CloudStorageConfig, S3StorageConfig, StorageRegistry, StorageScheme, StorageUri,
 };
-pub use traits::{ConnectorFactory, ConnectorRegistry, DDLProvider};
+pub use traits::{ConnectorFactory, ConnectorRegistry, DDLProvider, ScanRegistrations};
 pub use write::{CommitOutcome, TableWriteProvider, TableWriter, WriteHandle, WrittenFile};

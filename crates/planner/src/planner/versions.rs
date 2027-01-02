@@ -1,7 +1,6 @@
 //! `FROM t FOR VERSION AS OF ...` and `FROM t FOR TIMESTAMP AS OF ...`: the
 //! scan of a past version of a table.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use arneb_catalog::{TableProvider, TableStatistics, TableVersion, TABLE_VERSION_PROPERTY};
@@ -17,29 +16,38 @@ use crate::{LogicalPlan, PlanExpr};
 /// Computes an expression that reads no column.
 pub type ConstantEvaluator = fn(&PlanExpr) -> Result<ScalarValue, ExecutionError>;
 
-/// Statistics of the past versions a statement reads, by table. The cost
+/// Statistics of all versions a statement reads, by table. The cost
 /// model knows a table by its name only, so of several versions the largest
 /// counts: they are estimates, and too small a build side costs more than too
 /// large a one.
 #[derive(Debug, Default, Clone)]
-pub(super) struct VersionStats(HashMap<TableReference, TableStatistics>);
+pub(super) struct VersionStats(crate::CatalogStats);
 
 impl VersionStats {
-    pub(super) fn iter(&self) -> impl Iterator<Item = (&TableReference, &TableStatistics)> {
-        self.0.iter()
+    pub(super) fn into_catalog_stats(self) -> crate::CatalogStats {
+        self.0
     }
 
-    /// Of `stats` and those of the versions of `table`, the ones with more
-    /// rows.
-    pub(super) fn larger(&self, table: &TableReference, stats: TableStatistics) -> TableStatistics {
-        match self.0.get(table) {
-            Some(known) if known.row_count > stats.row_count => known.clone(),
-            _ => stats,
+    /// Prefer more rows, then more bytes. If both estimates tie, only
+    /// statistics shared by all tied snapshots can describe the table.
+    pub(super) fn add(&mut self, table: &TableReference, mut stats: TableStatistics) {
+        if let Some(known) = self.0.get(table) {
+            let previous = (known.row_count, known.size_bytes);
+            let candidate = (stats.row_count, stats.size_bytes);
+
+            match previous.cmp(&candidate) {
+                std::cmp::Ordering::Greater => return,
+                std::cmp::Ordering::Equal => {
+                    stats.columns.retain(
+                        |name: &String, column: &mut arneb_catalog::ColumnStatistics| {
+                            known.columns.get(name) == Some(column)
+                        },
+                    );
+                }
+                std::cmp::Ordering::Less => {}
+            }
         }
-    }
 
-    fn add(&mut self, table: &TableReference, stats: TableStatistics) {
-        let stats = self.larger(table, stats);
         self.0.insert(table.clone(), stats);
     }
 }
@@ -91,10 +99,9 @@ impl QueryPlanner<'_> {
                     .ok_or_else(|| {
                         not_kept(&name.to_string(), "this kind of table, as Arneb reads it,")
                     })?;
-                if let (Some(stats), Ok(mut known)) = (past.statistics(), self.version_stats.lock())
-                {
-                    known.add(&table, stats);
-                }
+
+                self.record_scan_stats(&table, past.as_ref());
+
                 let mut properties = past.properties();
                 properties.insert(TABLE_VERSION_PROPERTY.to_string(), version.to_string());
                 (past, properties)
@@ -246,5 +253,82 @@ fn micros(value: &ScalarValue) -> Option<i64> {
             TimeUnit::Nanosecond => value.div_euclid(1_000),
         }),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tied_snapshots_are_independent_of_scan_order() {
+        let table = TableReference::table("sales");
+        let column = |ndv: u64| arneb_catalog::ColumnStatistics {
+            ndv: Some(ndv),
+            ..Default::default()
+        };
+        let snapshot = |rows: Option<u64>, bytes: Option<u64>, ndv: u64| TableStatistics {
+            row_count: rows,
+            size_bytes: bytes,
+            columns: [("id".into(), column(ndv)), ("day".into(), column(7))].into(),
+        };
+
+        for rows in [None, Some(100)] {
+            for bytes in [None, Some(800)] {
+                let a = snapshot(rows, bytes, 11);
+                let b = snapshot(rows, bytes, 22);
+                for order in [[&a, &b], [&b, &a]] {
+                    let mut versions = VersionStats::default();
+                    for stats in order {
+                        versions.add(&table, stats.clone());
+                    }
+
+                    let result = versions.into_catalog_stats();
+                    let chosen = result.get(&table).unwrap();
+                    assert_eq!(chosen.row_count, rows);
+                    assert_eq!(chosen.size_bytes, bytes);
+                    assert_eq!(chosen.columns, [("day".into(), column(7))].into());
+                }
+            }
+
+            let smaller = snapshot(rows, Some(800), 22);
+            let larger = snapshot(rows, Some(1600), 11);
+            for order in [[&smaller, &larger], [&larger, &smaller]] {
+                let mut versions = VersionStats::default();
+                for stats in order {
+                    versions.add(&table, stats.clone());
+                }
+
+                assert_eq!(versions.into_catalog_stats().get(&table), Some(&larger));
+            }
+        }
+    }
+
+    #[test]
+    fn largest_snapshot_wins_regardless_of_scan_order() {
+        let table = TableReference::table("sales");
+
+        for counts in [
+            [Some(100), Some(500), Some(200)],
+            [Some(500), Some(200), Some(100)],
+            [None, Some(500), None],
+        ] {
+            let mut versions = VersionStats::default();
+            for row_count in counts {
+                versions.add(
+                    &table,
+                    TableStatistics {
+                        row_count,
+                        size_bytes: row_count.map(|rows: u64| rows * 8),
+                        ..Default::default()
+                    },
+                );
+            }
+
+            let stats = versions.into_catalog_stats();
+            let chosen = stats.get(&table).unwrap();
+            assert_eq!(chosen.row_count, Some(500));
+            assert_eq!(chosen.size_bytes, Some(4000));
+        }
     }
 }

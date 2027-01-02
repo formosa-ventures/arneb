@@ -174,6 +174,31 @@ jobs:
           path: target/release/arneb
           retention-days: 1
 
+  glue-smoke:
+    name: Glue Data Catalog (Moto and RustFS)
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: arneb-release
+          path: target/release
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - run: pip install 'moto[server]==5.2.7' pyarrow==25.0.1 'pyiceberg[glue]==0.12.0' 'psycopg[binary]' numpy
+      - run: docker compose up -d --wait s3
+      - name: List and read Glue tables
+        env:
+          ARNEB_BIN: target/release/arneb
+        run: |
+          chmod +x "$ARNEB_BIN"
+          moto_server -H 127.0.0.1 -p 5000 &
+          trap 'kill $!' EXIT
+          curl -fsS --retry 10 --retry-connrefused http://127.0.0.1:5000/
+          python scripts/glue-smoke.py
+
   cluster-smoke:
     # Scenario 1 acceptance (G6): a local coordinator + 2 workers on TPC-H
     # SF1; 22 queries vs DuckDB, a 20-concurrent soak, and the Python and

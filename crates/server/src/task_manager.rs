@@ -332,6 +332,7 @@ impl TaskManager {
         write: Option<&RemoteWrite>,
     ) -> Result<Option<Arc<dyn arneb_connectors::ConnectorFactory>>, String> {
         let mut sources = TaskSources {
+            registrations: arneb_connectors::ScanRegistrations::default(),
             catalog_manager: &self.catalog_manager,
             connector_registry: &self.connector_registry,
             puller: self.catalog_puller.as_ref(),
@@ -1563,6 +1564,7 @@ async fn fill_shared_partition(
 
 /// What a task's scans resolve connectors through.
 struct TaskSources<'a> {
+    registrations: arneb_connectors::ScanRegistrations<'a>,
     catalog_manager: &'a CatalogManager,
     connector_registry: &'a ConnectorRegistry,
     puller: Option<&'a (crate::catalogs::CatalogPuller, String)>,
@@ -1577,7 +1579,7 @@ struct TaskSources<'a> {
     planned: Option<arneb_common::CatalogVersion>,
 }
 
-impl TaskSources<'_> {
+impl<'a> TaskSources<'a> {
     /// `table` as this worker resolves it. A task that names its planned
     /// set fills a missing catalog or schema from that set's defaults (the
     /// coordinator's at planning). Otherwise, with a puller (a worker), from
@@ -1723,7 +1725,7 @@ impl TaskSources<'_> {
     #[async_recursion::async_recursion]
     async fn register(
         &mut self,
-        plan: &LogicalPlan,
+        plan: &'a LogicalPlan,
         ctx: &mut arneb_execution::ExecutionContext,
     ) -> Result<(), String> {
         match plan {
@@ -1733,7 +1735,10 @@ impl TaskSources<'_> {
                 properties,
                 ..
             } => {
-                let key = arneb_planner::scan_name(table, properties);
+                let Some(key) = self.registrations.record_scan(table, schema, properties) else {
+                    return Ok(());
+                };
+
                 let scan_ref = self.qualify(table).await;
                 let connector_name = scan_ref
                     .catalog

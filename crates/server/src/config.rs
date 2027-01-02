@@ -1958,8 +1958,20 @@ pub struct CatalogConfig {
     /// `"mongodb"`, `"elasticsearch"` or `"opensearch"`.
     #[serde(rename = "type")]
     pub catalog_type: String,
-    /// Hive Metastore URI (e.g., "thrift://hms.internal:9083").
+    /// HMS Thrift address as host:port, without a URI scheme.
     pub metastore_uri: Option<String>,
+    /// Hive metadata provider, `hms` (default) or `glue`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub metastore: Option<String>,
+    /// AWS region for Glue.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+    /// Glue catalog ID (defaults to the caller's account).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalog_id: Option<String>,
+    /// Glue API endpoint override, independent of S3.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     /// Default schema name within this catalog (used when it is the
     /// default catalog). Unset: `default`, `public` for `postgresql`, `dbo`
     /// for `sqlserver`, or `user` for `oracle`; see [`effective_default_schema`](Self::effective_default_schema).
@@ -2097,10 +2109,11 @@ impl CatalogConfig {
     /// them.
     pub fn check_type_settings(&self) -> Result<()> {
         anyhow::ensure!(
-            !self.writes_enabled() || matches!(self.catalog_type.as_str(), "iceberg" | "hive"),
-            "catalog '{}': writes_enabled is not supported for {} catalogs",
-            self.name,
-            self.catalog_type
+            !self.writes_enabled()
+                || self.catalog_type == "iceberg"
+                || (self.catalog_type == "hive" && self.metastore.as_deref().unwrap_or("hms") == "hms"),
+            "catalog '{}': writes_enabled requires an Iceberg REST catalog or a Hive catalog backed by HMS",
+            self.name
         );
         anyhow::ensure!(
             self.snapshot_isolation_enabled.is_none() || self.catalog_type == "sqlserver",
@@ -4757,7 +4770,7 @@ port = 5432
 [[catalogs]]
 name = "datalake"
 type = "hive"
-metastore_uri = "thrift://hms.internal:9083"
+metastore_uri = "hms.internal:9083"
 default_schema = "analytics"
 
 [catalogs.storage]
@@ -4769,10 +4782,7 @@ region = "us-west-2"
         let cat = &config.catalogs[0];
         assert_eq!(cat.name, "datalake");
         assert_eq!(cat.catalog_type, "hive");
-        assert_eq!(
-            cat.metastore_uri.as_deref(),
-            Some("thrift://hms.internal:9083")
-        );
+        assert_eq!(cat.metastore_uri.as_deref(), Some("hms.internal:9083"));
         assert_eq!(cat.effective_default_schema(), "analytics");
         let s3 = cat.storage.as_ref().unwrap().s3.as_ref().unwrap();
         assert_eq!(s3.region.as_deref(), Some("us-west-2"));
@@ -5469,12 +5479,12 @@ port = 5432
 [[catalogs]]
 name = "prod"
 type = "hive"
-metastore_uri = "thrift://hms-prod:9083"
+metastore_uri = "hms-prod:9083"
 
 [[catalogs]]
 name = "staging"
 type = "hive"
-metastore_uri = "thrift://hms-staging:9083"
+metastore_uri = "hms-staging:9083"
 "#;
         let config: AppConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.catalogs.len(), 2);

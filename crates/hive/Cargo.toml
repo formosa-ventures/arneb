@@ -17,7 +17,11 @@ arrow.workspace = true
 parquet.workspace = true
 orc-rust.workspace = true
 bytes.workspace = true
+base64 = "0.23"
+zstd = { version = "0.14", default-features = false }
 object_store.workspace = true
+http = "1"
+reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
 async-trait.workspace = true
 futures.workspace = true
 tokio.workspace = true
@@ -31,6 +35,6 @@ pilota = "0.13"
 [dev-dependencies]
 arneb-engine = { path = "../engine" }
 arrow-json.workspace = true
-tokio = { workspace = true, features = ["rt", "macros"] }
+tokio = { workspace = true, features = ["rt", "macros", "test-util"] }
 tempfile = "3"
 arneb-sql-parser = { path = "../sql-parser" }

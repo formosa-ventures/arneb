@@ -124,7 +124,7 @@ as for any other write. `DELETE` and views are refused.
 
 ### Tables in a Hive Metastore
 
-A `hive` catalog takes `writes_enabled = true`, too, and then `INSERT INTO` its
+A `hive` catalog backed by HMS takes `writes_enabled = true`, too, and then `INSERT INTO` its
 Iceberg tables works as described here. Plain Hive tables stay read-only, and
 `CREATE TABLE` and `DROP TABLE` are refused.
 

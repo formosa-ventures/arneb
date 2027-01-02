@@ -507,11 +507,10 @@ pub(crate) async fn execute_logical_plan(
     ArnebError,
 > {
     // Step 2.5: Optimize logical plan
-    let optimizer = LogicalOptimizer::default_rules();
-    let mut logical_plan = optimizer.optimize(logical_plan)?;
+    let logical_plan = optimize_for_execution(logical_plan, catalog_manager, connector_registry)?;
 
     let exec_ctx = execution_context(
-        &mut logical_plan,
+        &logical_plan,
         analyzer_ctx,
         catalog_manager,
         connector_registry,
@@ -636,7 +635,7 @@ pub(crate) fn statement_memory_pool(
 }
 
 pub(crate) async fn execution_context(
-    logical_plan: &mut LogicalPlan,
+    logical_plan: &LogicalPlan,
     analyzer_ctx: &arneb_planner::AnalyzerContext,
     catalog_manager: &CatalogManager,
     connector_registry: &ConnectorRegistry,
@@ -1901,22 +1900,47 @@ fn prune_scans(plan: &mut LogicalPlan, default_catalog: &str, registry: &Connect
     }
 }
 
+/// Optimize before pruning so connectors can use the resulting predicates.
+/// Validate every scan's final properties before registering any sources.
+pub(crate) fn optimize_for_execution(
+    plan: LogicalPlan,
+    catalog_manager: &CatalogManager,
+    registry: &ConnectorRegistry,
+) -> Result<LogicalPlan, ArnebError> {
+    let mut plan = LogicalOptimizer::default_rules().optimize(plan)?;
+    let default_catalog = catalog_manager.default_catalog();
+    prune_scans(&mut plan, default_catalog, registry);
+
+    for scan in table_scans(&plan) {
+        let catalog = scan.table.catalog.as_deref().unwrap_or(default_catalog);
+
+        if let Some(factory) = registry.get(catalog) {
+            factory.validate_scan(scan.table, scan.properties)?;
+        }
+    }
+
+    Ok(plan)
+}
+
 async fn register_data_sources(
-    plan: &mut LogicalPlan,
+    plan: &LogicalPlan,
     catalog_manager: &CatalogManager,
     registry: &ConnectorRegistry,
     ctx: &mut ExecutionContext,
 ) -> Result<(), ArnebError> {
     let default_catalog = catalog_manager.default_catalog();
-    prune_scans(plan, default_catalog, registry);
+    let mut registrations = arneb_connectors::ScanRegistrations::default();
 
     for scan in table_scans(plan) {
+        let Some(key) = registrations.record_scan(scan.table, scan.schema, scan.properties) else {
+            continue;
+        };
+
         let catalog = scan.table.catalog.as_deref().unwrap_or(default_catalog);
         if let Some(factory) = registry.get(catalog) {
             let source = factory
                 .create_data_source(scan.table, scan.schema, scan.properties)
                 .await?;
-            let key = arneb_planner::scan_name(scan.table, scan.properties);
             ctx.register_data_source(key, source);
         }
     }

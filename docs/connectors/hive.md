@@ -1,6 +1,6 @@
 # Hive Connector
 
-Arneb connects to [Apache Hive Metastore](https://hive.apache.org/) (HMS) to discover and query tables managed by Hive catalogs. The connector supports HMS 4.x via an async Thrift client.
+Arneb discovers Hive, Iceberg and Delta tables through [Apache Hive Metastore](https://hive.apache.org/) (HMS 4.x over Thrift) or the AWS Glue Data Catalog.
 
 ## Configuration
 
@@ -21,8 +21,62 @@ allow_http = true
 |-------|------|----------|-------------|
 | `name` | string | yes | Catalog name used in 3-part table references (`catalog.schema.table`) |
 | `type` | string | yes | Must be `"hive"` |
-| `metastore_uri` | string | yes | `host:port` of the Hive Metastore Thrift service (no scheme) |
+| `metastore` | string | no | `"hms"` (default) or `"glue"` |
+| `metastore_uri` | string | HMS only | `host:port` of the Hive Metastore Thrift service (no scheme) |
+| `region` | string | Glue only | AWS region for Glue requests and signing |
+| `catalog_id` | string | no | Glue catalog ID, defaults to the caller's AWS account |
+| `endpoint` | string | no | Glue API endpoint override, separate from the S3 endpoint |
 | `default_schema` | string | no | Default schema to use when schema is not specified |
+
+### AWS Glue Data Catalog
+
+Arneb has been tested with Moto emulating Glue and RustFS serving the data.
+It has not yet been verified against the AWS Glue service.
+
+```toml
+[[catalogs]]
+name = "lake"
+type = "hive"
+metastore = "glue"
+region = "us-east-1"
+# catalog_id = "123456789012"
+# endpoint = "http://127.0.0.1:5000"  # local Moto only
+
+[catalogs.storage.s3]
+region = "us-east-1"
+```
+
+Set `region` on the catalog for Glue and under `storage.s3` for S3. Omit
+`metastore_uri` when using Glue. A custom Glue endpoint must be an HTTPS
+origin without a path, credentials, query or fragment. HTTP is accepted
+only on `localhost`, `127.0.0.1` and `[::1]`.
+
+Glue and S3 use the same credentials. Static `access_key_id` and
+`secret_access_key` under `[catalogs.storage.s3]` or `[storage.s3]` take
+precedence over `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. For temporary
+environment credentials also set `AWS_SESSION_TOKEN`. With no keys configured
+the S3 credential provider can use the instance role.
+
+Grant `glue:GetDatabases`, `glue:GetDatabase`, `glue:GetTables`,
+`glue:GetTable` and `glue:GetPartitions` on the relevant catalog, databases
+and tables. [Column statistics](https://docs.aws.amazon.com/glue/latest/webapi/API_GetColumnStatisticsForTable.html)
+also use `glue:GetTable`. Grant `s3:ListBucket` and `s3:GetObject` for the
+data and Iceberg metadata locations. Arneb reads files directly and does
+not enforce Lake Formation row or column permissions.
+
+Glue lookups treat denied or missing tables as absent. A denied listing
+returns no names. Arneb logs denied requests at WARN with the operation,
+HTTP status and AWS error code when supplied. Service errors include the
+AWS code so operators can distinguish expired credentials from throttling.
+Each Glue read gets up to four attempts across transient connection
+failures, timeouts, throttling and HTTP 5xx responses. Retries wait 100,
+200 and 400 ms. Optional column statistics skip retries for ordinary 5xx
+responses and have a one-second budget across all batches. An unavailable
+statistics service does not prevent a scan.
+
+An unreadable table reports SQLSTATE `58030` over pgwire. A missing or
+hidden table reports `42P01`. A Hive table in Glue needs a storage location.
+For an Iceberg table Arneb uses the `metadata_location` table parameter.
 
 ## Three-Part Table References
 
@@ -34,7 +88,10 @@ SELECT * FROM datalake.demo.cities;
 --            catalog  schema table
 ```
 
-The schema is the HMS database, matched the way HMS matches it (trimmed
+With Glue, the schema is the Glue database. Arneb lowercases names for
+lookups and uses the names returned by Glue for access checks.
+
+With HMS, the schema is the HMS database, matched the way HMS matches it (trimmed
 and lowercased), so `datalake.DEMO.cities` reads `demo.cities`. Arneb reads
 from the metastore's default catalog: an HMS catalog-qualified database
 name (`"@spark#demo"`) is served only when it names the default catalog's
@@ -46,7 +103,11 @@ refuses reads as missing (see
 
 ## Storage Formats
 
-The file format comes from the table's HMS storage descriptor:
+HMS and Glue partitions use their own input format and SerDe when
+declared. A partition with neither inherits the table's storage format.
+One table can contain both Parquet and ORC partitions.
+The table itself must use a supported format. A table with neither
+an input format nor a SerDe defaults to Parquet.
 
 | Input format / SerDe | Read as |
 |----------------------|---------|
@@ -90,10 +151,14 @@ projection. Hidden files and directories (names starting with `.` or `_`, e.g.
 
 Partition key columns follow the data columns (`SELECT *` order, as in Hive and
 Trino). As in Trino and Hive, a partitioned table reads exactly the partitions
-registered in HMS, each at its own location:
+registered in the metastore, each at its own location:
 
-- The partitions (values and locations) are fetched from HMS when the query is
-  planned and travel with the plan to workers.
+- Planning fetches partition values, locations and formats from the
+  metastore. Arneb processes Glue pages in order and stops on the first
+  invalid partition. It feeds the JSON to Zstandard in chunks of about
+  64 KiB and uses the compressed list only if the encoded size decreases.
+  Upgrade workers before the coordinator so that every worker
+  can decode compressed lists, honor partition formats and map file columns.
 - A partition registered at a custom location, even outside the table directory
   or in another bucket (`ALTER TABLE ... ADD PARTITION ... LOCATION`), is read.
 - Directories under the table location that are not registered partitions (files
@@ -101,6 +166,8 @@ registered in HMS, each at its own location:
   stray files at the table root are ignored.
 - `__HIVE_DEFAULT_PARTITION__` reads as NULL. A partition without a location in
   HMS uses Hive's default `key=value` layout under the table location.
+  Glue partitions must have an explicit storage location. Each registered
+  partition must supply one value per declared key, in declaration order.
 
 Files of a partition that the query's filters rule out are not opened. This
 covers conditions on partition columns alone (comparisons, `IN`, `BETWEEN`,
@@ -113,12 +180,27 @@ values of `p`. With `p = 7 OR id > 0`, any partition may contain a match.
 
 For a single scan of a registered Hive table, a static filter such as
 `WHERE ds = '2026-12-01'` can also skip listing the other partition
-directories. Arneb still fetches all partition entries from HMS. It sends
+directories. Arneb still fetches all partition entries from the metastore. It sends
 only the retained entries to workers. Simple column projections can sit
 between the filter and the scan. Scans sharing a table in a self-join or
 union, scalar subqueries inside expressions and tables discovered from
-directories keep scan-time filtering. Each node that registers the source
-lists the retained locations, so one partition can incur multiple LISTs.
+directories keep scan-time filtering.
+
+Within a query or worker task, a scan reuses the current source for its
+key when the table, schema and scan properties match. Separate tasks
+may list the same locations.
+Each scan lists up to 16 partition directories concurrently per node.
+The order of the resulting files is independent of LIST completion order.
+
+Planning checks the **64 MiB** limit on the uncompressed JSON after
+static partition pruning. A filter can bring a larger list under the limit.
+Filters that run only at scan time cannot reduce the planned list.
+Before dispatch, the complete encoded Flight task must also fit in 64 MiB,
+including all scans and the task envelope.
+
+An unsupported partition format raises an error naming the partition
+only when a scan needs one of its files. For example, if `p=1` uses
+Parquet and `p=2` uses text, `WHERE p = 1` can read the Parquet rows.
 
 With `--profile`, the `HivePartitionPruning` event reports
 `partitions_total`, `partitions_kept` and `partitions_pruned` for each
@@ -131,8 +213,14 @@ have several splits. Partitions removed before listing contribute no splits.
 Hive ACID (transactional) tables are rejected with a clear error rather than
 misread: tables with `transactional=true`, locations containing `base_N` /
 `delta_N_M` / `delete_delta_N_M` directories, and ACID-layout ORC files.
+
 A column of type `uniontype`, or with a `uniontype` inside, is skipped when the
-table is loaded.
+table is loaded. Glue data columns without a type are also skipped. If all
+file columns have positional names such as `_col0` and none matches a table
+column by name, skipped columns still occupy their original positions.
+
+A partition key with a missing or unsupported type makes the table
+unreadable. Arneb never drops a key to scan the table root.
 
 ## Nested Columns
 
@@ -148,9 +236,9 @@ query reads all of a nested column, even if it uses one field.
 
 Iceberg tables registered in the same metastore (`table_type=ICEBERG`) are
 read through the Hive catalog automatically, using their current Iceberg
-snapshot rather than a listing of the table location. With
-`writes_enabled = true` they also take [`INSERT`](/connectors/iceberg#tables-in-a-hive-metastore).
-See [Iceberg](/connectors/iceberg).
+snapshot rather than a listing of the table location. HMS catalogs with
+`writes_enabled = true` also accept [`INSERT`](/connectors/iceberg#tables-in-a-hive-metastore).
+Glue catalogs are read-only. See [Iceberg](/connectors/iceberg).
 
 ## Delta Lake Tables
 

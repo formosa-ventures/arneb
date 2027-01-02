@@ -68,7 +68,7 @@ SELECT count(*) FROM lake.sales.orders;
 | `user`, `password` | no | OAuth2 client ID and secret. A `password` without `user` is a bearer token, sent as it is. With neither, requests carry no credential |
 | `oauth2_server_uri` | no | OAuth2 token endpoint (default `<uri>/v1/oauth/tokens`) |
 | `oauth2_scope` | no | OAuth2 scope (default `catalog`) |
-| `writes_enabled` | no | Allow [`INSERT`, `DELETE`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
+| `writes_enabled` | no | Allow [`INSERT`, `DELETE`, `UPDATE`, `CREATE TABLE` and `DROP TABLE`](#writing) (default `false`) |
 
 `ARNEB_CATALOG_<NAME>_PASSWORD` overrides `password`, as for the
 [PostgreSQL](/connectors/postgresql) connector.
@@ -98,8 +98,8 @@ SELECT count(*) FROM lake.sales.orders;
 ## Writing
 
 In a REST catalog that has `writes_enabled = true`, `INSERT INTO` appends to a
-table, [`DELETE FROM`](#deleting-rows) removes rows, `CREATE TABLE` makes a new
-table, empty or from a query (CTAS), and `DROP TABLE` removes one:
+table, [`DELETE FROM`](#deleting-rows) removes rows, [`UPDATE`](#updating-rows)
+changes them, `CREATE TABLE` makes a new table, empty or from a query (CTAS), and `DROP TABLE` removes one:
 
 ```toml
 [[catalogs]]
@@ -115,18 +115,19 @@ INSERT INTO lake.sales.orders (id, note) VALUES (7, 'by hand');
 CREATE TABLE lake.sales.big_orders AS SELECT * FROM lake.sales.orders WHERE total > 1000;
 CREATE TABLE IF NOT EXISTS lake.sales.notes (id BIGINT NOT NULL, note VARCHAR);
 DELETE FROM lake.sales.orders WHERE id IN (SELECT id FROM postgresql.public.cancelled);
+UPDATE lake.sales.orders SET note = upper(note), total = total * 2 WHERE id = 7;
 DROP TABLE IF EXISTS lake.sales.big_orders;
 ```
 
 The storage credentials need to create, list and delete objects under the
 table's location, and the catalog's credential needs to be allowed to change
 the table. [Access rules](/guide/configuration) and read-only API tokens apply
-as for any other write. `UPDATE`, `MERGE` and views are refused.
+as for any other write. `MERGE` and views are refused.
 
 ### Tables in a Hive Metastore
 
-A `hive` catalog takes `writes_enabled = true`, too, and then `INSERT INTO` and
-`DELETE FROM` its Iceberg tables work as described here. Plain Hive tables stay read-only, and
+A `hive` catalog takes `writes_enabled = true`, too, and then `INSERT INTO`,
+`DELETE FROM` and `UPDATE` of its Iceberg tables work as described here. Plain Hive tables stay read-only, and
 `CREATE TABLE` and `DROP TABLE` are refused.
 
 A Hive Metastore only knows where a table's metadata file is, so writers have to
@@ -236,6 +237,28 @@ file that loses rows. This is so whatever the table's `write.delete.mode` says.
   for each row of the data files, and written early if memory gets short.
 - A condition reads the table, so [access rules](/guide/access-control) have to
   allow `SELECT` as well as `DELETE`.
+
+### Updating rows
+
+`UPDATE t [AS a] SET column = value, ... [WHERE ...]` deletes the rows the
+condition selects as described [above](#deleting-rows), and writes them with
+their new values to new data files, in one snapshot. All that is said there
+applies, and:
+
+- Values and condition see the row as it was, and can have subqueries on other
+  catalogs. A value is converted like one of an `INSERT`: one that does not fit
+  fails the statement, which then changes nothing. So does a `NULL` for a `NOT
+  NULL` column.
+- A row can move to another partition.
+- Arneb has to be able to write all of the table's columns, also those it does
+  not set: a table with a `time` column, for instance, is refused.
+- **Other writers.** The table property is `write.update.isolation-level`. Also
+  with `snapshot`, an `UPDATE` fails with `40001` when another writer has
+  deleted or updated rows of the same data files meanwhile. Otherwise a
+  row that is gone could come back, or exist twice.
+- `UPDATE ... FROM`, `SET (a, b) = ...`, `ORDER BY`, `LIMIT` and `RETURNING` are
+  refused. Use a subquery in place of `FROM`.
+- It needs the `UPDATE` and the `SELECT` privilege.
 
 ### Creating tables
 
@@ -455,7 +478,8 @@ filters on a field do not skip files. See
 | `INSERT` into tables in a Hive Metastore | ✅ Off by default, see [Tables in a Hive Metastore](#tables-in-a-hive-metastore) |
 | `CREATE TABLE` and `DROP TABLE` in a Hive Metastore | ❌ Not supported |
 | `DELETE` | ✅ Off by default, format v2; see [Deleting rows](#deleting-rows) |
-| `UPDATE`, `MERGE` | ❌ Not supported |
+| `UPDATE` | ✅ Off by default, format v2; see [Updating rows](#updating-rows) |
+| `MERGE` | ❌ Not supported |
 | Time travel (`FOR VERSION AS OF` / `FOR TIMESTAMP AS OF`) | ✅ See [Time Travel](#time-travel) |
 | Metadata tables `$snapshots`, `$history`, `$refs` | ✅ See [Metadata Tables](#metadata-tables) |
 | Other metadata tables (`$files`, `$partitions`, ...) | ❌ Planned follow-up |

@@ -259,19 +259,20 @@ pub(crate) fn cap_plan_rows(plan: LogicalPlan, row_cap: usize) -> LogicalPlan {
 }
 
 /// Checks the write privilege a DDL/DML plan needs on its target table
-/// (`INSERT`, `DELETE`, or `OWNERSHIP` for create/drop), recursing through
+/// (`INSERT`, `DELETE`, `UPDATE`, or `OWNERSHIP` for create/drop), recursing through
 /// `EXPLAIN` because analysis is where access is checked. Reads need
 /// nothing here: planning already checked every `SELECT` source.
 pub fn check_write_privileges(
     plan: &LogicalPlan,
     catalogs: &CatalogManager,
 ) -> Result<(), ArnebError> {
-    use TablePrivilege::{Delete, Insert, Ownership};
+    use TablePrivilege::{Delete, Insert, Ownership, Update};
     let (name, privilege, verb) = match plan {
         LogicalPlan::Explain { input, .. } => return check_write_privileges(input, catalogs),
         LogicalPlan::InsertInto { table, planned, .. } => match planned.change {
             RowChange::Insert => (table, Insert, "insert into table"),
             RowChange::Delete => (table, Delete, "delete from table"),
+            RowChange::Update => (table, Update, "update table"),
         },
         LogicalPlan::DeleteFrom { table, .. } => (table, Delete, "delete from table"),
         LogicalPlan::CreateTable { name, .. } | LogicalPlan::CreateTableAsSelect { name, .. } => {

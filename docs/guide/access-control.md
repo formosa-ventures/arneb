@@ -201,7 +201,7 @@ file catalogs are not affected.
 |---|---|---|
 | `catalogs` | `user`, `catalog`, `allow` | `allow` is `all`, `read-only` or `none` (`true` / `false` also work). `none` hides the catalog and blocks every read in it. |
 | `schemas` | `user`, `catalog`, `schema`, `owner` | Owning a schema makes it visible in listings. |
-| `tables` | `user`, `catalog`, `schema`, `table`, `privileges` | Reading a table needs `SELECT`; `INSERT` and `DELETE` need the same-named privilege; `CREATE TABLE`, CTAS, `DROP TABLE`, `CREATE VIEW` and `DROP VIEW` need `OWNERSHIP`. `OWNERSHIP` implies every privilege. Any privilege makes the table visible. |
+| `tables` | `user`, `catalog`, `schema`, `table`, `privileges` | Reading a table needs `SELECT`; `INSERT`, `DELETE` and `UPDATE` need the same-named privilege, and `UPDATE` also `SELECT`; `CREATE TABLE`, CTAS, `DROP TABLE`, `CREATE VIEW` and `DROP VIEW` need `OWNERSHIP`. `OWNERSHIP` implies every privilege. Any privilege makes the table visible. |
 | `queries` | `user`, `queryOwner`, `allow` | `execute` is needed to run any statement. `view` shows another user's queries in `system.runtime.queries`. A rule with `queryOwner` cannot allow `execute`. |
 | `system_information` | `user`, `allow` | `allow` lists `read` and/or `write`. `read` opens the observe layer (cluster, workers, admission, audit views); `write` grants the manage layer. `write` does not imply `read` in the rules file, but a user who manages can always observe. `group` and `role` are refused. |
 
@@ -210,15 +210,13 @@ Writes are checked on the target table after planning, on every protocol
 the write. A `read-only` catalog refuses every write
 (`Access Denied: Cannot create table lake.sales.x (catalog lake is
 read-only)`); a `none` catalog refuses everything. A refused write answers
-`Access Denied: Cannot <action> <catalog>.<schema>.<name> (requires <PRIVILEGE>)`, where `<action>` is `insert into table`, `delete from table`,
+`Access Denied: Cannot <action> <catalog>.<schema>.<name> (requires <PRIVILEGE>)`, where `<action>` is `insert into table`, `delete from table`, `update table`,
 `create table`, `drop table`, `create view` or `drop view`: SQLSTATE `42501` on pgwire, `PERMISSION_DENIED` on Trino and
 `forbidden` in an agent or MCP statement status. The sources of CTAS and
-`INSERT ... SELECT` need `SELECT` as usual. `UPDATE` is accepted in rules
-files but maps to nothing, because the parser has no `UPDATE`;
-`GRANT_SELECT` grants no read.
+`INSERT ... SELECT` need `SELECT` as usual. `GRANT_SELECT` grants no read.
 
-Connectors do not execute DDL or DML yet, so a permitted write still fails
-with the existing not-supported error.
+A permitted write still fails where the connector does not
+[support it](/sql/overview#writing-tables).
 
 These Trino features are **not** supported, and a rules file that uses them
 is refused at startup instead of being enforced partially:

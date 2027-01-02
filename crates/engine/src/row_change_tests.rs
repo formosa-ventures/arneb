@@ -16,7 +16,7 @@ use arneb_connectors::{
 };
 use arneb_execution::memory_pool::{MemoryPool, UnboundedMemoryPool};
 use arneb_execution::{DataSource, InMemoryDataSource};
-use arrow::array::{Array, ArrayRef, Int64Array, RecordBatch};
+use arrow::array::{Array, ArrayRef, AsArray, Int64Array, RecordBatch};
 use arrow::datatypes::Int64Type;
 use async_trait::async_trait;
 
@@ -43,8 +43,8 @@ struct Table {
 
 impl TableProvider for Table {
     fn schema(&self) -> Vec<ColumnInfo> {
-        let columns = [column("n"), column("$row")];
-        columns[..1 + usize::from(self.row_ids)].to_vec()
+        let columns = [column("n"), column("m"), column("$row")];
+        columns[..2 + usize::from(self.row_ids)].to_vec()
     }
 
     fn properties(&self) -> HashMap<String, String> {
@@ -64,11 +64,16 @@ impl TableProvider for Table {
     }
 }
 
+/// A row's position and its new values.
+type Updated = (i64, Option<i64>, Option<i64>);
+
 /// What the connector was asked to do.
 #[derive(Debug, Default)]
 struct Lake {
     begun: Mutex<Vec<HashMap<String, String>>>,
     deleted: Mutex<Vec<i64>>,
+    /// The ID of each row that was replaced, and its `n` and `m` now.
+    updated: Mutex<Vec<Updated>>,
 }
 
 #[derive(Debug, Clone)]
@@ -87,7 +92,7 @@ impl ConnectorFactory for Connector {
         properties: &HashMap<String, String>,
     ) -> Result<Arc<dyn DataSource>, ConnectorError> {
         let row_ids = properties.contains_key(ROW_IDS_PROPERTY);
-        assert_eq!(schema.len(), 1 + usize::from(row_ids));
+        assert_eq!(schema.len(), 2 + usize::from(row_ids));
         let rows = if properties["from"] == "t" {
             &T[..]
         } else {
@@ -95,7 +100,8 @@ impl ConnectorFactory for Connector {
         };
         let n: ArrayRef = Arc::new(Int64Array::from(rows.to_vec()));
         let ids: ArrayRef = Arc::new(Int64Array::from_iter_values(100..100 + rows.len() as i64));
-        let columns = [n, ids].into_iter().take(schema.len()).collect();
+        let m: ArrayRef = Arc::new(Int64Array::from_iter_values(0..rows.len() as i64));
+        let columns = [n, m, ids].into_iter().take(schema.len()).collect();
         let arrow = arneb_execution::column_info_to_arrow_schema(schema);
         let batch = RecordBatch::try_new(arrow, columns).unwrap();
         Ok(Arc::new(InMemoryDataSource::new(
@@ -148,6 +154,17 @@ impl TableWriteProvider for Connector {
         })
     }
 
+    async fn begin_update(
+        &self,
+        query_id: QueryId,
+        table: &TableReference,
+        planned: &HashMap<String, String>,
+    ) -> Result<WriteHandle, ConnectorError> {
+        let handle = self.begin_delete(query_id, table, planned).await?;
+        let schema = vec![column("n"), column("m"), column("$row")];
+        Ok(WriteHandle { schema, ..handle })
+    }
+
     fn renew(&self, handle: &WriteHandle) -> Result<WriteHandle, ConnectorError> {
         Ok(handle.clone())
     }
@@ -172,10 +189,20 @@ struct Writer(Arc<Lake>, u64);
 #[async_trait]
 impl TableWriter for Writer {
     async fn write(&mut self, batch: RecordBatch) -> Result<(), ConnectorError> {
-        assert_eq!(batch.num_columns(), 1);
-        let ids = arrow::array::AsArray::as_primitive::<Int64Type>(batch.column(0));
+        let columns: Vec<_> = batch
+            .columns()
+            .iter()
+            .map(|c| c.as_primitive::<Int64Type>())
+            .collect();
+        let ids = columns[columns.len() - 1];
         assert_eq!(ids.null_count(), 0);
-        self.0.deleted.lock().unwrap().extend(ids.values());
+        if let [n, m, ids] = columns[..] {
+            let rows = ids.values().iter().zip(n).zip(m);
+            let rows = rows.map(|((id, n), m)| (*id, n, m));
+            self.0.updated.lock().unwrap().extend(rows);
+        } else {
+            self.0.deleted.lock().unwrap().extend(ids.values());
+        }
         self.1 += ids.len() as u64;
         Ok(())
     }
@@ -285,6 +312,72 @@ async fn the_rows_for_which_the_condition_is_true_are_deleted() {
 }
 
 #[tokio::test]
+async fn updated_rows_get_the_new_values() {
+    for (sql, rows) in [
+        (
+            "UPDATE t SET n = n * 10 WHERE n > 2",
+            vec![(103, Some(30), 3), (104, Some(30), 4), (105, Some(50), 5)],
+        ),
+        // Every expression sees the old row.
+        (
+            "UPDATE t SET m = n, n = m + 1 WHERE n < 3",
+            vec![(100, Some(1), 1), (101, Some(2), 2)],
+        ),
+        (
+            "UPDATE s.t AS x SET N = NULL WHERE x.n = 1 OR x.n IS NULL",
+            vec![(100, None, 0), (102, None, 2)],
+        ),
+        // Converted as by an INSERT.
+        ("UPDATE t SET n = '7' WHERE m = 0", vec![(100, Some(7), 0)]),
+        ("UPDATE t SET n = 1.6 WHERE m = 0", vec![(100, Some(2), 0)]),
+        (
+            "UPDATE t SET n = (SELECT max(n) FROM u) WHERE n IN (SELECT n FROM u)",
+            vec![(103, Some(9), 3), (104, Some(9), 4), (105, Some(9), 5)],
+        ),
+        (
+            "UPDATE t SET n = (SELECT count(*) FROM u WHERE u.n = t.n) WHERE m > 3",
+            vec![(104, Some(2), 4), (105, Some(1), 5)],
+        ),
+        ("UPDATE t SET n = 1 WHERE false", vec![]),
+    ] {
+        let lake = Arc::new(Lake::default());
+        let count = run_as(&lake, sql, |c| c).await;
+        let mut updated = lake.updated.lock().unwrap().clone();
+        assert_eq!(count, Ok(Some(updated.len() as u64)), "{sql}");
+        updated.sort();
+        let rows: Vec<_> = rows
+            .into_iter()
+            .map(|(id, n, m)| (id, n, Some(m)))
+            .collect();
+        assert_eq!(updated, rows, "{sql}");
+    }
+    let lake = Arc::new(Lake::default());
+    assert_eq!(
+        run_as(&lake, "UPDATE t SET n = 0", |c| c).await,
+        Ok(Some(6))
+    );
+}
+
+#[tokio::test]
+async fn an_update_that_makes_no_sense_is_refused() {
+    for (sql, reason) in [
+        ("UPDATE t SET x = 1", "x (of table t)"),
+        ("UPDATE t SET n = 1, N = 2", "twice"),
+        (r#"UPDATE t SET "$row" = 1"#, "$row"),
+        (r#"UPDATE t SET n = "$row""#, "$row"),
+        ("UPDATE t AS x SET n = 1 WHERE t.n = 1", "t.n"),
+        ("UPDATE nowhere SET n = 1", "nowhere"),
+        ("UPDATE u SET n = 1", "no Iceberg table"),
+        ("UPDATE t SET n = 'x'", "x"),
+    ] {
+        let lake = Arc::new(Lake::default());
+        let e = run_as(&lake, sql, |c| c).await.unwrap_err();
+        assert!(e.contains(reason), "{sql}: {e}");
+        assert!(lake.updated.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn row_ids_are_out_of_reach() {
     let lake = Arc::new(Lake::default());
     for sql in [
@@ -309,7 +402,7 @@ async fn explaining_a_delete_deletes_nothing() {
 
 /// A condition tells about the rows, so it takes the right to read them.
 #[tokio::test]
-async fn a_delete_takes_the_rights_it_needs() {
+async fn a_change_takes_the_rights_it_needs() {
     let may = |privileges: &str| {
         let rules = format!(r#"{{"tables": [{{"user": "ann", "privileges": [{privileges}]}}]}}"#);
         Arc::new(AccessRules::from_json(&rules).unwrap())
@@ -320,6 +413,13 @@ async fn a_delete_takes_the_rights_it_needs() {
         ("DELETE FROM t WHERE n = 1", r#""DELETE""#, false),
         ("DELETE FROM t WHERE n = 1", r#""DELETE", "SELECT""#, true),
         ("DELETE FROM t WHERE n = 1", r#""SELECT""#, false),
+        ("UPDATE t SET n = 1", r#""UPDATE", "SELECT""#, true),
+        ("UPDATE t SET n = 1", r#""UPDATE""#, false),
+        (
+            "UPDATE t SET n = 1",
+            r#""SELECT", "INSERT", "DELETE""#,
+            false,
+        ),
     ] {
         let lake = Arc::new(Lake::default());
         let rules = may(privileges);
@@ -331,8 +431,10 @@ async fn a_delete_takes_the_rights_it_needs() {
         }
     }
     let lake = Arc::new(Lake::default());
-    let read_only = run_as(&lake, "DELETE FROM t", |c| c.with_read_only(true)).await;
-    assert!(read_only.unwrap_err().contains("read-only"));
+    for sql in ["DELETE FROM t", "UPDATE t SET n = 1"] {
+        let read_only = run_as(&lake, sql, |c| c.with_read_only(true)).await;
+        assert!(read_only.unwrap_err().contains("read-only"));
+    }
     assert!(lake.begun.lock().unwrap().is_empty());
 }
 
@@ -341,5 +443,5 @@ async fn a_delete_takes_the_rights_it_needs() {
 async fn a_table_without_row_ids_is_refused() {
     let lake = Arc::new(Lake::default());
     let e = run_as(&lake, "DELETE FROM u", |c| c).await.unwrap_err();
-    assert!(e.contains("DELETE from Iceberg tables"), "{e}");
+    assert!(e.contains("DELETE and UPDATE of Iceberg tables"), "{e}");
 }

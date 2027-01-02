@@ -125,6 +125,7 @@ fn summarize_node(plan: &LogicalPlan) -> String {
         L::InsertInto { table, planned, .. } => match planned.change {
             RowChange::Insert => format!("InsertInto({})", table),
             RowChange::Delete => format!("DeleteFrom({})", table),
+            RowChange::Update => format!("Update({})", table),
         },
         L::DeleteFrom { table, .. } => format!("DeleteFrom({})", table),
         L::CreateView { name, .. } => format!("CreateView({})", name),

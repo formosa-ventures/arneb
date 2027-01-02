@@ -107,6 +107,19 @@ pub enum Statement {
         /// Source span.
         span: Span,
     },
+    /// UPDATE table [AS alias] SET column = expr, ... [WHERE predicate]
+    Update {
+        /// Target table.
+        table: TableReference,
+        /// What the expressions call it instead.
+        alias: Option<String>,
+        /// The columns to set and their new values.
+        assignments: Vec<(String, Expr)>,
+        /// Optional WHERE predicate.
+        predicate: Option<Box<Expr>>,
+        /// Source span.
+        span: Span,
+    },
     /// CREATE [OR REPLACE] VIEW name [(columns)] AS query
     CreateView {
         /// View name.
@@ -168,6 +181,7 @@ impl Statement {
             | Statement::CreateTableAsSelect { span, .. }
             | Statement::InsertInto { span, .. }
             | Statement::DeleteFrom { span, .. }
+            | Statement::Update { span, .. }
             | Statement::CreateView { span, .. }
             | Statement::DropView { span, .. }
             | Statement::CopyTo { span, .. } => *span,
@@ -1040,6 +1054,7 @@ impl fmt::Display for Statement {
             }
             Statement::InsertInto { table, .. } => write!(f, "INSERT INTO {table}"),
             Statement::DeleteFrom { table, .. } => write!(f, "DELETE FROM {table}"),
+            Statement::Update { table, .. } => write!(f, "UPDATE {table}"),
             Statement::CreateView { name, .. } => write!(f, "CREATE VIEW {name}"),
             Statement::DropView { name, .. } => write!(f, "DROP VIEW {name}"),
             Statement::CopyTo { path, .. } => write!(f, "COPY (...) TO '{path}'"),

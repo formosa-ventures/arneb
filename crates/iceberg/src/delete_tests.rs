@@ -1,4 +1,4 @@
-//! Deletes of rows, from the scan that finds them to the scan that misses
+//! Changes of rows, from the scan that finds them to the scan that misses
 //! them, against the catalog of [`commit_tests`](crate::commit_tests).
 
 use std::collections::HashMap;
@@ -122,7 +122,36 @@ impl Lake {
         Ok(serde_json::from_str(&serde_json::to_string(&handle).unwrap()).unwrap())
     }
 
-    async fn delete(&self, found: Found) -> CommitOutcome {
+    /// Finds the rows `n`, to add 100 to each.
+    async fn find_to_update(&self, rows: &[i64]) -> Found {
+        let found = self.find(rows).await.unwrap();
+        let updated = found.batches.into_iter().zip(rows).map(|(ids, n)| {
+            let new: ArrayRef = Arc::new(Int64Array::from(vec![n + 100]));
+            let mut columns = vec![("n".to_owned(), new)];
+            let fields = ids.schema();
+            let names = fields.fields().iter().map(|f| f.name().clone());
+            columns.extend(names.zip(ids.columns().iter().cloned()));
+            RecordBatch::try_from_iter(columns).unwrap()
+        });
+        Found {
+            batches: updated.collect(),
+            handle: self.begin_update().await.unwrap(),
+        }
+    }
+
+    async fn begin_update(&self) -> Result<WriteHandle, ConnectorError> {
+        let snapshot = self.env.table()["current-snapshot-id"].clone();
+        let planned = HashMap::from([("snapshot_id".to_owned(), snapshot.to_string())]);
+        let table = TableReference {
+            schema: Some("s".into()),
+            ..TableReference::table("t")
+        };
+        self.provider
+            .begin_update(QueryId::new(), &table, &planned)
+            .await
+    }
+
+    async fn apply(&self, found: Found) -> CommitOutcome {
         let files = self.write(&found.handle, found.batches, &pool()).await;
         self.provider.commit(&found.handle, files).await
     }
@@ -159,7 +188,7 @@ impl Lake {
     }
 }
 
-/// Rows that are about to be deleted.
+/// Rows that are about to be changed.
 struct Found {
     handle: WriteHandle,
     batches: Vec<RecordBatch>,
@@ -210,7 +239,7 @@ async fn deleted_rows_are_gone_after_the_commit() {
 
     // Rows are found at their place in the file, whatever is deleted there.
     let found = lake.find(&[2]).await.unwrap();
-    committed(lake.delete(found).await);
+    committed(lake.apply(found).await);
     assert_eq!(lake.rows().await, ["4"]);
     assert_eq!(lake.summary()["total-position-deletes"], "4");
     // And rows added later are not deleted.
@@ -223,8 +252,8 @@ async fn deletes_at_the_same_time_add_up() {
     let lake = Lake::new(&[&[1, 2, 3, 4]]).await;
     let first = lake.find(&[1, 2]).await.unwrap();
     let second = lake.find(&[2, 3]).await.unwrap();
-    committed(lake.delete(first).await);
-    committed(lake.delete(second).await);
+    committed(lake.apply(first).await);
+    committed(lake.apply(second).await);
     assert_eq!(lake.rows().await, ["4"]);
 }
 
@@ -233,7 +262,7 @@ async fn a_commit_that_changes_nothing_is_built_upon() {
     let lake = Lake::new(&[&[1, 2]]).await;
     let found = lake.find(&[1]).await.unwrap();
     lake.env.fail([Fault::Overtaken]);
-    committed(lake.delete(found).await);
+    committed(lake.apply(found).await);
     assert_eq!(lake.rows().await, ["2"]);
 }
 
@@ -243,14 +272,14 @@ async fn rows_added_meanwhile_are_a_conflict_if_serializable() {
     let lake = Lake::new(&[&[1, 2]]).await;
     let before = lake.find(&[1]).await.unwrap();
     lake.insert(&[1]).await;
-    lost(lake.delete(before).await, "has added rows");
+    lost(lake.apply(before).await, "has added rows");
     assert_eq!(lake.rows().await, ["1", "1", "2"]);
 
     let isolation = json!({"write.delete.isolation-level": "snapshot"});
     lake.env.set("properties", isolation);
     let before = lake.find(&[1]).await.unwrap();
     lake.insert(&[1]).await;
-    committed(lake.delete(before).await);
+    committed(lake.apply(before).await);
     assert_eq!(lake.rows().await, ["1", "2"]);
 }
 
@@ -266,10 +295,10 @@ async fn a_data_file_that_is_gone_is_a_conflict() {
     // The newest manifest comes first.
     lake.keep_manifests(|i| i == 0).await;
     lost(
-        lake.delete(of_first).await,
+        lake.apply(of_first).await,
         "removed or rewritten the data file",
     );
-    committed(lake.delete(of_second).await);
+    committed(lake.apply(of_second).await);
     assert_eq!(lake.rows().await, ["4"]);
 }
 
@@ -277,10 +306,10 @@ async fn a_data_file_that_is_gone_is_a_conflict() {
 async fn deleted_rows_that_are_back_are_a_conflict() {
     let lake = Lake::new(&[&[1, 2, 3]]).await;
     let found = lake.find(&[1]).await.unwrap();
-    committed(lake.delete(found).await);
+    committed(lake.apply(found).await);
     let found = lake.find(&[2]).await.unwrap();
     lake.keep_manifests(|i| i == 1).await;
-    lost(lake.delete(found).await, "has removed delete files");
+    lost(lake.apply(found).await, "has removed delete files");
     assert_eq!(lake.rows().await, ["1", "2", "3"]);
 }
 
@@ -298,7 +327,7 @@ async fn a_delete_needs_the_snapshot_it_was_planned_for() {
     lake.env.set("properties", isolation);
     let last = lake.env.snapshots().pop().unwrap();
     lake.env.set("snapshots", json!([last]));
-    lost(lake.delete(found).await, "has added rows");
+    lost(lake.apply(found).await, "has added rows");
 }
 
 #[tokio::test]
@@ -307,7 +336,7 @@ async fn an_empty_table_has_nothing_to_delete() {
     let found = lake.find(&[1]).await.unwrap();
     assert!(found.batches.is_empty());
     lake.insert(&[1]).await;
-    committed(lake.delete(found).await);
+    committed(lake.apply(found).await);
     assert_eq!(lake.env.snapshots().len(), 1);
 }
 
@@ -385,7 +414,7 @@ async fn a_delete_file_has_the_partition_of_its_data_file() {
     lake.insert(&[5, 6]).await;
 
     let found = lake.find(&[1, 4, 5]).await.unwrap();
-    committed(lake.delete(found).await);
+    committed(lake.apply(found).await);
     assert_eq!(lake.rows().await, ["2", "3", "6"]);
     let entries = lake.env.list(lake.env.snapshots().last().unwrap()).await;
     let specs: Vec<_> = entries[..2].iter().map(|e| e.partition_spec_id).collect();
@@ -417,4 +446,77 @@ async fn deletes_are_written_early_when_memory_is_short() {
     assert_eq!(limited.reserved(), 0);
     let files = lake.write(&handle, batches().take(50), &pool()).await;
     assert_eq!(files.len(), 1);
+}
+
+#[tokio::test]
+async fn updated_rows_take_the_place_of_the_old_ones() {
+    let lake = Lake::new(&[&[1, 2, 3], &[4, 5]]).await;
+    let found = lake.find_to_update(&[1, 4, 5]).await;
+    let files = lake.write(&found.handle, found.batches, &pool()).await;
+    // Each row counts once.
+    assert_eq!(files.iter().map(|f| f.rows).sum::<u64>(), 3);
+    committed(lake.provider.commit(&found.handle, files).await);
+    assert_eq!(lake.rows().await, ["101", "104", "105", "2", "3"]);
+    assert_eq!(lake.env.snapshots().len(), 3);
+    let summary = lake.summary();
+    for (key, value) in [
+        ("operation", "overwrite"),
+        ("added-data-files", "1"),
+        ("added-records", "3"),
+        ("added-delete-files", "2"),
+        ("added-position-deletes", "3"),
+        ("total-data-files", "3"),
+    ] {
+        assert_eq!(summary[key], value, "{key}");
+    }
+    // The new rows can be changed like any.
+    let found = lake.find_to_update(&[104]).await;
+    committed(lake.apply(found).await);
+    assert_eq!(lake.rows().await, ["101", "105", "2", "204", "3"]);
+}
+
+/// Otherwise a deleted row comes back, or a row is there twice.
+#[tokio::test]
+async fn an_update_of_rows_changed_meanwhile_is_a_conflict() {
+    let isolation = json!({"write.update.isolation-level": "snapshot"});
+    for update in [false, true] {
+        let lake = Lake::new(&[&[1, 2], &[3, 4]]).await;
+        lake.env.set("properties", isolation.clone());
+        let of_first = lake.find_to_update(&[1]).await;
+        let of_second = lake.find_to_update(&[3]).await;
+        let first = match update {
+            true => lake.find_to_update(&[1]).await,
+            false => lake.find(&[1]).await.unwrap(),
+        };
+        committed(lake.apply(first).await);
+        lost(lake.apply(of_first).await, "deleted or changed rows");
+        // Rows of another file are not concerned.
+        committed(lake.apply(of_second).await);
+        let rows = lake.rows().await;
+        assert_eq!(rows[rows.len() - 2..], ["2", "4"]);
+        assert_eq!(rows.len(), 3 + usize::from(update));
+    }
+}
+
+#[tokio::test]
+async fn an_update_has_its_own_isolation_level() {
+    let lake = Lake::new(&[&[1, 2]]).await;
+    let of_deletes = json!({"write.delete.isolation-level": "snapshot"});
+    lake.env.set("properties", of_deletes);
+    let found = lake.find_to_update(&[1]).await;
+    lake.insert(&[3]).await;
+    lost(lake.apply(found).await, "has added rows");
+}
+
+#[tokio::test]
+async fn an_update_needs_columns_that_arneb_can_write() {
+    let lake = Lake::new(&[&[1, 2]]).await;
+    let fields = json!([
+        {"id": 1, "name": "n", "required": false, "type": "long"},
+        {"id": 2, "name": "at", "required": false, "type": "time"},
+    ]);
+    let schemas = json!([{"type": "struct", "schema-id": 0, "fields": fields}]);
+    lake.env.set("schemas", schemas);
+    let e = lake.begin_update().await.unwrap_err().to_string();
+    assert!(e.contains("column 'at'"), "{e}");
 }

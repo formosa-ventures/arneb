@@ -16,7 +16,7 @@ Runs the arneb binary against the Iceberg REST catalog of docker-compose.yml:
   7. Arneb and Trino write tables of a Hive Metastore at the same time, with
      and without its locks, also when its answers get lost;
   8. Arneb reads the deletion vectors Spark and Trino write (format v3);
-  9. Arneb deletes the rows that Trino deletes from a copy of the table, also
+  9. Arneb deletes and updates the rows that Trino does in a copy of the table, also
      on a cluster, in turn with Trino and Spark and at the same time.
 
 Needs psql, and these services:
@@ -578,6 +578,9 @@ def on_workers(arneb):
     arneb.sql("DELETE FROM lake.smoke.twice WHERE n IN (SELECT n FROM lake.smoke.copied_parts WHERE part < 3)")
     check("workers delete", trino(facts + "twice"), ['1250000","625000","625001250000'])
     check("read by the workers", arneb.sql(facts + "lake.smoke.twice"), "1250000|625000|625001250000")
+    arneb.sql("UPDATE lake.smoke.twice SET n = -n, s = 'neg' WHERE part = 3")
+    check("workers update", trino("SELECT count(*), count_if(n < 0 OR s = 'neg'), sum(abs(n)) FROM twice"),
+          ['1250000","250000","625001250000'])
 
     arneb.refuses("INSERT INTO lake.smoke.strict SELECT nullif(n, 999999) FROM lake.smoke.facts", "not-null")
     arneb.refuses("INSERT INTO lake.smoke.strict SELECT 1 / (n - 5) FROM lake.smoke.facts", "zero")
@@ -742,6 +745,60 @@ DELETES = [
 ]
 
 
+# What an UPDATE sets, and where.
+UPDATES = [
+    ("note = 'x' || coalesce(note, '-'), price = price * 2", "n % 10 = 5"),
+    ("status = 'X'", "day < DATE '1993-01-01'"),
+    ("price = (SELECT avg(n) FROM {0}picked), day = NULL", "n IN (SELECT n FROM {0}picked WHERE n % 3 = 0)"),
+    ("n = n + 1000000, status = upper(substr(note, 1, 1))", "note LIKE 'x%'"),
+    ("note = NULL", "true"),
+]
+
+
+def updating(arneb):
+    make = ("DROP TABLE IF EXISTS {0}; CREATE TABLE {0} WITH (partitioning = ARRAY['status']) AS "
+            "SELECT orderkey AS n, orderstatus AS status, orderdate AS day, CAST(totalprice AS "
+            "decimal(12,2)) AS price, substr(comment, 1, 9) AS note FROM tpch.tiny.orders;")
+    trino(make.format("changed") + make.format("changed_twin") + "DROP TABLE IF EXISTS picked_too;"
+          "CREATE TABLE picked_too AS SELECT DISTINCT orderkey AS n FROM tpch.tiny.lineitem WHERE partkey < 900")
+    rows = "SELECT status, n, count(*) c, max(day) d, max(price) p, max(note) t FROM {} GROUP BY 1, 2"
+    ours, theirs = rows.format("changed"), rows.format("changed_twin")
+    different = (f"SELECT count(*), (SELECT count(*) FROM changed) - (SELECT count(*) FROM changed_twin) "
+                 f"FROM (({ours} EXCEPT {theirs}) UNION ALL ({theirs} EXCEPT {ours}))")
+
+    def update(prefix, table, what):
+        columns, where = (part.format(prefix).replace("picked", "picked_too") for part in what)
+        return f"UPDATE {prefix}{table} SET {columns} WHERE {where}"
+
+    for n, what in enumerate(UPDATES):
+        arneb.sql(update("lake.smoke.", "changed", what))
+        trino(update("", "changed_twin", what))
+        check(f"rows updated by Arneb and Trino, {n + 1}", trino(different), ['0","0'])
+        count = "SELECT count(*), sum(n), sum(price), count(note), min(day) FROM {}changed"
+        check("read by Arneb", arneb.sql(count.format("lake.smoke.")).split("|"),
+              trino(count.format(""))[0].split('","'))
+    check("Spark reads them", spark(NO_VECTORS, "SELECT count(*), sum(n) FROM changed")[-1:],
+          ["\t".join(trino("SELECT count(*), sum(n) FROM changed_twin")[0].split('","'))])
+    spark(NO_VECTORS, "ALTER TABLE changed SET TBLPROPERTIES ('write.update.mode'='merge-on-read')",
+          "UPDATE changed SET price = 1 WHERE n % 4 = 0")
+    arneb.sql("UPDATE lake.smoke.changed SET price = price + 1 WHERE n % 4 < 2")
+    trino("UPDATE changed SET price = price + 1 WHERE n % 4 = 0; "
+          "UPDATE changed_twin SET price = if(n % 4 = 0, 3, price + 1) WHERE n % 4 < 2")
+    check("three engines update", trino(different), ['0","0'])
+    arneb.refuses("UPDATE lake.smoke.changed SET price = 99999999999", "")
+    check("a value that does not fit changes nothing", trino(different), ['0","0'])
+    # Every type goes through an UPDATE unharmed.
+    trino("DROP TABLE IF EXISTS src_too; DROP TABLE IF EXISTS kept;" + TYPES.replace("src", "src_too")
+          .replace("dst", "kept") + "; INSERT INTO kept SELECT * FROM src_too")
+    arneb.sql("UPDATE lake.smoke.kept SET id = id")
+    check("the other columns keep their values", trino(
+        "SELECT count(*) FROM ((SELECT * FROM src_too EXCEPT SELECT * FROM kept) "
+        "UNION ALL (SELECT * FROM kept EXCEPT SELECT * FROM src_too))"), ["0"])
+    trino("DROP TABLE IF EXISTS filled; CREATE TABLE filled (id bigint NOT NULL); INSERT INTO filled VALUES 1, 2")
+    arneb.refuses("UPDATE lake.smoke.filled SET id = NULL WHERE id = 2", "null value")
+    check("no NULL in a NOT NULL column", trino("SELECT sum(id) FROM filled"), ["3"])
+
+
 def deleting(arneb):
     make = ("DROP TABLE IF EXISTS {0}; CREATE TABLE {0} WITH (partitioning = ARRAY['status']) AS "
             "SELECT orderkey AS n, orderstatus AS status, orderdate AS day, "
@@ -850,8 +907,11 @@ def faults(arneb, proxy):
     for n, fault in enumerate(("lose", "drop answer")):
         proxy.inject(fault)
         arneb.sql(f"DELETE FROM lake.smoke.undone WHERE n % 10 = {n}")
+        proxy.inject(fault)
+        arneb.sql(f"UPDATE lake.smoke.undone SET n = n + 1000000 WHERE n % 10 = {n + 2} AND n < 1000000")
     deletes = "SELECT count(*), (SELECT sum(record_count) FROM \"undone$files\" WHERE content = 1) FROM undone"
-    check("a DELETE is applied once", trino(deletes), ['8000","2000'])
+    check("a DELETE and an UPDATE are applied once", trino(deletes), ['8000","4000'])
+    check("with their values", trino("SELECT count_if(n >= 1000000), max(n) < 2000000 FROM undone"), ['2000","true'])
 
     proxy.inject("hold before")
     client = arneb.begin(insert(3))
@@ -1019,20 +1079,36 @@ def on_hive(arneb, metastore):
             while (done := arneb.psql(f"DELETE FROM lake.smoke.raced WHERE b = {b} AND a = {a}")).returncode:
                 assert "write conflict" in done.stderr, done
 
+    def raise_by_one():
+        for _ in range(5):
+            while (done := arneb.psql("UPDATE lake.smoke.raced SET a = a + 1 WHERE b = 50")).returncode:
+                assert "write conflict" in done.stderr, done
+
+    raised = 10
     with concurrent.futures.ThreadPoolExecutor() as pool:
         ours = [pool.submit(delete, b) for b in (1, 2)]
         for a in range(4):
             theirs(f"DELETE FROM raced WHERE b = 3 AND a = {a}; INSERT INTO raced VALUES ({1000 + a}, 99, 99)")
         theirs("ALTER TABLE raced EXECUTE optimize")
+        # Counts lost updates, if there are any.
+        ours += [pool.submit(raise_by_one) for _ in range(2)]
+        for _ in range(3):
+            try:
+                theirs("UPDATE raced SET a = a + 1 WHERE b = 50")
+                raised += 1
+            except AssertionError as error:
+                assert "conflict" in str(error).lower() or "commit" in str(error).lower(), error
         for each in ours:
             each.result()
     left = "SELECT count(*), count(DISTINCT n), count_if(b IN (1, 2)), count_if(b = 3) FROM raced"
     check("Hive: deletes at the same time as Trino", theirs(left), ['980","980","0","6'])
+    check("Hive: updates at the same time as Trino", theirs("SELECT sum(a) FROM raced WHERE b = 50"),
+          [str(45 + 10 * raised)])
 
     run([*TRINO, "--execute", "DROP TABLE IF EXISTS hive.smoke.plain; "
          "CREATE TABLE hive.smoke.plain (n bigint)"])
     arneb.refuses("INSERT INTO lake.smoke.plain VALUES (1)", "only Iceberg tables")
-    arneb.refuses("DELETE FROM lake.smoke.plain", "DELETE from Iceberg tables")
+    arneb.refuses("DELETE FROM lake.smoke.plain", "DELETE and UPDATE of Iceberg tables")
     arneb.refuses("CREATE TABLE lake.smoke.new AS SELECT 1 AS n", "takes only INSERT")
     arneb.refuses("DROP TABLE lake.smoke.locked", "takes only INSERT")
 
@@ -1064,7 +1140,7 @@ def main():
         groups = [
             pool.submit(on_server, REST, same_values, creating, bare, partitioning, column_defaults),
             pool.submit(on_server, REST, taking_turns, time_travel, deletion_vectors, refusals),
-            pool.submit(on_server, REST, deleting),
+            pool.submit(on_server, REST, deleting, updating),
             pool.submit(on_server, REST, on_workers, server=Cluster),
             pool.submit(on_server, url, lambda arneb: faults(arneb, proxy)),
             pool.submit(on_server, creating_url, lambda arneb: faults_creating(arneb, creating_proxy)),

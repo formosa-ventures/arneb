@@ -2056,6 +2056,9 @@ pub enum RowChange {
     ///
     /// [`TableProvider::with_row_ids`]: arneb_catalog::TableProvider::with_row_ids
     Delete,
+    /// They have the table's columns and then those: each takes the place of
+    /// the row they name.
+    Update,
 }
 
 /// A write as planned.
@@ -2310,6 +2313,7 @@ fn fmt_plan(plan: &LogicalPlan, f: &mut fmt::Formatter<'_>, indent: usize) -> fm
             let what = match planned.change {
                 RowChange::Insert => "InsertInto",
                 RowChange::Delete => "DeleteFrom",
+                RowChange::Update => "Update",
             };
             writeln!(f, "{pad}{what}: {table}")?;
             fmt_plan(source, f, indent + 1)

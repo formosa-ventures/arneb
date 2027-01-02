@@ -937,6 +937,16 @@ impl<'a> QueryPlanner<'a> {
                     keep,
                 })
             }
+            ast::Statement::Update {
+                table,
+                alias,
+                assignments,
+                predicate,
+                ..
+            } => {
+                self.plan_update(table, alias.as_deref(), assignments, predicate.as_deref())
+                    .await
+            }
             ast::Statement::CreateView {
                 name,
                 columns,

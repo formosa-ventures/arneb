@@ -10,9 +10,9 @@
 
 ## 2. UPDATE
 
-- [ ] 2.1 Parser and planner: `UPDATE t SET ... [WHERE ...]`
-- [ ] 2.2 One write of deleted and new rows; the additional conflict of D4
-- [ ] 2.3 Tests, smoke script, docs
+- [x] 2.1 Parser and planner: `UPDATE t SET ... [WHERE ...]`
+- [x] 2.2 One write of deleted and new rows; the additional conflict of D4
+- [x] 2.3 Tests, smoke script, docs
 
 ## 3. MERGE
 

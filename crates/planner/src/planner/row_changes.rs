@@ -26,6 +26,14 @@ pub(super) struct ChangedTable {
 }
 
 impl ChangedTable {
+    /// `None` for a table whose rows have no IDs.
+    fn of(table: &Arc<dyn TableProvider>) -> Option<Self> {
+        Some(Self {
+            provider: table.with_row_ids()?,
+            columns: table.schema().len(),
+        })
+    }
+
     fn row_ids(&self) -> Vec<ColumnInfo> {
         self.provider.schema().split_off(self.columns)
     }
@@ -47,7 +55,9 @@ impl QueryPlanner<'_> {
             self.check_readable(table, &target)?;
         }
         let properties = target.provider.properties();
-        let source = self.rows_to_change(table, target, predicate).await?;
+        let source = self
+            .rows_to_change(table, None, target, Vec::new(), predicate)
+            .await?;
         Ok(Some(LogicalPlan::InsertInto {
             table: table.clone(),
             planned: PlannedWrite {
@@ -64,10 +74,86 @@ impl QueryPlanner<'_> {
         privilege: TablePrivilege,
     ) -> Option<ChangedTable> {
         let found = self.catalog.resolve_table_for(table, privilege, "change");
-        let found = found.await.ok()?;
-        Some(ChangedTable {
-            provider: found.with_row_ids()?,
-            columns: found.schema().len(),
+        ChangedTable::of(&found.await.ok()?)
+    }
+
+    /// `UPDATE table SET column = value, ... [WHERE predicate]`: the new rows,
+    /// each followed by the ID of the one it replaces.
+    pub(super) async fn plan_update(
+        &self,
+        table: &TableReference,
+        alias: Option<&str>,
+        assignments: &[(String, ast::Expr)],
+        predicate: Option<&ast::Expr>,
+    ) -> Result<LogicalPlan, PlanError> {
+        let found = self
+            .catalog
+            .resolve_table_for(table, TablePrivilege::Update, "update")
+            .await
+            .map_err(|e| match e {
+                CatalogError::AccessDenied(denial) => PlanError::AccessDenied(denial),
+                CatalogError::Unavailable(why) => PlanError::SourceUnavailable(why),
+                CatalogError::TableUnreadable(why) => PlanError::TableUnreadable(why),
+                _ => PlanError::TableNotFound(table.to_string()),
+            })?;
+        let target = ChangedTable::of(&found).ok_or_else(|| {
+            let kind = if found.view().is_some() {
+                "a view"
+            } else {
+                "no Iceberg table"
+            };
+            PlanError::UnsupportedExpression {
+                message: format!("UPDATE: '{table}' is {kind}"),
+                location: None,
+            }
+        })?;
+        self.check_readable(table, &target)?;
+
+        let columns = found.schema();
+        for (i, (column, _)) in assignments.iter().enumerate() {
+            if !columns.iter().any(|c| c.name.eq_ignore_ascii_case(column)) {
+                return Err(PlanError::column_not_found(format!(
+                    "{column} (of table {})",
+                    table.table
+                )));
+            }
+            let mut before = assignments[..i].iter();
+            if before.any(|(c, _)| c.eq_ignore_ascii_case(column)) {
+                return Err(PlanError::invalid_expression(format!(
+                    "UPDATE of {} sets column {column} twice",
+                    table.table
+                )));
+            }
+        }
+        let span = Span::empty();
+        let qualifier = alias.unwrap_or(&table.table);
+        let new_row = columns.into_iter().map(|c| {
+            let set = assignments.iter();
+            let mut set = set.filter(|(column, _)| c.name.eq_ignore_ascii_case(column));
+            let value = match set.next() {
+                Some((_, value)) => value.clone(),
+                None => ast::Expr::Column {
+                    col_ref: ast::ColumnRef::qualified(qualifier, &c.name, span),
+                    span,
+                },
+            };
+            ast::SelectItem::ExprWithAlias {
+                expr: value,
+                alias: c.name,
+            }
+        });
+        let new_row = new_row.collect();
+        let properties = target.provider.properties();
+        let source = self
+            .rows_to_change(table, alias, target, new_row, predicate)
+            .await?;
+        Ok(LogicalPlan::InsertInto {
+            table: table.clone(),
+            planned: PlannedWrite {
+                change: RowChange::Update,
+                properties,
+            },
+            source: Box::new(source),
         })
     }
 
@@ -99,11 +185,14 @@ impl QueryPlanner<'_> {
         check(&stored).map_err(|_| PlanError::TableNotFound(table.to_string()))
     }
 
-    /// The IDs of the rows of `target` for which `predicate` is true.
+    /// `items` and the row ID for each row of `target` for which `predicate`
+    /// is true.
     async fn rows_to_change(
         &self,
         table: &TableReference,
+        alias: Option<&str>,
         target: ChangedTable,
+        mut items: Vec<ast::SelectItem>,
         predicate: Option<&ast::Expr>,
     ) -> Result<LogicalPlan, PlanError> {
         let Ok(ast::Statement::Query { mut query, .. }) =
@@ -121,11 +210,12 @@ impl QueryPlanner<'_> {
                 span,
             })
         };
-        body.projection = target.row_ids().into_iter().map(column).collect();
+        items.extend(target.row_ids().into_iter().map(column));
+        body.projection = items;
         body.from[0].relation = ast::TableFactor::Table {
             name: table.clone(),
             version: Some(Box::new(ast::TableVersion::WithRowIds)),
-            alias: None,
+            alias: alias.map(str::to_owned),
             column_aliases: Vec::new(),
         };
         body.selection = predicate.cloned().map(Box::new);

@@ -1322,13 +1322,24 @@ mod tests {
     }
 
     #[test]
-    fn parse_unsupported_update() {
-        let result = parse("UPDATE t SET a = 1");
-        assert!(result.is_err());
-        assert!(matches!(
-            result.unwrap_err(),
-            ParseError::UnsupportedFeature(_)
-        ));
+    fn parse_update() {
+        let sql = "UPDATE s.t AS x SET a = a + 1, \"B\" = 'y' WHERE x.id = 1";
+        let Statement::Update {
+            table,
+            alias,
+            assignments,
+            predicate,
+            ..
+        } = parse(sql).unwrap()
+        else {
+            panic!("no UPDATE");
+        };
+        assert_eq!(table.to_string(), "s.t");
+        assert_eq!(alias.as_deref(), Some("x"));
+        let columns: Vec<_> = assignments.iter().map(|(c, _)| c.as_str()).collect();
+        assert_eq!(columns, ["a", "B"]);
+        assert!(predicate.is_some());
+        assert!(parse("UPDATE t FOR VERSION AS OF 5 SET a = 1").is_err());
     }
 
     // -- Literal conversion tests --

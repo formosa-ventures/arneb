@@ -1,6 +1,6 @@
-//! `INSERT` into and `DELETE` from the Iceberg tables of a catalog, `CREATE TABLE [AS]` and `DROP
-//! TABLE` in it: the checks before a file is written, one directory of data
-//! files per statement, and the commit.
+//! `INSERT`, `DELETE` and `UPDATE` of the Iceberg tables of a catalog, `CREATE
+//! TABLE [AS]` and `DROP TABLE` in it: the checks before a file is written, one
+//! directory of files per statement, and the commit.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -12,6 +12,7 @@ use arneb_common::types::{ColumnInfo, DataType, TableReference};
 use arneb_connectors::storage::StorageRegistry;
 use arneb_connectors::{CommitOutcome, TableWriteProvider, TableWriter, WriteHandle, WrittenFile};
 use arneb_execution::memory_pool::MemoryPool;
+use arrow::array::RecordBatch;
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt};
 use serde::{Deserialize, Serialize};
@@ -50,19 +51,20 @@ struct WriteState {
     directory: String,
     /// The table as it was when the write began.
     base: TableState,
-    /// Whether the commit creates the table.
-    creates: bool,
-    /// For a write of row IDs, which deletes those rows: where they are from.
-    /// No row can come from a table that was empty when it was read.
-    #[serde(default)]
-    deletes: Option<Option<ScannedSnapshot>>,
+    kind: Kind,
 }
 
-/// What a write does.
+/// What a write does. One that changes rows knows the snapshot they are from,
+/// if the table had one.
+#[derive(Debug, Serialize, Deserialize)]
 enum Kind {
     Insert,
+    /// The commit creates the table.
     Create,
+    /// The rows written are row IDs.
     Delete(Option<ScannedSnapshot>),
+    /// They are the table's columns, then row IDs.
+    Update(Option<ScannedSnapshot>),
 }
 
 impl WriteState {
@@ -127,11 +129,7 @@ impl IcebergWriteProvider {
         let state = WriteState {
             directory: format!("{data}/{query_id}"),
             base: base.without_history(),
-            creates: matches!(kind, Kind::Create),
-            deletes: match kind {
-                Kind::Delete(scanned) => Some(scanned),
-                Kind::Insert | Kind::Create => None,
-            },
+            kind,
         };
         // An unusable location fails here, before the query runs.
         resolve(&self.storage, &state.directory)?;
@@ -266,6 +264,35 @@ fn check_table(
     Ok(fields.iter().filter_map(column).collect())
 }
 
+/// The snapshot that the rows `statement` changes were planned to be read from.
+fn scanned(
+    table: &TableReference,
+    base: &TableState,
+    planned: &HashMap<String, String>,
+    statement: &str,
+) -> Result<Option<ScannedSnapshot>, ConnectorError> {
+    let Some(id) = planned.get(SNAPSHOT_ID_PROP) else {
+        return Ok(None);
+    };
+    let id = id
+        .parse()
+        .map_err(|_| ConnectorError::WriteError(format!("invalid snapshot ID '{id}'")))?;
+    let manifest_list = base.manifest_list(id).ok_or_else(|| {
+        ConnectorError::WriteConflict(format!(
+            "snapshot {id} of Iceberg table '{table}', which the statement was planned for, \
+             has expired; run it again"
+        ))
+    })?;
+    let isolation = format!("write.{statement}.isolation-level");
+    let isolation = base.properties.get(&isolation);
+    Ok(Some(ScannedSnapshot {
+        snapshot_id: id,
+        manifest_list: manifest_list.to_owned(),
+        serializable: isolation.is_none_or(|i| !i.eq_ignore_ascii_case("snapshot")),
+        replaces: statement != "delete",
+    }))
+}
+
 #[async_trait]
 impl TableWriteProvider for IcebergWriteProvider {
     async fn begin_insert(
@@ -287,28 +314,23 @@ impl TableWriteProvider for IcebergWriteProvider {
     ) -> Result<WriteHandle, ConnectorError> {
         let base = self.load_planned(table, planned).await?;
         check_format(table, &base, "write.delete.format.default")?;
-        let scanned = match planned.get(SNAPSHOT_ID_PROP) {
-            None => None,
-            Some(id) => {
-                let id = id.parse().map_err(|_| {
-                    ConnectorError::WriteError(format!("invalid snapshot ID '{id}'"))
-                })?;
-                let manifest_list = base.manifest_list(id).ok_or_else(|| {
-                    ConnectorError::WriteConflict(format!(
-                        "snapshot {id} of Iceberg table '{table}', which the statement was \
-                         planned for, has expired; run it again"
-                    ))
-                })?;
-                let isolation = base.properties.get("write.delete.isolation-level");
-                Some(ScannedSnapshot {
-                    snapshot_id: id,
-                    manifest_list: manifest_list.to_owned(),
-                    serializable: isolation.is_none_or(|i| !i.eq_ignore_ascii_case("snapshot")),
-                })
-            }
-        };
+        let scanned = scanned(table, &base, planned, "delete")?;
         let schema = row_id_columns().map(|(_, column)| column).to_vec();
         self.begin(query_id, table, base, schema, Kind::Delete(scanned))
+    }
+
+    async fn begin_update(
+        &self,
+        query_id: QueryId,
+        table: &TableReference,
+        planned: &HashMap<String, String>,
+    ) -> Result<WriteHandle, ConnectorError> {
+        let base = self.load_planned(table, planned).await?;
+        let mut schema = check_table(table, &base)?;
+        check_format(table, &base, "write.delete.format.default")?;
+        let scanned = scanned(table, &base, planned, "update")?;
+        schema.extend(row_id_columns().map(|(_, column)| column));
+        self.begin(query_id, table, base, schema, Kind::Update(scanned))
     }
 
     async fn begin_create(
@@ -354,22 +376,29 @@ impl TableWriteProvider for IcebergWriteProvider {
         memory_pool: &Arc<dyn MemoryPool>,
     ) -> Result<Box<dyn TableWriter>, ConnectorError> {
         let state = WriteState::of(handle)?;
-        if state.deletes.is_some() {
-            let writer = PositionDeleteWriter::new(&self.storage, &state.directory, memory_pool)?;
-            return Ok(Box::new(writer));
+        let deletes = || PositionDeleteWriter::new(&self.storage, &state.directory, memory_pool);
+        if let Kind::Delete(_) = state.kind {
+            return Ok(Box::new(deletes()?));
         }
         let fields = state.base.fields()?;
         let partitioning = state.base.partitioning(&fields).map_err(|why| {
             ConnectorError::WriteError(format!("Iceberg table '{}': {why}", handle.table))
         })?;
-        let writer = IcebergDataWriter::new(
+        let rows = IcebergDataWriter::new(
             &self.storage,
             &state.directory,
             &fields,
             partitioning,
             memory_pool,
         )?;
-        Ok(Box::new(writer))
+        Ok(match state.kind {
+            Kind::Update(_) => Box::new(UpdateWriter {
+                columns: fields.len(),
+                rows: Box::new(rows),
+                deletes: Box::new(deletes()?),
+            }),
+            _ => Box::new(rows),
+        })
     }
 
     async fn commit(&self, handle: &WriteHandle, files: Vec<WrittenFile>) -> CommitOutcome {
@@ -397,7 +426,8 @@ impl TableWriteProvider for IcebergWriteProvider {
             Err(e) => return CommitOutcome::NotCommitted(e),
         };
         // An empty snapshot would say nothing.
-        if files.is_empty() && !state.creates {
+        let creates = matches!(state.kind, Kind::Create);
+        if files.is_empty() && !creates {
             return CommitOutcome::Committed;
         }
         let append = Append {
@@ -407,9 +437,12 @@ impl TableWriteProvider for IcebergWriteProvider {
             table,
             query_id: &handle.query_id.to_string(),
             files: &files,
-            scanned: state.deletes.as_ref().and_then(Option::as_ref),
+            scanned: match &state.kind {
+                Kind::Delete(scanned) | Kind::Update(scanned) => scanned.as_ref(),
+                Kind::Insert | Kind::Create => None,
+            },
         };
-        match state.creates {
+        match creates {
             true => append.create(state.base).await,
             false => append.commit(state.base).await,
         }
@@ -440,5 +473,38 @@ impl TableWriteProvider for IcebergWriteProvider {
                 "cannot delete all files of a failed write to an Iceberg table"
             );
         }
+    }
+}
+
+/// Writes the new versions of rows, and deletes the old ones.
+struct UpdateWriter {
+    /// How many columns the table has.
+    columns: usize,
+    rows: Box<dyn TableWriter>,
+    deletes: Box<dyn TableWriter>,
+}
+
+#[async_trait]
+impl TableWriter for UpdateWriter {
+    async fn write(&mut self, batch: RecordBatch) -> Result<(), ConnectorError> {
+        let invalid = |e| ConnectorError::WriteError(format!("invalid rows of an UPDATE: {e}"));
+        let indices: Vec<usize> = (0..batch.num_columns()).collect();
+        let (new, ids) = indices.split_at(self.columns.min(indices.len()));
+        let (new, ids) = (batch.project(new), batch.project(ids));
+        self.rows.write(new.map_err(invalid)?).await?;
+        self.deletes.write(ids.map_err(invalid)?).await
+    }
+
+    async fn finish(self: Box<Self>) -> Result<Vec<WrittenFile>, ConnectorError> {
+        let mut files = self.rows.finish().await?;
+        // The same rows once more.
+        let deletes = self.deletes.finish().await?.into_iter();
+        files.extend(deletes.map(|file| WrittenFile { rows: 0, ..file }));
+        Ok(files)
+    }
+
+    async fn abort(self: Box<Self>) {
+        self.rows.abort().await;
+        self.deletes.abort().await;
     }
 }

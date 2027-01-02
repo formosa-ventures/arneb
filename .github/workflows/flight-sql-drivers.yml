@@ -51,7 +51,7 @@ jobs:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: crates/protocol/tests/protocol/flight_sql/requirements.txt
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "21"

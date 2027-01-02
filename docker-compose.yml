@@ -50,7 +50,7 @@ services:
   # S3-compatible object storage: RustFS (Apache-2.0). MinIO's community images
   # are no longer publicly pullable (Docker Hub removed, quay.io requires auth).
   s3:
-    image: rustfs/rustfs:1.0.6
+    image: rustfs/rustfs:1.1.0
     ports:
       - "9000:9000"
       - "9001:9001"
@@ -70,7 +70,7 @@ services:
       retries: 5
 
   s3-init:
-    image: amazon/aws-cli:2.40.4
+    image: amazon/aws-cli:2.44.9
     depends_on:
       s3:
         condition: service_healthy
@@ -256,7 +256,7 @@ services:
   # (scripts/iceberg-write-smoke.py):
   #   docker compose exec iceberg-spark /opt/spark/bin/spark-sql
   iceberg-spark:
-    image: apache/spark:4.0.1
+    image: apache/spark:4.3.0
     command: ["sleep", "infinity"]
     environment:
       AWS_REGION: us-east-1
@@ -308,7 +308,7 @@ services:
   # in docker/postgres/init loads once, when the versioned data directory
   # (PGDATA=/var/lib/postgresql/18/docker) inside `pg-data` is empty.
   postgres:
-    image: postgres:18.6
+    image: postgres:19.0
     # Every statement is logged with its client's application_name (Arneb
     # connects as `arneb`), so pushdown is visible from the remote side:
     # benchmarks/tpch/scripts/pg_pushdown_evidence.py.
@@ -358,7 +358,7 @@ services:
   # (/var/lib/mysql/general.log) records every statement, so pushdown is
   # visible from the remote side.
   mysql:
-    image: mysql:8.4.13
+    image: mysql:26.10.0.1
     command: ["--general-log=1", "--general-log-file=/var/lib/mysql/general.log"]
     environment:
       MYSQL_ROOT_PASSWORD: arneb
@@ -384,7 +384,7 @@ services:
   # (crates/mysql/tests/compat.rs). MariaDB loads docker/mariadb/init once,
   # when the `mariadb-data` volume is empty.
   mariadb:
-    image: mariadb:11.8.10
+    image: mariadb:13.1.2
     environment:
       MARIADB_ROOT_PASSWORD: arneb
       MARIADB_USER: arneb
@@ -470,7 +470,7 @@ services:
   # volume is empty. Every statement is in `system.query_log`, so pushdown is
   # visible from the remote side.
   clickhouse:
-    image: clickhouse/clickhouse-server:26.8.77.10
+    image: clickhouse/clickhouse-server:26.12.11.7
     environment:
       CLICKHOUSE_USER: arneb
       CLICKHOUSE_PASSWORD: arneb
@@ -621,7 +621,7 @@ services:
   # tests. Keeps the schemas in a topic of the `kafka` service, so they go when
   # its container goes. DEV ONLY: no login.
   schema-registry:
-    image: confluentinc/cp-schema-registry:8.2.0
+    image: confluentinc/cp-schema-registry:8.4.1
     environment:
       SCHEMA_REGISTRY_HOST_NAME: schema-registry
       SCHEMA_REGISTRY_LISTENERS: http://0.0.0.0:8081
@@ -646,7 +646,7 @@ services:
   # keeps nothing: the connector's live tests write the collections they read.
   # DEV ONLY: the password is public.
   mongodb:
-    image: mongo:8.0
+    image: mongo:9.0
     profiles:
       - mongodb
     environment:
@@ -668,7 +668,7 @@ services:
   # connector's live tests write the indices they read. Only started by name.
   # DEV ONLY: OpenSearch runs without its security plugin.
   elasticsearch:
-    image: elasticsearch:9.2.3
+    image: elasticsearch:9.6.0
     environment:
       discovery.type: single-node
       ELASTIC_PASSWORD: arneb-dev
@@ -686,7 +686,7 @@ services:
       - elasticsearch
 
   opensearch:
-    image: opensearchproject/opensearch:3.4.0
+    image: opensearchproject/opensearch:3.10.1
     environment:
       discovery.type: single-node
       DISABLE_SECURITY_PLUGIN: "true"
@@ -708,7 +708,7 @@ services:
   # and the realm users' passwords are public, and the realm allows plain http.
   # Issuer: http://127.0.0.1:8180/realms/arneb
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8.2-3
+    image: quay.io/keycloak/keycloak:26.8.4-2
     command: ["start-dev", "--import-realm", "--http-port", "8180"]
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin

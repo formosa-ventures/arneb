@@ -22,7 +22,7 @@ indexmap = "2"
 # 3.11 needs a newer Rust than `rust-version`.
 # `rustls-tls-aws-lc`, not `rustls-tls`: with a second crypto provider in the
 # binary rustls has no default one, and TLS between nodes panics.
-mongodb = { version = "~3.10", default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls-aws-lc", "dns-resolver"] }
+mongodb = { version = "~3.11", default-features = false, features = ["compat-3-3-0", "bson-3", "rustls-tls-aws-lc", "dns-resolver"] }
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true

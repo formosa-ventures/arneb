@@ -24,6 +24,7 @@ mod convert;
 mod nesting;
 mod recursion;
 mod table_version;
+mod trino_syntax;
 
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -115,6 +116,7 @@ fn syntax_error(e: ParserError) -> ParseError {
 }
 
 fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement, ParseError> {
+    let tokens = trino_syntax::rewrite(tokens);
     let (tokens, versions) = table_version::take(tokens).map_err(syntax_error)?;
     let parse = |tokens| {
         Parser::new(&GenericDialect {})

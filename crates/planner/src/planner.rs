@@ -3063,24 +3063,29 @@ impl<'a> QueryPlanner<'a> {
             } => {
                 // `x ± INTERVAL` and `INTERVAL + x`: lowered by `x`'s type.
                 let interval = match (as_interval(left), op, as_interval(right)) {
-                    (None, ast::BinaryOp::Plus | ast::BinaryOp::Minus, Some((value, unit, span))) => {
-                        Some((left.as_ref(), value, unit, span, false))
+                    (None, ast::BinaryOp::Plus | ast::BinaryOp::Minus, Some(interval)) => {
+                        Some((left.as_ref(), interval, false))
                     }
-                    (Some((value, unit, span)), ast::BinaryOp::Plus, None) => {
-                        Some((right.as_ref(), value, unit, span, true))
+                    (Some(interval), ast::BinaryOp::Plus, None) => {
+                        Some((right.as_ref(), interval, true))
                     }
                     _ => None,
                 };
-                if let Some((operand, value, unit, interval_span, interval_first)) = interval {
+                if let Some((operand, interval, first)) = interval {
                     let operand = self.plan_expr(operand, ctx).await?;
+                    let times = match interval.times {
+                        Some(times) => Some(self.plan_expr(times, ctx).await?),
+                        None => None,
+                    };
                     return plan_interval_arithmetic(
                         operand,
                         IntervalOperand {
                             op: *op,
-                            value,
-                            unit,
-                            span: interval_span,
-                            first: interval_first,
+                            value: interval.value,
+                            times,
+                            unit: interval.unit,
+                            span: interval.span,
+                            first,
                         },
                         ctx,
                         node_span,
@@ -3745,18 +3750,58 @@ fn apply_semi_join(input: LogicalPlan, spec: SemiJoinSpec) -> LogicalPlan {
 struct IntervalOperand {
     op: ast::BinaryOp,
     value: i64,
+    /// What `value` is multiplied by: `n * INTERVAL`.
+    times: Option<PlanExpr>,
     unit: ast::IntervalUnit,
     span: arneb_sql_parser::Span,
     /// The interval is the left operand (`INTERVAL + x`).
     first: bool,
 }
 
-/// The count, unit and span of an interval literal, looking through
-/// parentheses: `d + (INTERVAL '1 day')`.
-fn as_interval(expr: &ast::Expr) -> Option<(i64, ast::IntervalUnit, arneb_sql_parser::Span)> {
+/// An interval as written: [`as_interval`].
+struct WrittenInterval<'a> {
+    value: i64,
+    times: Option<&'a ast::Expr>,
+    unit: ast::IntervalUnit,
+    span: arneb_sql_parser::Span,
+}
+
+/// `expr` as an interval literal, looking through parentheses
+/// (`d + (INTERVAL '1 day')`), a minus and one factor: `n * INTERVAL '1' DAY`.
+fn as_interval(expr: &ast::Expr) -> Option<WrittenInterval<'_>> {
     match expr {
-        ast::Expr::Interval { value, unit, span } => Some((*value, *unit, *span)),
+        ast::Expr::Interval { value, unit, span } => Some(WrittenInterval {
+            value: *value,
+            times: None,
+            unit: *unit,
+            span: *span,
+        }),
         ast::Expr::Nested { expr, .. } => as_interval(expr),
+        ast::Expr::UnaryOp {
+            op: ast::UnaryOp::Minus,
+            expr,
+            ..
+        } => {
+            let interval = as_interval(expr)?;
+            let value = interval.value.checked_neg()?;
+            Some(WrittenInterval { value, ..interval })
+        }
+        ast::Expr::BinaryOp {
+            left,
+            op: ast::BinaryOp::Multiply,
+            right,
+            ..
+        } => {
+            let (interval, times) = match (as_interval(left), as_interval(right)) {
+                (Some(interval), None) => (interval, right),
+                (None, Some(interval)) => (interval, left),
+                _ => return None,
+            };
+            interval.times.is_none().then_some(WrittenInterval {
+                times: Some(times),
+                ..interval
+            })
+        }
         _ => None,
     }
 }
@@ -3776,7 +3821,8 @@ fn interval_outside_arithmetic(span: Option<arneb_sql_parser::Span>) -> PlanErro
 ///   `date_add(unit, ±n, CAST(d AS TIMESTAMP))`, TIMESTAMP;
 /// - TIMESTAMP ± any unit is `date_add(unit, ±n, ts)`, TIMESTAMP.
 ///
-/// Any other operand type is unsupported.
+/// With a factor, `n` is the expression `factor * n`, and DATE ± days is
+/// `date_add` too. Any other operand type is unsupported.
 #[inline(never)]
 fn plan_interval_arithmetic(
     operand: PlanExpr,
@@ -3791,16 +3837,44 @@ fn plan_interval_arithmetic(
         message: format!("interval value out of range: {}", interval.value),
         location: Some(interval.span.start),
     };
+    // The literal `value` on its own, or the factor's multiple of it.
+    let times = interval.times.as_ref();
+    if let Some(times) = times {
+        use DataType::{Int16, Int32, Int64, Int8, Null};
+        let ty = plan_expr_type(times, &schema);
+        if !matches!(ty, None | Some(Int8 | Int16 | Int32 | Int64 | Null)) {
+            return Err(PlanError::UnsupportedExpression {
+                message: format!("an interval can only be multiplied by an integer, not {times}"),
+                location: times.span().map(|s| s.start),
+            });
+        }
+    }
+    let multiple = |value: PlanExpr| match times {
+        None => value,
+        Some(times) => PlanExpr::BinaryOp {
+            left: Box::new(PlanExpr::Cast {
+                expr: Box::new(times.clone()),
+                data_type: DataType::Int64,
+                span: times.span(),
+            }),
+            op: ast::BinaryOp::Multiply,
+            right: Box::new(value),
+            span: Some(interval.span),
+        },
+    };
     let target = match (&operand_type, interval.unit) {
         // An operand of unknown type (a parameter on the describe path)
         // keeps the integer-day form a DAY interval always had.
-        (Some(DataType::Date32) | None, IntervalUnit::Day) => {
+        (Some(DataType::Date32) | None, IntervalUnit::Day)
+            if times.is_none() || operand_type.is_none() =>
+        {
             let days = PlanExpr::Literal {
                 value: ScalarValue::Int32(
                     i32::try_from(interval.value).map_err(|_| out_of_range())?,
                 ),
                 span: Some(interval.span),
             };
+            let days = multiple(days);
             let (left, right) = if interval.first {
                 (days, operand)
             } else {
@@ -3848,10 +3922,10 @@ fn plan_interval_arithmetic(
                 value: ScalarValue::Utf8(interval.unit.name().to_string()),
                 span: None,
             },
-            PlanExpr::Literal {
+            multiple(PlanExpr::Literal {
                 value: ScalarValue::Int64(count),
                 span: Some(interval.span),
-            },
+            }),
             target,
         ],
         distinct: false,
@@ -6555,6 +6629,7 @@ mod tests {
         let interval = |unit| IntervalOperand {
             op: ast::BinaryOp::Minus,
             value: 90,
+            times: None,
             unit,
             span: arneb_sql_parser::Span::empty(),
             first: false,

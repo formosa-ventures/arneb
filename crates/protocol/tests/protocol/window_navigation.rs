@@ -7,7 +7,7 @@ use arrow::util::display::array_value_to_string;
 use crate::window_rows_frame::{setup, table};
 
 /// Runs `sql` over the table `t(p, d, id, v)` of `window_rows_frame`.
-async fn run(sql: &str) -> Result<Vec<Vec<String>>, String> {
+pub(crate) async fn run(sql: &str) -> Result<Vec<Vec<String>>, String> {
     let (cm, cr) = setup();
     let pool: std::sync::Arc<dyn arneb_execution::memory_pool::MemoryPool> =
         std::sync::Arc::new(arneb_execution::memory_pool::UnboundedMemoryPool::new());

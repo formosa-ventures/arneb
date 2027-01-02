@@ -162,8 +162,41 @@ pub(crate) fn check_wildcard(options: &sp::WildcardAdditionalOptions) -> Result<
     ])
 }
 
+/// Whether `sample` is none or one that [`crate::convert`] turns into a
+/// filter.
+fn can_sample(sample: &Option<sp::TableSampleKind>) -> bool {
+    let Some(sample) = sample else {
+        return true;
+    };
+    let sp::TableSampleKind::AfterTableAlias(sample) = sample else {
+        return false;
+    };
+    let sp::TableSample {
+        modifier,
+        name,
+        quantity,
+        seed,
+        bucket,
+        offset,
+    } = sample.as_ref();
+    use sp::TableSampleMethod::{Bernoulli, System};
+    *modifier == sp::TableSampleModifier::TableSample
+        && matches!(name, Some(Bernoulli | System))
+        && matches!(
+            quantity,
+            Some(sp::TableSampleQuantity {
+                parenthesized: true,
+                value: _,
+                unit: None,
+            })
+        )
+        && seed.is_none()
+        && bucket.is_none()
+        && offset.is_none()
+}
+
 pub(crate) fn check_table_factor(factor: &sp::TableFactor) -> Result<(), ParseError> {
-    const SAMPLE: &str = "TABLESAMPLE";
+    const SAMPLE: &str = "TABLESAMPLE other than BERNOULLI (percent) and SYSTEM (percent)";
     match factor {
         sp::TableFactor::Table {
             name,
@@ -199,7 +232,7 @@ pub(crate) fn check_table_factor(factor: &sp::TableFactor) -> Result<(), ParseEr
                 (*with_ordinality, "WITH ORDINALITY"),
                 (!partitions.is_empty(), "PARTITION (...) in FROM"),
                 (json_path.is_some(), "a JSON path in FROM"),
-                (sample.is_some(), SAMPLE),
+                (!can_sample(sample), SAMPLE),
             ])
         }
         sp::TableFactor::Derived {
@@ -211,7 +244,7 @@ pub(crate) fn check_table_factor(factor: &sp::TableFactor) -> Result<(), ParseEr
             sample,
         } => {
             check_table_alias(alias.as_ref())?;
-            refuse([(sample.is_some(), SAMPLE)])
+            refuse([(!can_sample(sample), SAMPLE)])
         }
         sp::TableFactor::NestedJoin {
             table_with_joins: _,
@@ -524,7 +557,9 @@ mod tests {
             "SELECT TOP 1 x FROM t",
             "SELECT DISTINCT TOP 1 x FROM t",
             "SELECT x FROM t QUALIFY row_number() OVER (ORDER BY x) = 1",
-            "SELECT x FROM t TABLESAMPLE BERNOULLI (1)",
+            "SELECT x FROM t TABLESAMPLE BERNOULLI (1) REPEATABLE (2)",
+            "SELECT x FROM t TABLESAMPLE (10 ROWS)",
+            "SELECT x FROM t TABLESAMPLE SYSTEM (10 PERCENT)",
             "SELECT x FROM t FOR UPDATE",
             "SELECT x FROM t FOR SHARE",
             "SELECT * EXCEPT (x) FROM t",

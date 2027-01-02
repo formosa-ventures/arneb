@@ -155,11 +155,15 @@ impl QueryPlanner<'_> {
             return Ok(None);
         }
 
+        // Those of the WHERE clause come first.
+        let own = Some(SELECT_SUBQUERY_QUALIFIER.into());
+        let taken = ctx.columns.iter().filter(|(q, _)| *q == own);
+        let base = taken.count();
         let mut replacements: Vec<Option<ast::Expr>> = Vec::with_capacity(found.len());
         let mut subqueries: Vec<SelectSubquery> = Vec::new();
         // Where the columns of each begin in `ctx`.
         let mut first_columns = Vec::new();
-        for (n, (query, span)) in found.iter().enumerate() {
+        for (n, (query, span)) in (base..).zip(&found) {
             let decorrelated = self
                 .decorrelate_select_subquery(query, *span, ctx, n)
                 .await
@@ -372,7 +376,7 @@ impl QueryPlanner<'_> {
         let ast::QueryBody::Select(body) = &query.body else {
             return Ok(None);
         };
-        let Ok((inner_plan, inner)) = self.plan_from(&body.from).await else {
+        let Ok((inner_plan, mut inner)) = self.plan_from(&body.from).await else {
             return Ok(None);
         };
 
@@ -470,11 +474,9 @@ impl QueryPlanner<'_> {
 
         let mut filtered = inner_plan;
         if let Some(predicate) = combine_and(inner_only) {
-            filtered = LogicalPlan::Filter {
-                input: Box::new(filtered),
-                predicate: self.plan_expr(&predicate, &inner).await?,
-            };
+            filtered = Box::pin(self.plan_where(filtered, &mut inner, &predicate)).await?;
         }
+        let scope = |c: &ast::ColumnRef| ref_scope(c, outer, &inner);
         let outer_keys: Vec<ast::Expr> = keys.iter().map(|(o, _)| o.clone()).collect();
         let column = |name: String| ast::Expr::Column {
             col_ref: ast::ColumnRef::qualified(SELECT_SUBQUERY_QUALIFIER, name, span),
@@ -892,7 +894,7 @@ fn declared_names(factor: &ast::TableFactor, out: &mut Vec<String>) {
 
 /// The direct children of an expression, not descending into the bodies of
 /// nested queries.
-fn children(expr: &ast::Expr) -> Vec<&ast::Expr> {
+pub(super) fn children(expr: &ast::Expr) -> Vec<&ast::Expr> {
     use ast::Expr as E;
     match expr {
         E::Column { .. }
@@ -907,7 +909,8 @@ fn children(expr: &ast::Expr) -> Vec<&ast::Expr> {
         | E::IsNotNull { expr, .. }
         | E::Cast { expr, .. }
         | E::Nested { expr, .. }
-        | E::InSubquery { expr, .. } => vec![expr],
+        | E::InSubquery { expr, .. }
+        | E::Quantified { expr, .. } => vec![expr],
         E::Between {
             expr, low, high, ..
         } => vec![expr, low, high],
@@ -966,7 +969,8 @@ pub(super) fn children_mut(expr: &mut ast::Expr) -> Vec<&mut ast::Expr> {
         | E::IsNotNull { expr, .. }
         | E::Cast { expr, .. }
         | E::Nested { expr, .. }
-        | E::InSubquery { expr, .. } => vec![expr],
+        | E::InSubquery { expr, .. }
+        | E::Quantified { expr, .. } => vec![expr],
         E::Between {
             expr, low, high, ..
         } => vec![expr, low, high],
@@ -1067,7 +1071,9 @@ fn collect_nested_queries<'q>(expr: &'q ast::Expr, out: &mut Vec<&'q ast::Query>
     match expr {
         ast::Expr::Subquery { query, .. } => out.push(query),
         ast::Expr::Exists { subquery, .. } => out.push(subquery),
-        ast::Expr::InSubquery { subquery, .. } => out.push(subquery),
+        ast::Expr::InSubquery { subquery, .. } | ast::Expr::Quantified { subquery, .. } => {
+            out.push(subquery)
+        }
         _ => {}
     }
     for child in children(expr) {
@@ -1081,6 +1087,7 @@ fn contains_query_or_window(expr: &ast::Expr) -> bool {
         ast::Expr::Subquery { .. }
             | ast::Expr::InSubquery { .. }
             | ast::Expr::Exists { .. }
+            | ast::Expr::Quantified { .. }
             | ast::Expr::WindowFunction { .. }
     ) || children(expr).into_iter().any(contains_query_or_window)
 }

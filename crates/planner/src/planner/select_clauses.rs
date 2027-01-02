@@ -14,12 +14,11 @@
 //! each become the column that holds them, and any other column of FROM is
 //! refused.
 
-use std::borrow::Cow;
-
 use crate::analyzer::semi_join_build_one_side::any_volatile;
 use crate::analyzer::{json, volatile_keys};
 
 use super::select_subquery::{children_mut, SelectSubquery};
+use super::value_subquery::{contains_quantified, is_free_of_queries, lower_quantified};
 use super::*;
 
 /// Planning-context qualifier of the marker columns of the grouping sets, which
@@ -94,6 +93,9 @@ impl QueryPlanner<'_> {
         // ORDER BY and LIMIT) and set-returning functions.
         let mut items = Cow::Borrowed(&body.projection);
         let mut subqueries = Vec::new();
+        if let Some(lowered) = self.lower_select_predicates(body, ctx).await? {
+            items = Cow::Owned(lowered);
+        }
         if let Some(rewritten) = self.rewrite_select_list_subqueries(&items, ctx).await? {
             (items, subqueries) = (Cow::Owned(rewritten.0), rewritten.1);
         }
@@ -129,6 +131,54 @@ impl QueryPlanner<'_> {
             order_by,
             distinct: body.distinct,
         })
+    }
+
+    /// The SELECT list with its `EXISTS`, `IN (SELECT ...)` and quantified
+    /// comparisons as scalar subqueries. `None` if that changes nothing.
+    async fn lower_select_predicates(
+        &self,
+        body: &ast::SelectBody,
+        ctx: &PlanningContext,
+    ) -> Result<Option<Vec<ast::SelectItem>>, PlanError> {
+        let mut any_changed = false;
+        let mut items = body.projection.clone();
+        for item in &mut items {
+            let (ast::SelectItem::UnnamedExpr(expr) | ast::SelectItem::ExprWithAlias { expr, .. }) =
+                item
+            else {
+                continue;
+            };
+            if is_free_of_queries(expr) {
+                continue;
+            }
+            let written = expr.clone();
+            let mut changed = contains_quantified(expr);
+            lower_quantified(expr);
+            let grouped = !body.group_by.is_empty() || self.aggregates(body);
+            changed |= self.lower_predicates(expr, ctx, grouped).await?;
+            if !changed {
+                continue;
+            }
+            any_changed = true;
+            if let ast::SelectItem::UnnamedExpr(expr) = item {
+                *item = ast::SelectItem::ExprWithAlias {
+                    expr: expr.clone(),
+                    alias: format_ast_unqualified(&written),
+                };
+            }
+        }
+        Ok(any_changed.then_some(items))
+    }
+
+    /// Whether the SELECT list or HAVING makes `body` an aggregation.
+    fn aggregates(&self, body: &ast::SelectBody) -> bool {
+        let mut exprs = body.projection.iter().filter_map(|item| match item {
+            ast::SelectItem::UnnamedExpr(e) | ast::SelectItem::ExprWithAlias { expr: e, .. } => {
+                Some(e)
+            }
+            _ => None,
+        });
+        body.having.is_some() || exprs.any(|e| self.contains_aggregate(e))
     }
 
     /// Plans the GROUP BY keys. With several grouping sets each key gets its

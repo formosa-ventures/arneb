@@ -1,6 +1,7 @@
 //! Query planner that converts a parsed SQL AST into a logical plan.
 
 use async_recursion::async_recursion;
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -22,6 +23,7 @@ mod recursion;
 mod select_clauses;
 mod select_subquery;
 mod unnest;
+mod value_subquery;
 mod versions;
 mod views;
 use predicate_subquery::SubqueryPredicate;
@@ -1165,6 +1167,12 @@ impl<'a> QueryPlanner<'a> {
         ctx: &mut PlanningContext,
         selection: &ast::Expr,
     ) -> Result<LogicalPlan, PlanError> {
+        let mut lowered = Cow::Borrowed(selection);
+        if value_subquery::contains_quantified(selection) {
+            value_subquery::lower_quantified(lowered.to_mut());
+        }
+        let selection = lowered.as_ref();
+
         // Pre-pass: extract `EXISTS (...)` / `NOT EXISTS (...)`
         // sub-predicates from the WHERE AND-tree and rewrite each
         // one as a SemiJoin / AntiJoin against the outer plan.
@@ -1232,6 +1240,9 @@ impl<'a> QueryPlanner<'a> {
         };
 
         if let Some(remaining) = residual {
+            let (joined, remaining) =
+                Box::pin(self.join_value_subqueries(plan, remaining, ctx)).await?;
+            plan = joined;
             if contains_nested_subquery(&remaining) {
                 let parts = split_and(&remaining);
                 if parts.iter().any(|part| {
@@ -2967,9 +2978,11 @@ impl<'a> QueryPlanner<'a> {
             } => {
                 // `x ± INTERVAL` and `INTERVAL + x`: lowered by `x`'s type.
                 let interval = match (as_interval(left), op, as_interval(right)) {
-                    (None, ast::BinaryOp::Plus | ast::BinaryOp::Minus, Some((value, unit, span))) => {
-                        Some((left.as_ref(), value, unit, span, false))
-                    }
+                    (
+                        None,
+                        ast::BinaryOp::Plus | ast::BinaryOp::Minus,
+                        Some((value, unit, span)),
+                    ) => Some((left.as_ref(), value, unit, span, false)),
                     (Some((value, unit, span)), ast::BinaryOp::Plus, None) => {
                         Some((right.as_ref(), value, unit, span, true))
                     }
@@ -3095,7 +3108,8 @@ impl<'a> QueryPlanner<'a> {
                         ctx.columns.iter().map(|(_, col)| col.clone()).collect();
                     check_percentile_call(name, &plan_args, &schema, node_span)?;
                 }
-                let keeps_one_row = check_common_aggregate(name, &plan_args, *distinct, ctx, node_span)?;
+                let keeps_one_row =
+                    check_common_aggregate(name, &plan_args, *distinct, ctx, node_span)?;
                 let approx_distinct = name.eq_ignore_ascii_case("APPROX_DISTINCT");
                 if approx_distinct {
                     check_approx_distinct_call(&plan_args, node_span)?;
@@ -3186,7 +3200,10 @@ impl<'a> QueryPlanner<'a> {
                 };
                 let mut when_clauses = Vec::with_capacity(conditions.len());
                 for (cond, res) in conditions.iter().zip(results.iter()) {
-                    when_clauses.push((self.plan_expr(cond, ctx).await?, self.plan_expr(res, ctx).await?));
+                    when_clauses.push((
+                        self.plan_expr(cond, ctx).await?,
+                        self.plan_expr(res, ctx).await?,
+                    ));
                 }
                 let el = match else_result {
                     Some(expr) => Some(Box::new(self.plan_expr(expr, ctx).await?)),
@@ -3199,15 +3216,21 @@ impl<'a> QueryPlanner<'a> {
                     span: node_span,
                 })
             }
-            ast::Expr::InSubquery { .. } | ast::Expr::Exists { .. } => {
-                Err(PlanError::invalid_expression(
-                    "IN/EXISTS subquery expressions are handled at the plan level, not in plan_expr"
-                        .to_string(),
-                ))
+            ast::Expr::Exists {
+                subquery, negated, ..
+            } => Box::pin(self.plan_exists_once(subquery, *negated, ctx)).await,
+            ast::Expr::InSubquery {
+                expr,
+                subquery,
+                negated,
+                span,
+            } => Box::pin(self.plan_in_collected(expr, subquery, *negated, *span, ctx)).await,
+            ast::Expr::Quantified { .. } => {
+                let mut lowered = expr.clone();
+                value_subquery::lower_quantified(&mut lowered);
+                Box::pin(self.plan_expr(&lowered, ctx)).await
             }
-            ast::Expr::WindowFunction { .. } => {
-                Box::pin(self.plan_window_result(expr, ctx)).await
-            }
+            ast::Expr::WindowFunction { .. } => Box::pin(self.plan_window_result(expr, ctx)).await,
             ast::Expr::Array { elements, .. } => {
                 if elements.is_empty() {
                     return Err(PlanError::invalid_expression(
@@ -5007,64 +5030,11 @@ fn check_navigation_args(
 
 /// Collects the window-function calls in `expr`.
 fn collect_window_calls<'e>(expr: &'e ast::Expr, out: &mut Vec<&'e ast::Expr>) {
-    use ast::Expr as E;
-    match expr {
-        E::WindowFunction { .. } => out.push(expr),
-        E::BinaryOp { left, right, .. } => {
-            collect_window_calls(left, out);
-            collect_window_calls(right, out);
-        }
-        E::UnaryOp { expr, .. }
-        | E::IsNull { expr, .. }
-        | E::IsNotNull { expr, .. }
-        | E::Cast { expr, .. }
-        | E::Nested { expr, .. }
-        | E::FieldAccess { expr, .. } => collect_window_calls(expr, out),
-        E::Subscript { expr, index, .. } => {
-            collect_window_calls(expr, out);
-            collect_window_calls(index, out);
-        }
-        E::Between {
-            expr, low, high, ..
-        } => {
-            collect_window_calls(expr, out);
-            collect_window_calls(low, out);
-            collect_window_calls(high, out);
-        }
-        E::InList { expr, list, .. } => {
-            collect_window_calls(expr, out);
-            for e in list {
-                collect_window_calls(e, out);
-            }
-        }
-        E::Function { args, order_by, .. } => {
-            for a in args {
-                if let ast::FunctionArg::Unnamed(e) = a {
-                    collect_window_calls(e, out);
-                }
-            }
-            for o in order_by {
-                collect_window_calls(&o.expr, out);
-            }
-        }
-        E::Case {
-            operand,
-            conditions,
-            results,
-            else_result,
-            ..
-        } => {
-            for e in operand
-                .iter()
-                .chain(else_result.iter())
-                .map(|b| &**b)
-                .chain(conditions)
-                .chain(results)
-            {
-                collect_window_calls(e, out);
-            }
-        }
-        _ => {}
+    if let ast::Expr::WindowFunction { .. } = expr {
+        return out.push(expr);
+    }
+    for child in select_subquery::children(expr) {
+        collect_window_calls(child, out);
     }
 }
 
@@ -5463,6 +5433,11 @@ fn write_ast_unqualified(out: &mut String, expr: &ast::Expr) {
             );
             write_ast_unqualified(out, array);
             let _ = write!(out, ")");
+        }
+        ast::Expr::Quantified { expr, op, all, .. } => {
+            write_ast_unqualified(out, expr);
+            let quantifier = if *all { "ALL" } else { "ANY" };
+            let _ = write!(out, " {op} {quantifier} (subquery)");
         }
         ast::Expr::Subscript { expr, index, .. } => {
             write_ast_unqualified(out, expr);

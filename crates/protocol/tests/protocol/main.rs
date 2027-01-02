@@ -94,6 +94,7 @@ mod subquery_key_types;
 mod subquery_under_or_and_not;
 mod subquery_under_or_at_scale;
 mod subquery_under_or_with_comma_join;
+mod subquery_values;
 mod table_versions;
 mod timeout;
 mod trino;

@@ -122,6 +122,7 @@ fn parse_tokens(tokens: Vec<TokenWithSpan>) -> Result<sqlparser::ast::Statement,
             .with_tokens_with_locations(tokens)
             .parse_statements()
     };
+    let tokens = bare_values::as_subqueries(tokens);
     // Only text that does not parse as it is: `values` can also be a name.
     let bare = bare_values::may_have(&tokens).then(|| tokens.clone());
     let statements = parse(tokens)

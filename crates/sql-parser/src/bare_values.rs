@@ -3,6 +3,9 @@
 //! sqlparser wants parentheses around every row, so they are added to the
 //! tokens ([`with_parentheses`]) of a statement that it cannot parse. The
 //! parentheses of a subquery are its own: `VALUES (SELECT 1)` lacks a pair.
+//!
+//! In an expression sqlparser knows `(SELECT ...)` only, so `(VALUES 1)` is
+//! made `(SELECT * FROM (VALUES 1))` there ([`as_subqueries`]).
 
 use sqlparser::ast::Expr;
 use sqlparser::dialect::GenericDialect;
@@ -66,6 +69,75 @@ fn may_be_bare(tokens: &[TokenWithSpan], values: usize) -> bool {
             Some(_) => return true,
         }
     }
+}
+
+/// `tokens` with every `(VALUES ...)` in an expression as a `SELECT`. What
+/// follows `VALUES` tells it from a column of that name.
+pub(crate) fn as_subqueries(mut tokens: Vec<TokenWithSpan>) -> Vec<TokenWithSpan> {
+    for open in (0..tokens.len()).rev() {
+        if tokens[open].token != Token::LParen {
+            continue;
+        }
+        let values = skip_spaces(&tokens, open + 1);
+        if tokens.get(values).map(keyword) != Some(Keyword::VALUES) {
+            continue;
+        }
+        let first = tokens.get(skip_spaces(&tokens, values + 1));
+        let is_list = first.is_some_and(|t| match &t.token {
+            Token::LParen | Token::Number(..) | Token::SingleQuotedString(_) => true,
+            Token::Word(_) => !matches!(
+                keyword(t),
+                Keyword::AND
+                    | Keyword::OR
+                    | Keyword::IS
+                    | Keyword::IN
+                    | Keyword::NOT
+                    | Keyword::LIKE
+                    | Keyword::ILIKE
+                    | Keyword::BETWEEN
+                    | Keyword::AS
+                    | Keyword::ORDER
+                    | Keyword::UNION
+                    | Keyword::INTERSECT
+                    | Keyword::EXCEPT
+            ),
+            _ => false,
+        });
+        let before = tokens[..open]
+            .iter()
+            .rfind(|t| !matches!(t.token, Token::Whitespace(_)));
+        // A query is expected after these, and a CTE can refer to itself.
+        let query = before.is_none_or(|t| {
+            matches!(
+                keyword(t),
+                Keyword::FROM
+                    | Keyword::JOIN
+                    | Keyword::IN
+                    | Keyword::AS
+                    | Keyword::MATERIALIZED
+                    | Keyword::LATERAL
+                    | Keyword::UNION
+                    | Keyword::INTERSECT
+                    | Keyword::EXCEPT
+                    | Keyword::EXPLAIN
+            )
+        });
+        let Some(close) = closing(&tokens, open).filter(|_| is_list && !query) else {
+            continue;
+        };
+        let at = |place| move |token| TokenWithSpan::new(token, Span::new(place, place));
+        let end = tokens[close].span.start;
+        tokens.insert(close, at(end)(Token::RParen));
+        let start = tokens[values].span.start;
+        let select = [
+            Token::make_keyword("SELECT"),
+            Token::Mul,
+            Token::make_keyword("FROM"),
+            Token::LParen,
+        ];
+        tokens.splice(values..values, select.map(at(start)));
+    }
+    tokens
 }
 
 /// Whether [`with_parentheses`] could change `tokens`.
@@ -188,6 +260,23 @@ mod tests {
     }
 
     #[test]
+    fn a_list_in_parentheses_is_a_subquery() {
+        for (values, select) in [
+            (
+                "SELECT (VALUES 3), (VALUES (4)) FROM t",
+                "SELECT (SELECT * FROM (VALUES (3))), (SELECT * FROM (VALUES (4))) FROM t",
+            ),
+            (
+                "SELECT 1 WHERE EXISTS (VALUES 1, 2) AND 1 > ALL (VALUES 'a', x)",
+                "SELECT 1 WHERE EXISTS (SELECT * FROM (VALUES (1), (2))) \
+                 AND 1 > ALL (SELECT * FROM (VALUES ('a'), (x)))",
+            ),
+        ] {
+            assert_eq!(parsed(values), parsed(select), "{values}");
+        }
+    }
+
+    #[test]
     fn an_expression_may_start_with_a_parenthesis() {
         assert_eq!(
             parsed("VALUES ((1) + (2)), (3)"),
@@ -201,6 +290,7 @@ mod tests {
             "SELECT \"values\" FROM t",
             "SELECT (values - 1) FROM t",
             "SELECT (values -1) FROM t WHERE values > 1",
+            "SELECT 1 FROM t WHERE (values IS NULL) OR (values)",
         ] {
             let text = parsed(sql);
             assert!(!text.contains("_col0"), "{sql}: {text}");

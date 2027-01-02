@@ -1225,6 +1225,21 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
         // literal are IN lists; any other array operand is `Expr::AnyAll`.
         sp::Expr::AnyOp {
             left,
+            compare_op,
+            right,
+            ..
+        } if matches!(*right, sp::Expr::Subquery(_)) => {
+            quantified(*left, compare_op, false, *right, span)
+        }
+        sp::Expr::AllOp {
+            left,
+            compare_op,
+            right,
+        } if matches!(*right, sp::Expr::Subquery(_)) => {
+            quantified(*left, compare_op, true, *right, span)
+        }
+        sp::Expr::AnyOp {
+            left,
             compare_op: sp::BinaryOperator::Eq,
             right,
             ..
@@ -3336,6 +3351,52 @@ fn array_in_list(
         list,
         negated,
         span,
+    })
+}
+
+/// `left op ALL (subquery)`, or `ANY` unless `all`.
+fn quantified(
+    left: sp::Expr,
+    op: sp::BinaryOperator,
+    all: bool,
+    subquery: sp::Expr,
+    span: Span,
+) -> Result<ast::Expr, ParseError> {
+    use ast::BinaryOp as Op;
+    let sp::Expr::Subquery(query) = subquery else {
+        return Err(ParseError::UnsupportedFeature(format!(
+            "ANY / ALL ({subquery})"
+        )));
+    };
+    let op = match op {
+        sp::BinaryOperator::Eq => Op::Eq,
+        sp::BinaryOperator::NotEq => Op::NotEq,
+        sp::BinaryOperator::Lt => Op::Lt,
+        sp::BinaryOperator::LtEq => Op::LtEq,
+        sp::BinaryOperator::Gt => Op::Gt,
+        sp::BinaryOperator::GtEq => Op::GtEq,
+        other => {
+            return Err(ParseError::UnsupportedFeature(format!(
+                "{other} ANY / ALL (subquery)"
+            )))
+        }
+    };
+    let expr = Box::new(convert_expr(left)?);
+    let subquery = Box::new(convert_query(*query)?);
+    Ok(match (op, all) {
+        (Op::Eq, false) | (Op::NotEq, true) => ast::Expr::InSubquery {
+            expr,
+            subquery,
+            negated: all,
+            span,
+        },
+        _ => ast::Expr::Quantified {
+            expr,
+            op,
+            all,
+            subquery,
+            span,
+        },
     })
 }
 

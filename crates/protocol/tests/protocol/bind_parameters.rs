@@ -796,3 +796,53 @@ async fn bytes_bind_in_binary_and_text() {
         assert_eq!(error.code().unwrap().code(), "22P02", "{text}");
     }
 }
+
+/// The same for arrays of bytes, with the type declared, cast to or inferred.
+#[tokio::test]
+async fn arrays_of_bytes_bind_in_binary_and_text() {
+    let client = connect(start_server().await).await;
+    let all: Vec<u8> = (0..=255).collect();
+    let arrays = [
+        Some(vec![Some(all), None, Some(vec![]), Some(b"NULL".to_vec())]),
+        Some(vec![]),
+        None,
+    ];
+
+    for sql in ["SELECT $1::bytea[]", "SELECT CAST($1 AS VARBINARY[])"] {
+        let echo = client.prepare(sql).await.unwrap();
+        assert_eq!(echo.params(), &[Type::BYTEA_ARRAY], "{sql}");
+        assert_eq!(echo.columns()[0].type_(), &Type::BYTEA_ARRAY, "{sql}");
+        for value in &arrays {
+            let row = client.query_one(&echo, &[value]).await.unwrap();
+            assert_eq!(&row.get::<_, Option<Vec<Option<Vec<u8>>>>>(0), value);
+        }
+        let text = crate::support::TextParam(r#"{"\\x6162",NULL,ab,"\\141b"}"#);
+        let row = client.query_one(&echo, &[&text]).await.unwrap();
+        let ab = || Some(b"ab".to_vec());
+        assert_eq!(
+            row.get::<_, Vec<Option<Vec<u8>>>>(0),
+            [ab(), None, ab(), ab()],
+            "{sql}"
+        );
+    }
+
+    let any = client.prepare("SELECT X'6162' = ANY ($1)").await.unwrap();
+    assert_eq!(any.params(), &[Type::BYTEA_ARRAY]);
+    for (value, found) in [(vec![&b"a"[..], b"ab"], true), (vec![b"a"], false)] {
+        let row = client.query_one(&any, &[&value]).await.unwrap();
+        assert_eq!(row.get::<_, bool>(0), found);
+    }
+    for (text, found) in [(r#"{"\\x6162"}"#, true), (r#"{"\\x61"}"#, false)] {
+        let row = client
+            .query_one(&any, &[&crate::support::TextParam(text)])
+            .await;
+        assert_eq!(row.unwrap().get::<_, bool>(0), found, "{text}");
+    }
+    for text in [r#"{"\\x616"}"#, r"\x6162"] {
+        let error = client
+            .query_one(&any, &[&crate::support::TextParam(text)])
+            .await
+            .unwrap_err();
+        assert_eq!(error.code().unwrap().code(), "22P02", "{text}");
+    }
+}

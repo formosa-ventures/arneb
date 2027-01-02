@@ -410,6 +410,7 @@ subscripts, field access, untyped literals) and
 - **`bytea` parameters** in text format take PostgreSQL's hex form
   (`\x6162`) or its escape form (`ab\000`). Malformed text returns `22P02`.
   `'\x6162'::bytea`, which psycopg2 writes for `bytes`, reads the same forms.
+  `bytea[]` parameters, as in `checksum = ANY ($1)`, work in both formats.
 - **Float parameters.** For a parameter declared as `float4` or `float8`,
   `SELECT $1` returns the same type. In `SELECT $1 + $2`, a single declared
   float type determines the other parameter's type and the result type.

@@ -1202,6 +1202,8 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
             let mut e = convert_expr(*expr)?;
             if matches!(data_type, sp::DataType::Bytea) {
                 e = bytea_operand(e)?;
+            } else if is_bytea_array(&data_type) {
+                e = bytea_array_operand(e)?;
             }
             // `'name'::regclass` / `::regtype` are resolved by the planner
             // (pg-catalog-tables).
@@ -1226,6 +1228,9 @@ pub(crate) fn convert_expr(expr: sp::Expr) -> Result<ast::Expr, ParseError> {
                         sp::DataType::JSON => DataType::Json,
                         // Only here too: `bytea_operand` has read the text.
                         sp::DataType::Bytea => DataType::Binary,
+                        data_type if is_bytea_array(&data_type) => {
+                            DataType::List(Box::new(DataType::Binary))
+                        }
                         data_type => convert_data_type(data_type)?,
                     },
                     span,
@@ -3119,6 +3124,68 @@ fn bytea_operand(operand: ast::Expr) -> Result<ast::Expr, ParseError> {
                 .to_string(),
         )),
     }
+}
+
+fn is_bytea_array(dt: &sp::DataType) -> bool {
+    matches!(
+        dt,
+        sp::DataType::Array(
+            sp::ArrayElemTypeDef::SquareBracket(element, None)
+            | sp::ArrayElemTypeDef::Qualified(element, None),
+        ) if matches!(**element, sp::DataType::Bytea)
+    )
+}
+
+/// [`bytea_operand`] for a cast to `BYTEA[]`: an array's text
+/// (`'{"\\x6162",NULL}'`) or an `ARRAY[...]` of operands of a cast to `BYTEA`.
+fn bytea_array_operand(operand: ast::Expr) -> Result<ast::Expr, ParseError> {
+    let (elements, span) =
+        match operand {
+            ast::Expr::Literal {
+                value: ScalarValue::Utf8(text),
+                span,
+            } => {
+                let elements = arneb_common::array_text::parse_array_text(&text)
+                    .map_err(ParseError::InvalidSyntax)?;
+                if elements.is_empty() {
+                    // `ARRAY[]` has no type of its own; the cast reads `{}`.
+                    return Ok(ast::Expr::Literal {
+                        value: ScalarValue::Utf8(text),
+                        span,
+                    });
+                }
+                let elements = elements
+                    .into_iter()
+                    .map(|element| ast::Expr::Literal {
+                        value: element.map_or(ScalarValue::Null, ScalarValue::Utf8),
+                        span,
+                    })
+                    .collect();
+                (elements, span)
+            }
+            ast::Expr::Array { elements, span } => (elements, span),
+            ast::Expr::Literal {
+                value: ScalarValue::Null,
+                ..
+            }
+            | ast::Expr::Parameter { .. } => return Ok(operand),
+            ast::Expr::Cast {
+                data_type: DataType::List(ref element),
+                ..
+            } if **element == DataType::Binary => return Ok(operand),
+            _ => return Err(ParseError::UnsupportedFeature(
+                "a cast to BYTEA[] of anything but a string, an ARRAY[...] or a parameter; use \
+                 VARBINARY[], which takes the text's UTF-8 bytes"
+                    .to_string(),
+            )),
+        };
+    Ok(ast::Expr::Array {
+        elements: elements
+            .into_iter()
+            .map(bytea_operand)
+            .collect::<Result<_, _>>()?,
+        span,
+    })
 }
 
 /// The bytes of a `VARBINARY` literal, `X'65683F'`. As in Trino, the digits

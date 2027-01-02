@@ -275,7 +275,7 @@ fn encode_value(array: &dyn Array, row: usize) -> Option<String> {
     }
 }
 
-fn format_bytea(bytes: &[u8]) -> String {
+pub(crate) fn format_bytea(bytes: &[u8]) -> String {
     format!(r"\x{}", hex::encode(bytes))
 }
 

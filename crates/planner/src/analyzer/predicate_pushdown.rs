@@ -1048,7 +1048,7 @@ fn static_type(expr: &PlanExpr, schema: &[ColumnInfo]) -> Option<DataType> {
 /// type coercion adds (INTEGER to BIGINT or DECIMAL, a wider DECIMAL), any
 /// cast to a string without a length, and the casts to VARCHAR(n) of a
 /// string (cut to `n`) or of an integer whose digits and sign fit.
-fn cast_cannot_fail(from: &DataType, to: &DataType) -> bool {
+pub(crate) fn cast_cannot_fail(from: &DataType, to: &DataType) -> bool {
     use DataType as T;
     let int_digits = |t: &T| match t {
         T::Int8 => Some(3),

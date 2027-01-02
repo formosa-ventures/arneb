@@ -31,7 +31,7 @@ pub use cost::{
     estimate_row_width_bytes, estimated_bytes, estimated_cardinality, CatalogStats, Cost,
     DEFAULT_PLANNING_PARALLELISM, DEFAULT_TABLE_SIZE,
 };
-pub use dynamic_filter::DynamicFilterIdAllocator;
+pub use dynamic_filter::{join_key_column, DynamicFilterIdAllocator};
 pub use explain::{format_plan_with_estimates, plan_children};
 pub use fragment::{
     Distribution, FragmentType, PartitioningScheme, PlanFragment, PlanFragmenter, QueryStage,

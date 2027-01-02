@@ -1271,6 +1271,16 @@ impl ExecutionContext {
                 let right_col_count = right_plan.schema().len();
                 let mut expression_keys = false;
                 let mut split = extract_equi_join_keys(condition, left_col_count);
+                // For a key that is an expression, the left column whose value
+                // it compares, if there is one.
+                let mut key_columns: Vec<Option<usize>> = Vec::new();
+                // Read before the key columns are added: the projection that
+                // adds them makes an exchange look like a scan, and a join on
+                // one cannot send its keys to the other side when it is
+                // partitioned here once more.
+                let reads_exchange = [left, right]
+                    .iter()
+                    .any(|input| matches!(***input, LogicalPlan::ExchangeNode { .. }));
                 if let Some((pairs, residual)) =
                     extract_expression_join_keys(condition, left_col_count)
                 {
@@ -1312,6 +1322,8 @@ impl ExecutionContext {
                         for (key, left_type, right_type, _) in usable {
                             let left_index = left_schema.len();
                             let right_index = right_schema.len();
+                            key_columns
+                                .push(arneb_planner::join_key_column(&key.left, &left_schema));
                             left_exprs.push(key.left);
                             right_exprs.push(key.right);
                             left_schema.push(arneb_common::types::ColumnInfo {
@@ -1359,16 +1371,24 @@ impl ExecutionContext {
                     // cross-table sibling still is (Q18). Indices are in the
                     // left (probe) child's output schema, which `build_join_inputs`
                     // preserves, so the runtime index descent aligns.
-                    let df_targets: Vec<Vec<usize>> = left_keys
-                        .iter()
-                        .map(|&lk| arneb_planner::properties::equivalent_output_columns(left, lk))
-                        .collect();
+                    let targets =
+                        |column| arneb_planner::properties::equivalent_output_columns(left, column);
+                    let df_targets: Vec<Vec<usize>> = if expression_keys {
+                        key_columns
+                            .into_iter()
+                            .map(|column| column.map(targets).unwrap_or_default())
+                            .collect()
+                    } else {
+                        left_keys.iter().map(|&key| targets(key)).collect()
+                    };
+                    let leaf_to_leaf =
+                        !reads_exchange && is_scan_like(&left_plan) && is_scan_like(&right_plan);
                     let (left_arg, right_arg) = build_join_inputs(
                         left_plan,
                         right_plan,
-                        &left_keys,
-                        &right_keys,
+                        (&left_keys, &right_keys),
                         *join_type,
+                        leaf_to_leaf,
                         &self.inflight_budget,
                         &self.memory_pool,
                     );
@@ -1726,12 +1746,9 @@ impl ExecutionContext {
                 // its equivalence class within the left subtree (index
                 // descent, never by name — so a self-join twin sharing the
                 // key's name is not misrouted).
-                let df_targets = match left_key {
-                    PlanExpr::Column { index, .. } => {
-                        arneb_planner::properties::equivalent_output_columns(left, *index)
-                    }
-                    _ => Vec::new(),
-                };
+                let df_targets = arneb_planner::join_key_column(left_key, &left.schema())
+                    .map(|index| arneb_planner::properties::equivalent_output_columns(left, index))
+                    .unwrap_or_default();
                 Ok(Arc::new(
                     crate::semi_join::SemiJoinExec::new(
                         left_exec,
@@ -3342,7 +3359,8 @@ fn hash_repartition(
 /// Behaviour:
 /// - INNER joins with a 2+ partition input on either side get hashed
 ///   on both sides via `RepartitionExec(Hash([...keys], N))`. Per-
-///   partition build kicks in inside `HashJoinExec`.
+///   partition build kicks in inside `HashJoinExec`. Only when both read a
+///   table directly (`leaf_to_leaf`).
 /// - INNER joins with both sides already 1-partition: nothing to gain
 ///   from a shuffle; fall through to single-shared-build path.
 /// - LEFT joins keep the prior probe-side-parallel behaviour (multi-
@@ -3353,9 +3371,9 @@ fn hash_repartition(
 fn build_join_inputs(
     left: Arc<dyn ExecutionPlan>,
     right: Arc<dyn ExecutionPlan>,
-    left_keys: &[usize],
-    right_keys: &[usize],
+    (left_keys, right_keys): (&[usize], &[usize]),
     join_type: arneb_sql_parser::ast::JoinType,
+    leaf_to_leaf: bool,
     inflight_budget: &Arc<InflightBudget>,
     memory_pool: &Arc<dyn MemoryPool>,
 ) -> (Arc<dyn ExecutionPlan>, Arc<dyn ExecutionPlan>) {
@@ -3368,7 +3386,6 @@ fn build_join_inputs(
             // re-shuffle of the cumulative 6M-row intermediate dominated
             // any parallel-build benefit. Leaf-only keeps Q08 at 3.06×
             // vs Trino (was 5×+) without regressing other queries.
-            let leaf_to_leaf = is_scan_like(&left) && is_scan_like(&right);
             let some_multi = left.output_partitioning().partition_count() > 1
                 || right.output_partitioning().partition_count() > 1;
             if leaf_to_leaf && some_multi {
@@ -4502,12 +4519,14 @@ mod tests {
         };
         let budget = Arc::new(InflightBudget::new(0));
         for name in ["ScanExec", "RemoteJoinScanExec"] {
+            let (left, right) = (scan(name), scan("ScanExec"));
+            let leaf_to_leaf = is_scan_like(&left) && is_scan_like(&right);
             let (left, right) = build_join_inputs(
-                scan(name),
-                scan("ScanExec"),
-                &[0],
-                &[0],
+                left,
+                right,
+                (&[0], &[0]),
                 ast::JoinType::Inner,
+                leaf_to_leaf,
                 &budget,
                 &(Arc::new(crate::memory_pool::UnboundedMemoryPool::new()) as Arc<dyn MemoryPool>),
             );
@@ -6663,6 +6682,241 @@ mod tests {
                 collect_i32_rows(&ctx, &plan).await,
                 (output_schema.clone(), expected.clone())
             );
+        }
+    }
+
+    /// An in-memory table that notes the filters of each scan.
+    #[derive(Debug)]
+    struct RecordingSource {
+        inner: InMemoryDataSource,
+        filters: Arc<std::sync::Mutex<Vec<PlanExpr>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::DataSource for RecordingSource {
+        fn schema(&self) -> Vec<ColumnInfo> {
+            self.inner.schema()
+        }
+
+        async fn scan(
+            &self,
+            ctx: &ScanContext,
+            partition: usize,
+        ) -> Result<arneb_common::stream::SendableRecordBatchStream, ExecutionError> {
+            self.filters.lock().unwrap().extend(ctx.filters.clone());
+            self.inner.scan(ctx, partition).await
+        }
+    }
+
+    /// A join on another stage's rows is not partitioned once more when its
+    /// keys are cast, however many tasks that stage has: a partitioned join
+    /// sends no filter.
+    #[test]
+    fn a_join_on_an_exchange_with_cast_keys_keeps_one_build() {
+        let schema = vec![ColumnInfo {
+            name: "id".into(),
+            data_type: DataType::Int32,
+            nullable: true,
+        }];
+        let source = InMemoryDataSource::from_batch(
+            RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new(
+                    "id",
+                    ArrowDataType::Int32,
+                    true,
+                )])),
+                vec![Arc::new(Int32Array::from(vec![1]))],
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        for tasks in [1, 2] {
+            let mut ctx = ExecutionContext::new();
+            ctx.register_data_source("probe", Arc::new(source.clone()));
+            let results = (0..tasks)
+                .map(|i| ("http://127.0.0.1:1".to_string(), format!("1.{i}"), 0))
+                .collect();
+            let plan = LogicalPlan::Join {
+                left: Box::new(table_scan("probe", schema.clone())),
+                right: Box::new(LogicalPlan::ExchangeNode {
+                    stage_id: arneb_common::identifiers::StageId(1),
+                    schema: schema.clone(),
+                }),
+                join_type: ast::JoinType::Inner,
+                condition: arneb_planner::JoinCondition::On(PlanExpr::BinaryOp {
+                    left: Box::new(cast_key(0, "id", DataType::Int64)),
+                    op: ast::BinaryOp::Eq,
+                    right: Box::new(cast_key(1, "id", DataType::Int64)),
+                    span: None,
+                }),
+                dynamic_filter_ids: Vec::new(),
+            };
+            let exec = ctx
+                .with_stage_results(HashMap::from([(1, results)]))
+                .create_physical_plan(&plan)
+                .unwrap();
+            let join = expression_hash_join(&exec).unwrap();
+            assert_ne!(join.right.display_name(), "RepartitionExec", "{tasks}");
+        }
+    }
+
+    /// The keys of a join reach the other side's scan in the type of the
+    /// column they filter, also when the two sides differ in type.
+    #[tokio::test]
+    async fn join_keys_of_another_numeric_type_filter_the_probe_scan() {
+        let decimal = |precision, scale| DataType::Decimal128 { precision, scale };
+        // Hundredths; only whole numbers go into a BIGINT column.
+        let table = |name: &str, hundredths: Vec<i128>, data_type: &DataType| {
+            let keys: arrow::array::ArrayRef = Arc::new(
+                arrow::array::Decimal128Array::from(hundredths)
+                    .with_precision_and_scale(20, 2)
+                    .unwrap(),
+            );
+            let arrow_type = ArrowDataType::from(data_type.clone());
+            let keys = arrow::compute::cast(&keys, &arrow_type).unwrap();
+            let schema = Arc::new(Schema::new(vec![Field::new(name, arrow_type, true)]));
+            InMemoryDataSource::from_batch(RecordBatch::try_new(schema, vec![keys]).unwrap())
+                .unwrap()
+        };
+        let long = DataType::Int64;
+        // (probe type, build type, type compared in, the keys the scan gets)
+        let cases = [
+            (
+                decimal(12, 2),
+                decimal(12, 2),
+                None,
+                Some(vec![300, 450, 900]),
+            ),
+            (
+                decimal(12, 2),
+                decimal(10, 4),
+                Some(decimal(14, 4)),
+                Some(vec![300, 450, 900]),
+            ),
+            (
+                decimal(10, 1),
+                decimal(12, 2),
+                Some(decimal(12, 2)),
+                Some(vec![30, 45, 90]),
+            ),
+            (
+                long.clone(),
+                decimal(12, 2),
+                Some(decimal(21, 2)),
+                Some(vec![3, 9]),
+            ),
+            (
+                decimal(12, 2),
+                DataType::Int32,
+                Some(decimal(12, 2)),
+                Some(vec![300, 400, 900]),
+            ),
+            (
+                DataType::Int32,
+                long.clone(),
+                Some(long.clone()),
+                Some(vec![3, 4, 9]),
+            ),
+            // The cast could overflow, or is not exact.
+            (decimal(38, 2), decimal(20, 4), Some(decimal(38, 4)), None),
+            (
+                decimal(12, 2),
+                DataType::Float64,
+                Some(DataType::Float64),
+                None,
+            ),
+        ];
+        for (probe_type, build_type, compared_in, expected) in cases {
+            let what = format!("{probe_type} = {build_type}");
+            let build = match build_type {
+                DataType::Int32 | DataType::Int64 => vec![300, 900, 400],
+                _ => vec![300, 900, 450],
+            };
+            let probe = table("p", vec![100, 300, 700, 900, 900], &probe_type);
+            let build = table("b", build, &build_type);
+            let (probe_info, build_info) = (
+                crate::DataSource::schema(&probe),
+                crate::DataSource::schema(&build),
+            );
+            let filters = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let mut ctx = ExecutionContext::new();
+            ctx.register_data_source(
+                "probe",
+                Arc::new(RecordingSource {
+                    inner: probe,
+                    filters: filters.clone(),
+                }),
+            );
+            ctx.register_data_source("build", Arc::new(build));
+            let key = |index, name: &str| match &compared_in {
+                Some(data_type) => cast_key(index, name, data_type.clone()),
+                None => PlanExpr::Column {
+                    index,
+                    name: name.into(),
+                    span: None,
+                },
+            };
+            let left = Box::new(table_scan("probe", probe_info));
+            let right = Box::new(table_scan("build", build_info));
+            let join = LogicalPlan::Join {
+                left: left.clone(),
+                right: right.clone(),
+                join_type: ast::JoinType::Inner,
+                condition: arneb_planner::JoinCondition::On(PlanExpr::BinaryOp {
+                    left: Box::new(key(0, "p")),
+                    op: ast::BinaryOp::Eq,
+                    right: Box::new(key(1, "b")),
+                    span: None,
+                }),
+                dynamic_filter_ids: Vec::new(),
+            };
+            let semi_join = LogicalPlan::SemiJoin {
+                left,
+                right,
+                left_key: key(0, "p"),
+                right_key: key(0, "b"),
+                residual: None,
+                dynamic_filter_ids: Vec::new(),
+                probe_side_filter_ids: Vec::new(),
+            };
+            for plan in [join, semi_join] {
+                filters.lock().unwrap().clear();
+                let exec = ctx.create_physical_plan(&plan).unwrap();
+                let batches = collect_stream(exec.execute(0).await.unwrap())
+                    .await
+                    .unwrap();
+                let rows: usize = batches.iter().map(|b| b.num_rows()).sum();
+                assert_eq!(rows, 3, "{what}");
+                // A hash join's spillable build adds the same keys twice.
+                let got = match filters.lock().unwrap().as_slice() {
+                    [] => None,
+                    [PlanExpr::InList { expr, list, .. }, ..] => {
+                        assert!(
+                            matches!(**expr, PlanExpr::Column { index: 0, .. }),
+                            "{what}"
+                        );
+                        let mut keys: Vec<i128> = list
+                            .iter()
+                            .map(|item| match item {
+                                PlanExpr::Literal { value, .. } => {
+                                    assert_eq!(value.data_type(), probe_type, "{what}");
+                                    match value {
+                                        ScalarValue::Int32(v) => i128::from(*v),
+                                        ScalarValue::Int64(v) => i128::from(*v),
+                                        ScalarValue::Decimal128 { value, .. } => *value,
+                                        other => panic!("{what}: {other}"),
+                                    }
+                                }
+                                other => panic!("{what}: {other:?}"),
+                            })
+                            .collect();
+                        keys.sort_unstable();
+                        Some(keys)
+                    }
+                    other => panic!("{what}: {other:?}"),
+                };
+                assert_eq!(got, expected, "{what}");
+            }
         }
     }
 

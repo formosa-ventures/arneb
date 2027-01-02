@@ -13,6 +13,7 @@ use arneb_execution::DynamicFilterDomain;
 use arneb_planner::PlanExpr;
 use arneb_sql_parser::ast::BinaryOp;
 use arrow::array::{ArrayRef, BooleanArray};
+use arrow::datatypes::DataType;
 use parquet::arrow::arrow_reader::{ArrowPredicateFn, RowFilter};
 use parquet::arrow::ProjectionMask;
 use parquet::file::metadata::RowGroupMetaData;
@@ -440,6 +441,15 @@ fn build_domain_filter_mask(
                     .map(|v| Some(v.is_some_and(|x| bloom.contains_date32(x))))
                     .collect());
             }
+            arrow::datatypes::DataType::Decimal128(precision, scale) => {
+                return Ok(column
+                    .as_primitive::<arrow::datatypes::Decimal128Type>()
+                    .iter()
+                    .map(|v| {
+                        Some(v.is_some_and(|x| bloom.contains_decimal128(x, *precision, *scale)))
+                    })
+                    .collect());
+            }
             _ => {}
         }
     }
@@ -580,7 +590,7 @@ fn try_build_predicate(
 }
 
 /// Build a closure that evaluates `col IN (values...)` over a Parquet
-/// batch. Specialised by element type (Int32/Int64/Date32/Utf8) — the
+/// batch. Specialised by element type (Int32/Int64/Date32/Decimal128/Utf8) — the
 /// types `inject_inlist_dynamic_filters` produces. A list of another type
 /// is left to `evaluate_inlist_hashset` in the execution layer.
 fn build_inlist_predicate(
@@ -597,6 +607,7 @@ fn build_inlist_predicate(
     let mut i32_set: Option<HashSet<i32>> = None;
     let mut date32_set: Option<HashSet<i32>> = None;
     let mut utf8_set: Option<HashSet<String>> = None;
+    let mut decimal_set: Option<(DataType, HashSet<i128>)> = None;
 
     for v in &values {
         match v {
@@ -612,6 +623,19 @@ fn build_inlist_predicate(
             ScalarValue::Utf8(s) => {
                 utf8_set.get_or_insert_with(HashSet::new).insert(s.clone());
             }
+            ScalarValue::Decimal128 {
+                value,
+                precision,
+                scale,
+            } => {
+                let data_type = DataType::Decimal128(*precision, *scale);
+                let (first, set) =
+                    decimal_set.get_or_insert_with(|| (data_type.clone(), HashSet::new()));
+                if *first != data_type {
+                    return None;
+                }
+                set.insert(*value);
+            }
             _ => return None, // unsupported type → bail; caller leaves filter to FilterExec
         }
     }
@@ -622,6 +646,7 @@ fn build_inlist_predicate(
         i32_set.is_some(),
         date32_set.is_some(),
         utf8_set.is_some(),
+        decimal_set.is_some(),
     ]
     .iter()
     .filter(|b| **b)
@@ -680,6 +705,15 @@ fn build_inlist_predicate(
                     } else {
                         builder.append_value(set.contains(a.value(i)));
                     }
+                }
+            } else if let Some((data_type, set)) = &decimal_set {
+                if column.data_type() != data_type {
+                    // Literals of another scale: left to the filter above.
+                    return Ok(BooleanArray::from(vec![true; n]));
+                }
+                let a = arrow::array::AsArray::as_primitive::<arrow::datatypes::Decimal128Type>(column);
+                for value in a {
+                    builder.append_option(value.map(|v| set.contains(&v)));
                 }
             }
             Ok(builder.finish())
@@ -895,6 +929,47 @@ mod tests {
         // The set it holds is accounted: at least a slot per key.
         let bytes = row_filter_set_bytes(&[filter]);
         assert!(bytes >= 20_000 * std::mem::size_of::<i32>(), "{bytes}");
+    }
+
+    #[test]
+    fn decimal_keys_filter_rows_of_the_same_type_only() {
+        let decimals = |values: Vec<Option<i128>>| -> ArrayRef {
+            Arc::new(
+                arrow::array::Decimal128Array::from(values)
+                    .with_precision_and_scale(12, 2)
+                    .unwrap(),
+            )
+        };
+        let key = |value, scale| ScalarValue::Decimal128 {
+            value,
+            precision: 12,
+            scale,
+        };
+        let column = decimals(vec![Some(500), Some(501), None, Some(-700)]);
+        let schema = Arc::new(arrow::datatypes::Schema::new(vec![
+            arrow::datatypes::Field::new("c", column.data_type().clone(), true),
+        ]));
+        let batch =
+            arrow::record_batch::RecordBatch::try_new(schema, vec![column.clone()]).unwrap();
+
+        let mut predicate = build_inlist_predicate(vec![key(500, 2), key(-700, 2)]).unwrap();
+        assert_eq!(
+            predicate(batch.clone()).unwrap(),
+            BooleanArray::from(vec![Some(true), Some(false), None, Some(true)])
+        );
+        // 5.00 is written 50 with one digit after the point: the reader
+        // leaves these keys to the filter above the scan.
+        let mut other_scale = build_inlist_predicate(vec![key(50, 1)]).unwrap();
+        assert_eq!(other_scale(batch).unwrap().true_count(), 4);
+        assert!(build_inlist_predicate(vec![key(500, 2), key(50, 1)]).is_none());
+
+        let mut bloom = arneb_common::BloomFilter::with_fixed_params();
+        bloom.insert(&key(500, 2));
+        bloom.insert(&key(-700, 2));
+        assert_eq!(
+            build_domain_filter_mask(&Domain::Bloom(bloom), &column).unwrap(),
+            BooleanArray::from(vec![true, false, false, true])
+        );
     }
 
     #[test]

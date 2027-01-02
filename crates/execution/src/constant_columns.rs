@@ -145,6 +145,11 @@ impl ConstantColumns {
                 (ScalarValue::Int64(a), ScalarValue::Int64(b)) => a == b,
                 (ScalarValue::Date32(a), ScalarValue::Date32(b)) => a == b,
                 (ScalarValue::Utf8(a), ScalarValue::Utf8(b)) => a == b,
+                (a @ ScalarValue::Decimal128 { .. }, b @ ScalarValue::Decimal128 { .. })
+                    if a.data_type() == b.data_type() =>
+                {
+                    a == b
+                }
                 _ => return None,
             };
             if found {
@@ -168,6 +173,7 @@ impl ConstantColumns {
                 value @ (ScalarValue::Int32(_)
                 | ScalarValue::Int64(_)
                 | ScalarValue::Date32(_)
+                | ScalarValue::Decimal128 { .. }
                 | ScalarValue::Utf8(_)),
             ) => !bloom.contains(value),
             _ => false,

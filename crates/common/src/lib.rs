@@ -37,8 +37,8 @@ pub use catalog_version::{spec_fingerprint, CatalogVersion};
 pub use config::ServerConfig;
 pub use dialect::SqlDialect;
 pub use domain::{
-    bloom_dynamic_filter_enabled, BloomFilter, Domain, DomainSummary, DEFAULT_MAX_DISTINCT_VALUES,
-    DYNAMIC_FILTER_LOG_TARGET,
+    bloom_dynamic_filter_enabled, key_values_for_column, BloomFilter, Domain, DomainSummary,
+    DEFAULT_MAX_DISTINCT_VALUES, DYNAMIC_FILTER_LOG_TARGET,
 };
 pub use dynamic_filter::DynamicFilterId;
 pub use error::ArnebError;

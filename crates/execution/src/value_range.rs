@@ -188,6 +188,7 @@ impl ValueRange {
                     ScalarValue::Int32(_)
                         | ScalarValue::Int64(_)
                         | ScalarValue::Date32(_)
+                        | ScalarValue::Decimal128 { .. }
                         | ScalarValue::Utf8(_)
                 ) && !bloom.contains(lower)
             }

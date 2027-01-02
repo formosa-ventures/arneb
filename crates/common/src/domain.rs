@@ -10,7 +10,7 @@
 //! a fixed bloom filter for over-cap discrete keys, and keeps range/all
 //! fallbacks for domains that are already range-shaped or unfilterable.
 
-use crate::types::ScalarValue;
+use crate::types::{DataType, ScalarValue};
 #[cfg(not(test))]
 use std::sync::OnceLock;
 
@@ -112,6 +112,18 @@ impl BloomFilter {
     /// filtering.
     pub fn contains_date32(&self, v: i32) -> bool {
         self.contains_tagged(9, &v.to_le_bytes())
+    }
+
+    /// Allocation-free `contains(&ScalarValue::Decimal128 { .. })`, for
+    /// per-row scan filtering.
+    pub fn contains_decimal128(&self, v: i128, precision: u8, scale: i8) -> bool {
+        // Laid out as in `scalar_canonical_bytes`.
+        let mut buf = [0u8; 19];
+        buf[0] = 8;
+        buf[1..17].copy_from_slice(&v.to_le_bytes());
+        buf[17] = precision;
+        buf[18] = scale.to_le_bytes()[0];
+        self.contains_bytes(&buf)
     }
 
     /// Builds the canonical bytes (type tag + little-endian value, as in
@@ -311,6 +323,23 @@ impl Domain {
         }
     }
 
+    /// This domain of a join's `from` keys as a filter on a column of type
+    /// `to` that the join compares with them by value.
+    ///
+    /// A key the column's type cannot hold equals none of its values, so it
+    /// is left out. Becomes [`Domain::All`] when the keys cannot be written in
+    /// the column's type.
+    pub fn for_column(self, from: &DataType, to: &DataType) -> Domain {
+        match self {
+            Domain::DistinctValues(values) => match key_values_for_column(values, to) {
+                Some(values) => Domain::DistinctValues(values),
+                None => Domain::All,
+            },
+            other if from == to => other,
+            _ => Domain::All,
+        }
+    }
+
     /// Returns true if this domain admits `value`.
     pub fn contains(&self, value: &ScalarValue) -> bool {
         match self {
@@ -334,6 +363,53 @@ impl Domain {
             Domain::All => true,
         }
     }
+}
+
+/// The join keys `values`, each written as a value of type `to`, without
+/// those that type cannot hold exactly: no value of such a column equals
+/// them. `None` when the keys or `to` are not integers or decimals, unless
+/// the keys have that type already.
+pub fn key_values_for_column(values: Vec<ScalarValue>, to: &DataType) -> Option<Vec<ScalarValue>> {
+    if values.iter().all(|v| v.data_type() == *to) {
+        return Some(values);
+    }
+    let scale_of_target = match to {
+        DataType::Int32 | DataType::Int64 => 0,
+        DataType::Decimal128 { scale, .. } => *scale,
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(values.len());
+    for value in values {
+        let (unscaled, scale) = match value {
+            ScalarValue::Int32(v) => (i128::from(v), 0),
+            ScalarValue::Int64(v) => (i128::from(v), 0),
+            ScalarValue::Decimal128 { value, scale, .. } => (value, scale),
+            _ => return None,
+        };
+        let shift = i16::from(scale_of_target) - i16::from(scale);
+        // More than 38 digits only hold 0.
+        let factor = 10i128.checked_pow(u32::from(shift.unsigned_abs()));
+        let rescaled = match (unscaled, factor) {
+            (0, _) => Some(0),
+            (_, None) => None,
+            (v, Some(f)) if shift >= 0 => v.checked_mul(f),
+            (v, Some(f)) => (v % f == 0).then_some(v / f),
+        };
+        out.extend(rescaled.and_then(|v| match to {
+            DataType::Int32 => i32::try_from(v).ok().map(ScalarValue::Int32),
+            DataType::Int64 => i64::try_from(v).ok().map(ScalarValue::Int64),
+            DataType::Decimal128 { precision, scale } => {
+                let limit = 10i128.checked_pow(u32::from(*precision))?;
+                (v.unsigned_abs() < limit.unsigned_abs()).then_some(ScalarValue::Decimal128 {
+                    value: v,
+                    precision: *precision,
+                    scale: *scale,
+                })
+            }
+            _ => None,
+        }));
+    }
+    Some(out)
 }
 
 fn bloom_positions<'a>(
@@ -613,6 +689,89 @@ mod tests {
             }
             other => panic!("expected Bloom, got {other:?}"),
         }
+    }
+
+    fn dec(value: i128, precision: u8, scale: i8) -> ScalarValue {
+        ScalarValue::Decimal128 {
+            value,
+            precision,
+            scale,
+        }
+    }
+
+    #[test]
+    fn keys_are_written_in_the_columns_type_or_left_out() {
+        let decimal = |precision, scale| DataType::Decimal128 { precision, scale };
+        // 5, 5.50, -7, 120 as DECIMAL(10,2).
+        let keys = vec![
+            dec(500, 10, 2),
+            dec(550, 10, 2),
+            dec(-700, 10, 2),
+            dec(12000, 10, 2),
+        ];
+        let convert = |to: &DataType| key_values_for_column(keys.clone(), to);
+        assert_eq!(convert(&decimal(10, 2)), Some(keys.clone()));
+        assert_eq!(
+            convert(&DataType::Int64),
+            Some(vec![
+                ScalarValue::Int64(5),
+                ScalarValue::Int64(-7),
+                ScalarValue::Int64(120)
+            ])
+        );
+        assert_eq!(
+            convert(&decimal(3, 1)),
+            Some(vec![dec(50, 3, 1), dec(55, 3, 1), dec(-70, 3, 1)])
+        );
+        // A negative scale: hundreds.
+        assert_eq!(convert(&decimal(5, -1)), Some(vec![dec(12, 5, -1)]));
+        assert_eq!(convert(&DataType::Float64), None);
+        assert_eq!(convert(&DataType::Int16), None);
+
+        let big = vec![ScalarValue::Int64(i64::MAX), ScalarValue::Int64(1)];
+        assert_eq!(
+            key_values_for_column(big.clone(), &DataType::Int32),
+            Some(vec![ScalarValue::Int32(1)])
+        );
+        assert_eq!(
+            key_values_for_column(big, &decimal(38, 30)),
+            Some(vec![dec(10i128.pow(30), 38, 30)])
+        );
+        assert_eq!(
+            key_values_for_column(vec![dec(0, 38, 38), dec(1, 38, 38)], &decimal(38, 0)),
+            Some(vec![dec(0, 38, 0)])
+        );
+        assert_eq!(
+            key_values_for_column(vec![ScalarValue::Utf8("5".into())], &DataType::Int64),
+            None
+        );
+    }
+
+    #[test]
+    fn a_domain_of_another_type_only_converts_its_distinct_values() {
+        let keys = Domain::DistinctValues(vec![ScalarValue::Int32(5)]);
+        assert_eq!(
+            keys.clone().for_column(&DataType::Int32, &DataType::Int64),
+            Domain::DistinctValues(vec![ScalarValue::Int64(5)])
+        );
+        assert!(keys.for_column(&DataType::Int32, &DataType::Utf8).is_all());
+        let bloom = || Domain::Bloom(BloomFilter::with_fixed_params());
+        assert!(bloom()
+            .for_column(&DataType::Int32, &DataType::Int64)
+            .is_all());
+        assert!(!bloom()
+            .for_column(&DataType::Int32, &DataType::Int32)
+            .is_all());
+    }
+
+    #[test]
+    fn bloom_finds_decimals_without_building_a_scalar() {
+        let mut bloom = BloomFilter::with_fixed_params();
+        for v in [-3i128, 0, 99, 10i128.pow(37)] {
+            bloom.insert(&dec(v, 38, 10));
+            assert!(bloom.contains_decimal128(v, 38, 10));
+        }
+        assert!(!bloom.contains_decimal128(98, 38, 10));
     }
 
     #[test]

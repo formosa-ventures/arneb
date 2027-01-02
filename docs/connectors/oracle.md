@@ -55,7 +55,7 @@ default_schema = "sales"
 | `max_splits` | `16` | The maximum number of key-range splits per table. |
 | `connect_timeout_secs` | `10` | How long opening one connection may take before it fails. |
 | `pool_wait_timeout_secs` | `60` | How long a scan or a metadata lookup waits for a free connection when all `max_connections` are busy, before the query fails. |
-| `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. It has no effect as long as [no dynamic filters are sent](#pushdown). |
+| `domain_compaction_threshold` | `1000` | A dynamic filter with more values than this is sent as a `BETWEEN min AND max` range instead of an `IN` list. See [PostgreSQL: cross-source joins](/connectors/postgresql#cross-source-joins), which works the same way. |
 | `unconstrained_numeric_scale` | `10` | The scale of `NUMBER` columns that declare none. See [Numbers](#numbers). |
 | `ssl_mode` | `disable` | `disable` or `verify-full`. See [Encrypted connections](#encrypted-connections). |
 | `ssl_root_cert` | none | PEM file with CA certificates that `verify-full` trusts in addition to the public ones. Every node reads it from this path. |
@@ -177,9 +177,10 @@ Arrow as they arrive.
   and `LIKE` on `VARCHAR2` columns. The literals keep the column's type, so Oracle
   can use an index on it.
 
-**Dynamic filters** are not sent yet. Arneb builds them from integer and date join
-keys, and every Oracle number is a DECIMAL. So a join with a small table on the other
-side still reads all rows of the Oracle table that its own `WHERE` conditions leave.
+**Dynamic filters** from hash joins are pushed as `IN` lists or compacted
+ranges, also when the other side's key is an integer. The type in which Arneb
+compares the two keys must hold every value of both, which a `NUMBER` without a
+precision or a `NUMBER(38)` may not.
 
 ### Kept in Arneb
 

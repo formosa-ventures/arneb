@@ -22,6 +22,7 @@ mod bare_values;
 mod clauses;
 mod convert;
 mod nesting;
+mod numbers;
 mod recursion;
 mod table_version;
 
@@ -101,6 +102,7 @@ fn with_tokens<T>(
     let tokens = Tokenizer::new(&GenericDialect {}, sql)
         .tokenize_with_location()
         .map_err(|e: sqlparser::tokenizer::TokenizerError| syntax_error(e.into()))?;
+    let tokens = numbers::join(sql, tokens)?;
 
     let depth = nesting::check_tokens(&tokens)?;
 

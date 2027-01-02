@@ -124,6 +124,14 @@ SELECT DATE '2000-01-01' - o_orderdate FROM orders;   -- days
   from 1677 to 2262: a column value outside that range next to a nanosecond
   column is an error, a literal is just an earlier or later date.
 
+## Number Literals
+
+`12` is an integer, `12.5` a `DECIMAL` and `1.25e1` a `DOUBLE`. As in Trino and
+PostgreSQL, integers can also be hexadecimal (`0x1F`), octal (`0o17`) or binary
+(`0b101`), and a single `_` may stand between two digits: `1_000_000`.
+
+A name cannot follow a number without a space: `1a` and `1or` are errors.
+
 ## Binary Values
 
 `X'65683F'` is a `VARBINARY` literal, as in Trino: two hexadecimal digits for
